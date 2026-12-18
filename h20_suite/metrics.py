@@ -166,12 +166,17 @@ def compute_image_metrics(
     ssim_val = float(structural_similarity(a, b, channel_axis=2, data_range=1.0))
     lpips_val = lpips_metric(ref, cand) if lpips_metric is not None else None
     clip_val = clip_metric(ref, cand) if clip_metric is not None else None
+    ref_sha = rgb_sha256(ref)
+    cand_sha = rgb_sha256(cand)
     return {
         "mse": mse,
         "psnr": psnr_val,
         "ssim": ssim_val,
         "lpips": lpips_val,
         "clip_sim": clip_val,
+        "exact_rgb_match": bool(ref_sha == cand_sha),
+        "ref_rgb_sha256": ref_sha,
+        "cand_rgb_sha256": cand_sha,
     }
 
 

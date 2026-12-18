@@ -24,7 +24,7 @@ from h20_suite.fused_int8_rope import (
     triton_bf16_rope_k_and_v_scatter,
     triton_int8_dequant_rope_k_and_v_scatter,
 )
-from h20_suite.metrics import tensor_parity
+from h20_suite.metrics import compute_image_metrics, tensor_parity
 from h20_suite.s7_longterm_roadmap import remap_prerope_bank_refs, run_calibrated_multitenant_sim
 from h20_suite.qwen_runtime import (
     PreRopeQwenKVBank,
@@ -67,6 +67,15 @@ def test_assets_integrity_and_holdout_disjointness() -> None:
     assert ho_shas.isdisjoint(dev_shas)
     assert len(load_multiref_bundle("multiref_holdout12")["cases"]) == 12
     assert len(load_waterfall_bundle()["swap_pairs"]) == 2
+
+    from PIL import Image
+
+    img0 = Image.new("RGB", (8, 8), color=(12, 34, 56))
+    img1 = Image.new("RGB", (8, 8), color=(12, 34, 57))
+    m_same = compute_image_metrics(img0, img0)
+    m_diff = compute_image_metrics(img0, img1)
+    assert m_same["exact_rgb_match"] is True and m_same["ref_rgb_sha256"] == m_same["cand_rgb_sha256"]
+    assert m_diff["exact_rgb_match"] is False and m_diff["ref_rgb_sha256"] != m_diff["cand_rgb_sha256"]
 
 
 def test_select_idle_gpus_and_contract() -> None:
