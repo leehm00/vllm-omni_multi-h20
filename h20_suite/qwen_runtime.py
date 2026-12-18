@@ -1793,10 +1793,16 @@ class PerRefQwenSCARuntime:
 
         if skip_denoise:
             total_s = time.perf_counter() - req_t0
+            pe_cpu = prompt_embeds.detach().cpu()
+            neg_cpu = negative_prompt_embeds.detach().cpu() if negative_prompt_embeds is not None else None
+            lat_cpu = image_latents.detach().cpu()
             return None, None, {
-                "prompt_embeds": prompt_embeds.detach().cpu(),
-                "negative_prompt_embeds": negative_prompt_embeds.detach().cpu() if negative_prompt_embeds is not None else None,
-                "image_latents": image_latents.detach().cpu(),
+                "prompt_embeds": pe_cpu,
+                "negative_prompt_embeds": neg_cpu,
+                "image_latents": lat_cpu,
+                "prompt_embeds_cpu": pe_cpu,
+                "negative_prompt_embeds_cpu": neg_cpu,
+                "image_latents_cpu": lat_cpu,
                 "timings": {
                     "preprocess_s": preprocess_s,
                     "vit_s": sum(w for w, _ in vit_times),
