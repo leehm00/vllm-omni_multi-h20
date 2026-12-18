@@ -24,13 +24,17 @@ STAGE1_SHARDS = ("H1Q_cal", "H1F_cal", "H0")
 STAGE2_SHARDS = ("H3FQ_a", "H3FQ_b", "H2Q", "H1Q", "H3FF", "H3S", "H2F", "H1F")
 ALL_V2_SHARDS = (*STAGE1_SHARDS, *STAGE2_SHARDS)
 
+V2_1_STAGE1_SHARDS = ("H4B_cal_Q", "H4B_cal_F")
+V2_1_STAGE2_SHARDS = ("H4BQ_f36_a", "H4BQ_f36_b", "H4BQ_val", "H4BF", "H4DQ", "H4DF")
+ALL_V2_1_SHARDS = (*V2_1_STAGE1_SHARDS, *V2_1_STAGE2_SHARDS)
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Phase-2 (v2) H0-H3 multi-ref multi-round benchmark suite")
+    parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1) H0-H4 multi-ref multi-round benchmark suite")
     parser.add_argument("--mode", choices=("smoke", "formal"), default="formal")
     parser.add_argument("--gpus", default="auto", help="Comma/space-separated GPU indices/UUIDs or 'auto'")
     parser.add_argument("--gpu", default=None, help="Single physical GPU index/UUID override")
-    parser.add_argument("--shards", nargs="+", default=list(ALL_V2_SHARDS), choices=list(ALL_V2_SHARDS))
+    parser.add_argument("--shards", nargs="+", default=list(ALL_V2_SHARDS), choices=list(ALL_V2_SHARDS) + list(ALL_V2_1_SHARDS))
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -39,6 +43,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--flux2-model", type=str, default=None)
     parser.add_argument("--clip-model", type=str, default=None)
     parser.add_argument("--vlm-judge-model", type=str, default=None)
+    parser.add_argument("--v2-run-dir", type=Path, default=None, help="Optional completed v2 run dir to reuse Cal12 thresholds")
+    parser.add_argument("--magicbrush-dir", type=str, default=None, help="Optional offline MagicBrush dataset dir for H4D")
+    parser.add_argument("--imgedit-dir", type=str, default=None, help="Optional offline ImgEdit-Bench dataset dir for H4D")
     parser.add_argument("--enable-vlm-judge", action="store_true")
     parser.add_argument("--skip-qwen", action="store_true")
     parser.add_argument("--skip-flux2", action="store_true")
@@ -99,6 +106,9 @@ def _run_stage(
                 "flux2_model": args.flux2_model,
                 "clip_model": args.clip_model,
                 "vlm_judge_model": args.vlm_judge_model,
+                "v2_run_dir": str(args.v2_run_dir) if args.v2_run_dir is not None else None,
+                "magicbrush_dir": args.magicbrush_dir,
+                "imgedit_dir": args.imgedit_dir,
                 "enable_vlm_judge": bool(args.enable_vlm_judge),
                 "skip_qwen": bool(args.skip_qwen),
                 "skip_flux2": bool(args.skip_flux2),
@@ -166,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
         flux2_override=args.flux2_model,
         clip_override=args.clip_model,
         vlm_judge_override=args.vlm_judge_model,
+        magicbrush_override=args.magicbrush_dir,
+        imgedit_override=args.imgedit_dir,
         out_override=args.out_dir,
     )
     asset_info = verify_v2_assets()
@@ -183,8 +195,8 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = default_results_root() / f"h20-v2-{args.mode}-{stamp}-{uuid4().hex[:6]}"
 
     req_set = list(dict.fromkeys(args.shards))
-    s1_all = [s for s in STAGE1_SHARDS if s in req_set]
-    s2_all = [s for s in STAGE2_SHARDS if s in req_set]
+    s1_all = [s for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS) if s in req_set]
+    s2_all = [s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS) if s in req_set]
 
     def _filter_resume(sids: list[str]) -> tuple[list[str], list[str]]:
         todo, skipped = [], []

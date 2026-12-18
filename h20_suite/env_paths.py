@@ -143,6 +143,76 @@ def find_vlm_judge_model(override: str | Path | None = None) -> Path | None:
     return _first_existing_dir(candidates, marker_files=("config.json",))
 
 
+def _first_existing_dataset_dir(candidates: list[str | Path | None]) -> Path | None:
+    exts = {".parquet", ".arrow", ".json", ".jsonl"}
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(str(item)).expanduser()
+        if not p.is_dir():
+            continue
+        has_data = False
+        for sub in (p, p / "data", p / "Benchmark", p / "dev", p / "test"):
+            if sub.is_dir():
+                for child in sub.iterdir():
+                    if child.is_file() and child.suffix.lower() in exts:
+                        has_data = True
+                        break
+                    if child.is_dir() and any(
+                        grand.is_file() and grand.suffix.lower() in exts for grand in child.iterdir()
+                    ):
+                        has_data = True
+                        break
+            if has_data:
+                break
+        if has_data:
+            return p.resolve()
+    return None
+
+
+def find_magicbrush_dataset(override: str | Path | None = None) -> Path | None:
+    """Locate offline osunlp/MagicBrush dataset directory if downloaded."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_MAGICBRUSH_DIR"),
+        "/data7/homie/datasets/MagicBrush",
+        "/data7/homie/datasets/magicbrush",
+        "/data7/homie/datasets/osunlp--MagicBrush",
+        "/mnt/sda1/datasets/MagicBrush",
+        "/home/hongmin/datasets/MagicBrush",
+    ]
+    for pattern in (
+        "/data7/homie/datasets/*MagicBrush*",
+        "/data7/homie/datasets/*magicbrush*",
+        "/data7/homie/.cache/huggingface/hub/datasets--*MagicBrush*/snapshots/*",
+        "/home/hongmin/.cache/huggingface/hub/datasets--*MagicBrush*/snapshots/*",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    return _first_existing_dataset_dir(candidates)
+
+
+def find_imgedit_dataset(override: str | Path | None = None) -> Path | None:
+    """Locate offline sysuyy/ImgEdit (Benchmark) dataset directory if downloaded."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_IMGEDIT_DIR"),
+        "/data7/homie/datasets/ImgEdit",
+        "/data7/homie/datasets/ImgEdit-Bench",
+        "/data7/homie/datasets/imgedit",
+        "/data7/homie/datasets/sysuyy--ImgEdit",
+        "/mnt/sda1/datasets/ImgEdit",
+        "/home/hongmin/datasets/ImgEdit",
+    ]
+    for pattern in (
+        "/data7/homie/datasets/*ImgEdit*",
+        "/data7/homie/datasets/*imgedit*",
+        "/data7/homie/.cache/huggingface/hub/datasets--*ImgEdit*/snapshots/*",
+        "/home/hongmin/.cache/huggingface/hub/datasets--*ImgEdit*/snapshots/*",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    return _first_existing_dataset_dir(candidates)
+
+
 def default_results_root(override: str | Path | None = None) -> Path:
     """Choose default output directory (/data7/homie/data/vllm-omni-multi-h20 on H20, else ./results)."""
     if override:
@@ -162,6 +232,8 @@ def discover_environment(
     flux2_override: str | Path | None = None,
     clip_override: str | Path | None = None,
     vlm_judge_override: str | Path | None = None,
+    magicbrush_override: str | Path | None = None,
+    imgedit_override: str | Path | None = None,
     out_override: str | Path | None = None,
 ) -> dict[str, Any]:
     qwen = find_qwen_model(qwen_override)
@@ -169,6 +241,8 @@ def discover_environment(
     clip = find_clip_model(clip_override)
     alexnet = find_lpips_alexnet_weights()
     vlm_judge = find_vlm_judge_model(vlm_judge_override)
+    magicbrush = find_magicbrush_dataset(magicbrush_override)
+    imgedit = find_imgedit_dataset(imgedit_override)
     out_root = default_results_root(out_override)
     return {
         "repo_root": str(REPO_ROOT),
@@ -179,6 +253,8 @@ def discover_environment(
         "clip_model": str(clip) if clip is not None else None,
         "lpips_alexnet_weights": str(alexnet) if alexnet is not None else None,
         "vlm_judge_model": str(vlm_judge) if vlm_judge is not None else None,
+        "magicbrush_dataset": str(magicbrush) if magicbrush is not None else None,
+        "imgedit_dataset": str(imgedit) if imgedit is not None else None,
     }
 
 

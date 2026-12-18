@@ -149,8 +149,21 @@ def decide_per_ref_action(
         )
 
     ordered_keys = sorted(scores)
-    vals = [float(scores[k]) for k in ordered_keys]
-    sens_ref = max(ordered_keys, key=lambda k: scores[k])
+    reusable_keys = [k for k in ordered_keys if float(scores[k]) < 998.0]
+    missing_keys = [k for k in ordered_keys if float(scores[k]) >= 998.0]
+    if not reusable_keys:
+        return OnlineDecision(
+            per_ref_scores=dict(scores),
+            sensitive_ref=ordered_keys[0],
+            heterogeneity_ratio=1.0,
+            reuse_refs=(),
+            fresh_refs=tuple(ordered_keys),
+            fallback_mode="full_fresh",
+            selected_anchor_idx=selected_anchor_idx,
+        )
+
+    vals = [float(scores[k]) for k in reusable_keys]
+    sens_ref = max(reusable_keys, key=lambda k: scores[k])
     min_val = min(vals)
     max_val = max(vals)
     hetero = float(max_val / max(1e-6, min_val))
@@ -164,8 +177,8 @@ def decide_per_ref_action(
                 per_ref_scores=dict(scores),
                 sensitive_ref=sens_ref,
                 heterogeneity_ratio=hetero,
-                reuse_refs=tuple(ordered_keys),
-                fresh_refs=(),
+                reuse_refs=tuple(reusable_keys),
+                fresh_refs=tuple(missing_keys),
                 fallback_mode="late25",
                 selected_anchor_idx=selected_anchor_idx,
             )
@@ -179,9 +192,9 @@ def decide_per_ref_action(
             selected_anchor_idx=selected_anchor_idx,
         )
 
-    reuse = [k for k in ordered_keys if float(scores[k]) <= cfg.tau_reuse]
+    reuse = [k for k in reusable_keys if float(scores[k]) <= cfg.tau_reuse]
     if (
-        len(ordered_keys) >= 2
+        len(reusable_keys) >= 2
         and cfg.always_keep_top1_fresh_if_hetero is not None
         and hetero >= float(cfg.always_keep_top1_fresh_if_hetero)
         and max_val > 0.65 * float(cfg.tau_reuse)
@@ -196,8 +209,8 @@ def decide_per_ref_action(
                 per_ref_scores=dict(scores),
                 sensitive_ref=sens_ref,
                 heterogeneity_ratio=hetero,
-                reuse_refs=tuple(ordered_keys),
-                fresh_refs=(),
+                reuse_refs=tuple(reusable_keys),
+                fresh_refs=tuple(missing_keys),
                 fallback_mode="late25",
                 selected_anchor_idx=selected_anchor_idx,
             )

@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from h20_suite.h3_system_ortho_finaltest import aggregate_final36_rows
-from h20_suite.run_h20_v2 import ALL_V2_SHARDS
+from h20_suite.h4_naive_baselines import aggregate_h4_eval_rows
+from h20_suite.run_h20_v2 import ALL_V2_1_SHARDS, ALL_V2_SHARDS
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -101,7 +102,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     run_dir = Path(run_dir).expanduser().resolve()
     plan = _read_json(run_dir / "RUN_PLAN_V2.json") or {}
     shards: dict[str, dict[str, Any]] = {}
-    for sid in ALL_V2_SHARDS:
+    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS):
         obj = _read_json(run_dir / sid / "result.json")
         if obj is not None:
             shards[sid] = obj
@@ -114,6 +115,18 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
             q_rows.extend(q_obj["rows"])
     final36_qwen_merged = aggregate_final36_rows(q_rows, model_label="qwen-2509") if q_rows else None
 
+    # Merge H4B Qwen Final36 slices (H4BQ_f36_a + H4BQ_f36_b) when present & ok
+    q_h4_rows: list[dict[str, Any]] = []
+    for q_sid in ("H4BQ_f36_a", "H4BQ_f36_b"):
+        q_obj = shards.get(q_sid)
+        if q_obj and q_obj.get("status") == "ok" and q_obj.get("rows"):
+            q_h4_rows.extend(q_obj["rows"])
+    final36_qwen_h4b_merged = (
+        aggregate_h4_eval_rows(q_h4_rows, model_label="qwen-2509", split_label="Final36") if q_h4_rows else None
+    )
+
+    show_sids = list(ALL_V2_SHARDS) + (list(ALL_V2_1_SHARDS) if any(s in shards for s in ALL_V2_1_SHARDS) else [])
+
     md: list[str] = [
         "# H20 Phase-2 (v2) Multi-Reference Multi-Round Summary",
         "",
@@ -125,7 +138,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         "| Shard | Status | GPU | Wall(s) |",
         "|---|---|---|---:|",
     ]
-    for sid in ALL_V2_SHARDS:
+    for sid in show_sids:
         s = shards.get(sid)
         if s is None:
             md.append(f"| {sid} | not_present | - | - |")
@@ -271,11 +284,85 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         if final36_qwen_merged is not None:
             md.extend(_render_final36_table("Qwen-2509 (Final36 Merged H3FQ_a+H3FQ_b)", final36_qwen_merged))
 
+    # H4B: Naive External Baselines Calibration & Eval (v2.1)
+    h4_cals = [shards.get("H4B_cal_F"), shards.get("H4B_cal_Q")]
+    if any(x and x.get("status") == "ok" for x in h4_cals):
+        md.extend(["## H4B Calibration: Cal12 Frozen Naive Baselines (Cache-DiT / ToCa / RegionE / TeaCache)", ""])
+        for cobj in h4_cals:
+            if cobj and cobj.get("status") == "ok":
+                cal = cobj["calibration"]
+                md.append(
+                    f"- **{cobj['model']}** (`v2_src={cal.get('v2_cal_source')}`): "
+                    f"`Cache-DiT`: `safe={cal['cache_dit']['safe_thresh']}, fast={cal['cache_dit']['fast_thresh']}` | "
+                    f"`ToCa`: `safe={cal['toca']['safe_fresh_ratio']}, fast={cal['toca']['fast_fresh_ratio']}` | "
+                    f"`RegionE`: `{cal['regione'].get('partition_threshold') or cal['regione'].get('safe_cfg')}`"
+                )
+        md.append("")
+
+    def _render_h4_section(title: str, obj: dict[str, Any]) -> list[str]:
+        out = _render_final36_table(title, obj)
+        pdeltas = obj.get("paired_deltas") or {}
+        if pdeltas:
+            out.extend(["| Paired Comparison | N | dLPIPS [95% CI] | dE2E Speedup [95% CI] |", "|---|---:|---|---|"])
+            for k_cmp, pd in sorted(pdeltas.items()):
+                out.append(
+                    f"| {k_cmp} | {pd['n']} | {_fmt_ci(pd.get('delta_lpips_ci'))} | {_fmt_ci(pd.get('delta_e2e_speedup_ci'), digits=3, suffix='x')} |"
+                )
+            out.append("")
+        return out
+
+    h4bf = shards.get("H4BF")
+    h4bq_v = shards.get("H4BQ_val")
+    if (h4bf and h4bf.get("status") == "ok") or (h4bq_v and h4bq_v.get("status") == "ok") or final36_qwen_h4b_merged is not None:
+        md.extend(["## H4B: Strictly Naive Baselines vs Online-PerRef (AlgoOnly & FullSystem)", ""])
+        if h4bf and h4bf.get("status") == "ok":
+            md.extend(_render_h4_section("FLUX.2-klein-4B (Val12)", h4bf["val12"]))
+            md.extend(_render_h4_section("FLUX.2-klein-4B (Final36)", h4bf["final36"]))
+        if h4bq_v and h4bq_v.get("status") == "ok":
+            md.extend(_render_h4_section("Qwen-2509 (Val12)", h4bq_v["val12"]))
+        if final36_qwen_h4b_merged is not None:
+            md.extend(_render_h4_section("Qwen-2509 (Final36 Merged H4BQ_f36_a+H4BQ_f36_b)", final36_qwen_h4b_merged))
+
+        r5_all = []
+        if h4bf and h4bf.get("status") == "ok":
+            r5_all.extend(h4bf.get("r5_sessions", []))
+        if h4bq_v and h4bq_v.get("status") == "ok":
+            r5_all.extend(h4bq_v.get("r5_sessions", []))
+        if r5_all:
+            md.extend(["### H4B R=5 Multi-Round Session Amortization", "", "| Model | Case | K | R | Arm | Cum(s) | Spd | Break-Even | Mean LPIPS | Worst LPIPS | FB% |", "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|"])
+            for r in r5_all:
+                md.append(
+                    f"| {r['model']} | {r['case_id']} | {r['k_refs']} | {r['rounds']} | {r['arm']} | "
+                    f"{r['cum_total_s']:.2f} | {r['amortized_speedup']:.3f}x | {r['break_even_round'] if r['break_even_round'] is not None else '-'} | "
+                    f"{r['mean_lpips'] if r['mean_lpips'] is not None else '-'} | {r['worst_lpips'] if r['worst_lpips'] is not None else '-'} | {100.0 * r['fallback_rate']:.1f}% |"
+                )
+            md.append("")
+
+    # H4D: Optional Public Multi-Turn Datasets (MagicBrush / ImgEdit-Bench)
+    h4d_items = [(sid, shards.get(sid)) for sid in ("H4DF", "H4DQ") if shards.get(sid) is not None]
+    if h4d_items:
+        md.extend(["## H4D: Public Multi-Turn Datasets (MagicBrush / ImgEdit-Bench)", ""])
+        for sid, h4d in h4d_items:
+            assert h4d is not None
+            if h4d.get("status") != "ok":
+                md.append(f"- **{sid}**: `{h4d.get('status')}` ({h4d.get('reason', '')})")
+                continue
+            md.append(f"### {sid} ({h4d.get('datasets_found')})")
+            md.extend(["", "| Dataset | Protocol | Arm | Sessions | PSNR | LPIPS | Amort Spd |", "|---|---|---|---:|---:|---:|---:|"])
+            for sr in h4d.get("summary", []):
+                md.append(
+                    f"| {sr['dataset']} | {sr['protocol']} | {sr['arm']} | {sr['n_sessions']} | "
+                    f"{sr['mean_psnr'] if sr['mean_psnr'] is not None else '-'} | "
+                    f"{sr['mean_lpips'] if sr['mean_lpips'] is not None else '-'} | {sr['mean_amortized_speedup']:.3f}x |"
+                )
+            md.append("")
+
     summary_json = {
         "run_dir": str(run_dir),
         "plan": plan,
         "shards": shards,
         "final36_qwen_merged": final36_qwen_merged,
+        "final36_qwen_h4b_merged": final36_qwen_h4b_merged,
     }
     json_path = run_dir / "h20_v2_summary.json"
     md_path = run_dir / "h20_v2_summary.md"

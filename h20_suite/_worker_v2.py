@@ -21,6 +21,15 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H3FF": ("h20_suite.h3_system_ortho_finaltest", {"part": "final36", "model": "flux2", "case_slice": [0, 36]}),
     "H3FQ_a": ("h20_suite.h3_system_ortho_finaltest", {"part": "final36", "model": "qwen", "case_slice": [0, 18]}),
     "H3FQ_b": ("h20_suite.h3_system_ortho_finaltest", {"part": "final36", "model": "qwen", "case_slice": [18, 36]}),
+    # v2.1 Strictly Naive External Baselines (H4B) + Optional Public Multi-Turn Datasets (H4D)
+    "H4B_cal_F": ("h20_suite.h4_naive_baselines", {"model": "flux2", "phase": "cal"}),
+    "H4B_cal_Q": ("h20_suite.h4_naive_baselines", {"model": "qwen", "phase": "cal"}),
+    "H4BF": ("h20_suite.h4_naive_baselines", {"model": "flux2", "phase": "eval_flux2"}),
+    "H4BQ_val": ("h20_suite.h4_naive_baselines", {"model": "qwen", "phase": "eval_qwen_val"}),
+    "H4BQ_f36_a": ("h20_suite.h4_naive_baselines", {"model": "qwen", "phase": "eval_qwen_final36", "case_slice": [0, 18]}),
+    "H4BQ_f36_b": ("h20_suite.h4_naive_baselines", {"model": "qwen", "phase": "eval_qwen_final36", "case_slice": [18, 36]}),
+    "H4DF": ("h20_suite.h4_public_datasets", {"model": "flux2"}),
+    "H4DQ": ("h20_suite.h4_public_datasets", {"model": "qwen"}),
 }
 
 

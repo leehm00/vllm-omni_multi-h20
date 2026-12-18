@@ -56,3 +56,20 @@ bash scripts/run_h20_v2.sh
 ```
 
 After completion, inspect `<run_dir>/h20_v2_summary.md`.
+
+## Phase-2.1 Incremental Baselines & Public Datasets (`H4B` + `H4D`, `v2.1`)
+
+Adds strictly **naive pure-PyTorch** external baselines (`Cache-DiT` DBCache without TaylorSeer/SCM, `ToCa` with unified `all_image` scope, and multi-ref `RegionE` without Triton kernels), explicitly separating `Online-PerRef-AlgoOnly` (BF16 resident, no C1+C2) vs `Online-PerRef-FullSystem` (Async Packed INT8 + C1+C2), plus optional `MagicBrush` / `ImgEdit-Bench` multi-turn sessions (`H4D`, skipped gracefully if absent):
+
+```bash
+# 1. CPU preflight check
+bash scripts/run_h20_v2_1.sh --dry-run --check-inputs
+
+# 2. Run H4B + H4D incrementally, reusing Cal12 Online-PerRef/TeaCache thresholds from an existing v2 run
+bash scripts/run_h20_v2_1.sh --v2-run-dir /data7/homie/data/vllm-omni-multi-h20/<v2_run_dir>
+
+# 3. Or run standalone and point explicitly to offline MagicBrush / ImgEdit-Bench directories
+bash scripts/run_h20_v2_1.sh \
+  --magicbrush-dir /data7/homie/datasets/MagicBrush \
+  --imgedit-dir /data7/homie/datasets/ImgEdit
+```
