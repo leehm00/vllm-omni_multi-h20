@@ -1,0 +1,2239 @@
+{
+  "schema": "multiref_final36_20261218_v2",
+  "split": "final36",
+  "dataset": "OmniContext",
+  "bucket_counts": {
+    "multi_character": 6,
+    "multi_character_object": 6,
+    "multi_object": 6,
+    "scene_character": 6,
+    "scene_character_object": 6,
+    "scene_object": 6
+  },
+  "cases": [
+    {
+      "id": "fin_mc1",
+      "split": "final36",
+      "key": "055b8a8b-054e-43d0-80b8-bf9c6d58fd96",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 149,
+      "swap_partner_id": "fin_mc2",
+      "p1_prompt": "They face each other at a serene religious site.",
+      "s1_prompt": "They face each other at a serene religious site. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They face each other at a serene religious site.",
+      "r5_prompts": [
+        "They face each other at a serene religious site.",
+        "They face each other at a serene religious site. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "They face each other at a serene religious site. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They face each other at a serene religious site.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: They face each other at a serene religious site."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: They face each other at a serene religious site.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: They face each other at a serene religious site.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mc1_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "36cb24fe92f03f9b80bd9f4d272946b9efa8d3636fd90425eb3d06427277e7e9",
+          "rgb_sha256": "a0b1abb29f181fa53eb41c8c3317d9cb24924038bb9f50ad2535d869f42291fe",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "1dccb100acb4508fb816ee9a2ef1a0ee1fc71e1ed5e0aafc4d336b6d5938dfe3",
+          "original_rgb_sha256": "19e2f55297e07af1233d6e159b98421d34afc5401d23c23428366a7ee2b3558d"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mc1_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "ed72061150dedae3a045aa5ebc4eaac4cc75ee32b6f6084f3b3dfea19b4451ec",
+          "rgb_sha256": "f13bc65920ac8a7ed7958f1b98dadf6831f4a57e076592f251e810ef82ad3a23",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "45a0ad338bda1e622dfbb2e91f86a02befff324ff788df3d0c4d11fe700b479a",
+          "original_rgb_sha256": "d756a9f2cfb5a8673bab1cccdf268f7b9dccfb7e1d192824cdc0d441e87a6456"
+        }
+      ]
+    },
+    {
+      "id": "fin_mc2",
+      "split": "final36",
+      "key": "0785db93-580a-45d7-964b-401dd1e3f5cb",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 118,
+      "swap_partner_id": "fin_mc3",
+      "p1_prompt": "They cry and hug each other at a solemn religious site.",
+      "s1_prompt": "They cry and hug each other at a solemn religious site. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They cry and hug each other at a solemn religious site.",
+      "r5_prompts": [
+        "They cry and hug each other at a solemn religious site.",
+        "They cry and hug each other at a solemn religious site. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "They cry and hug each other at a solemn religious site. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They cry and hug each other at a solemn religious site.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: They cry and hug each other at a solemn religious site."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: They cry and hug each other at a solemn religious site.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: They cry and hug each other at a solemn religious site.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mc2_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "0953a77b025d7079cdd1982cb67a4d27619e9cdbd7140e7d93e010d089f68c3a",
+          "rgb_sha256": "181a4e79737b8bece1d657801b7903d0805f67f43363fe6fb84d4cd37747d032",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "3445a3c5840ee61efa095dae1270761f2d5baaf0d58ae04aee75216f81e80a38",
+          "original_rgb_sha256": "fe592f478ed8396329c4aeda0ad2e8caeffcfdac967891e103379282498c91c9"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mc2_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e22f5cf79ee896b19f576bdbcf499eceb1d2e3bd3f6b5f20136dba4d52bda9be",
+          "rgb_sha256": "199476cc44ade5da23c702af6f97a0f656e9634355500e883b7c2af83bf99f93",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "e9367240d1a74cb541b8632323f9b642546914c19d1a4f05a8547543ba5adf5a",
+          "original_rgb_sha256": "5d9baf66e48422207d4d9f4ce28cd2421f6c89c3ee3b8f5a386defb9ace4f9ed"
+        }
+      ]
+    },
+    {
+      "id": "fin_mc3",
+      "split": "final36",
+      "key": "0d3ea3f2-dfdb-47af-8f95-1ba7a1596a37",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 126,
+      "swap_partner_id": "fin_mc4",
+      "p1_prompt": "Please make the woman in image 1 stand back to back with the women from the second photo.",
+      "s1_prompt": "Please make the woman in image 1 stand back to back with the women from the second photo. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please make the woman in image 1 stand back to back with the women from the second photo.",
+      "r5_prompts": [
+        "Please make the woman in image 1 stand back to back with the women from the second photo.",
+        "Please make the woman in image 1 stand back to back with the women from the second photo. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Please make the woman in image 1 stand back to back with the women from the second photo. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please make the woman in image 1 stand back to back with the women from the second photo.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Please make the woman in image 1 stand back to back with the women from the second photo."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Please make the woman in image 1 stand back to back with the women from the second photo.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Please make the woman in image 1 stand back to back with the women from the second photo.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mc3_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "3371689ef10a451c26df0a36263b09b8129e89072012aa981667f24e7fd1fb58",
+          "rgb_sha256": "6725069a912001ade1dff73499d9261fc16a1655fe84dad368a10130a0cb492d",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "5f6d90d47328afbc51ee6cf6e6b5dee1aed487ef77bcfdf913472cb410807d9b",
+          "original_rgb_sha256": "4df31ff3f08c0d8c951c64020affc119140d7071e5a5edecf87d54715a3d7886"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mc3_ref1.png",
+          "size": [
+            416,
+            608
+          ],
+          "expected_tokens": 988,
+          "sha256": "3b5ab74255f60bf156cacb822e7a31b728e345d809bef3d6cc8b38e36cbc8cb0",
+          "rgb_sha256": "f93100d4804115488280a76fe5304c1fb4af52f5d5245b09770f2aa626bda1d3",
+          "original_size": [
+            683,
+            1024
+          ],
+          "original_sha256": "c77ece32430fbeff749619b787b6ac96e14be84d075293822f9fb3c99e6e6d6f",
+          "original_rgb_sha256": "f7361da0b81ccaef5cee65bf94b1fd5950b1d04b3bbf51ac178e638a9dcd846c"
+        }
+      ]
+    },
+    {
+      "id": "fin_mc4",
+      "split": "final36",
+      "key": "2138848d-c35d-465f-95fd-6793eac85fbd",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 124,
+      "swap_partner_id": "fin_mc5",
+      "p1_prompt": "I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square.",
+      "s1_prompt": "I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square.",
+      "r5_prompts": [
+        "I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square.",
+        "I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: I wish to see the person in the first image and the woman from photo 2 sit face to face in a public square.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mc4_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "4381e80c548e909171f44e41bc0ce4475cb9afdae4c2bd2b3283acb533202f2d",
+          "rgb_sha256": "ef998c4383bc1bfe8e5a68a7019ae2ec9059712c1d8828978ec5c5d7ca9caf6c",
+          "original_size": [
+            681,
+            1024
+          ],
+          "original_sha256": "ba462537459f3b86769827e052da68acc58a006d6bc0288f797735badc67904a",
+          "original_rgb_sha256": "c8146ffd4a393a288e5ad6123f9fbccf5d07415c572dbd821fd216d21eff47a8"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mc4_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "8bc57dccf207efe8be634fc72462010d2e9d1de3a5ad382a31f23a4d2263185e",
+          "rgb_sha256": "ee6e49343566016c610ed51ebce8e7982d68f22d1e8ecbe0731e76d54a848407",
+          "original_size": [
+            682,
+            1023
+          ],
+          "original_sha256": "b9ab93d88de72dff09b99ce803c8fb0a3d3cd2a3b9d50f80d4785a82fe544d67",
+          "original_rgb_sha256": "362cfa49f3edbc4b7ab54a808f342c0cb65721f82549b1fe4c02532ef4529251"
+        }
+      ]
+    },
+    {
+      "id": "fin_mc5",
+      "split": "final36",
+      "key": "381838fa-5d9c-4a8e-9a8c-10f0a4f78b97",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 130,
+      "swap_partner_id": "fin_mc6",
+      "p1_prompt": "They lie down together in a peaceful forest.",
+      "s1_prompt": "They lie down together in a peaceful forest. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They lie down together in a peaceful forest.",
+      "r5_prompts": [
+        "They lie down together in a peaceful forest.",
+        "They lie down together in a peaceful forest. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "They lie down together in a peaceful forest. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They lie down together in a peaceful forest.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: They lie down together in a peaceful forest."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: They lie down together in a peaceful forest.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: They lie down together in a peaceful forest.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mc5_ref0.png",
+          "size": [
+            448,
+            576
+          ],
+          "expected_tokens": 1008,
+          "sha256": "0fd6b9a2de33958ce42aac009711ba9d4ffcd4fd2932ae2dd41359aeddd76896",
+          "rgb_sha256": "fdab60991430503f8accb2881275fc111d99cfce5ed386e5f9cc7787b9890956",
+          "original_size": [
+            785,
+            1024
+          ],
+          "original_sha256": "0114c9462461be5dda9f38633359ad4fc1ff50237cdc0537081074e16a7c7474",
+          "original_rgb_sha256": "998ece92f455b24c708f8edcb899d56d597e561174d0ba3f0e451a59adf4a350"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mc5_ref1.png",
+          "size": [
+            448,
+            608
+          ],
+          "expected_tokens": 1064,
+          "sha256": "f545e92c48e9280b9c190a8e8333e2be7ef21cfba19c1efde5495deb7a817b75",
+          "rgb_sha256": "a55237585ff97f0b8cae8f165763a693d70d2ef0ebf99d8be8ad5b8535da4482",
+          "original_size": [
+            591,
+            800
+          ],
+          "original_sha256": "3e6e4cb7760db4ddaec949162a315ca974684bfc5be5087aef799ebc9eccbef6",
+          "original_rgb_sha256": "7915bc6b69c8a643994848df0fe07d81d377e70997b2d99cebedcc15be8ae168"
+        }
+      ]
+    },
+    {
+      "id": "fin_mc6",
+      "split": "final36",
+      "key": "4b340ab5-a931-497d-905e-0cb7fadddb82",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 132,
+      "swap_partner_id": "fin_mc1",
+      "p1_prompt": "They do a pinky swear at the same time in a classroom.",
+      "s1_prompt": "They do a pinky swear at the same time in a classroom. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They do a pinky swear at the same time in a classroom.",
+      "r5_prompts": [
+        "They do a pinky swear at the same time in a classroom.",
+        "They do a pinky swear at the same time in a classroom. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "They do a pinky swear at the same time in a classroom. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: They do a pinky swear at the same time in a classroom.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: They do a pinky swear at the same time in a classroom."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: They do a pinky swear at the same time in a classroom.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: They do a pinky swear at the same time in a classroom.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mc6_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "16ebe43b91e02b4a56323c58c772b1ad8c6906912fcae74e600cd93cc50e3976",
+          "rgb_sha256": "9f66daa2291615f852032eb435119781d1164f271e5654f088a0a6a8f9414b6c",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "437db4203a2cf7b8b0832544b81a2516567af70a12b63ac2bd3bb4768bd26e77",
+          "original_rgb_sha256": "7fce21f767fa8554499c26cd7b1488f65be0416e29dd4c999dc8275bd5fa391d"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mc6_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "d1b75629544103e973f35e31fb94fa457c7827161c4740245c52047c65d4cc98",
+          "rgb_sha256": "b6c68c22e26860cac91459a331552464c7f55d66c675f6c1ba4760ddc79e55dc",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "4bf93c93159b967881c4a5aee4ee1907dd7bb4d4c1dcd589f26d5c0937639ab5",
+          "original_rgb_sha256": "3f25ab435781a7b3c6f212e2fc8ad3f8508920774a6f8bb2f77cbe35abf3014f"
+        }
+      ]
+    },
+    {
+      "id": "fin_mco1",
+      "split": "final36",
+      "key": "0d52349e-5e58-4f7d-ac42-41004490534b",
+      "task_type": "multi_character_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 4,
+      "swap_partner_id": "fin_mco2",
+      "p1_prompt": "Please make the man pour tea from the teapot, holding it by the handle with care.",
+      "s1_prompt": "Please make the man pour tea from the teapot, holding it by the handle with care. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please make the man pour tea from the teapot, holding it by the handle with care.",
+      "r5_prompts": [
+        "Please make the man pour tea from the teapot, holding it by the handle with care.",
+        "Please make the man pour tea from the teapot, holding it by the handle with care. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Please make the man pour tea from the teapot, holding it by the handle with care. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please make the man pour tea from the teapot, holding it by the handle with care.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Please make the man pour tea from the teapot, holding it by the handle with care."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Please make the man pour tea from the teapot, holding it by the handle with care.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Please make the man pour tea from the teapot, holding it by the handle with care.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mco1_ref0.png",
+          "size": [
+            512,
+            512
+          ],
+          "expected_tokens": 1024,
+          "sha256": "b8ee80f2fd65e803e58a9e421dfc8973d4f55fd9fe5be530c0c0938feba35794",
+          "rgb_sha256": "67c1559f2d626db8ad7fc6255efc569b3b182939820c4031deb1bc3fdd155053",
+          "original_size": [
+            1024,
+            1024
+          ],
+          "original_sha256": "3d9849cbe6ab49adf038fec68fa1a78362ba46eaa26f9d17d52e3e23fdcd7412",
+          "original_rgb_sha256": "805c2bf146a5fea7fcfb0153acefc7e353935c2f8d9d0650d4b4793333b6f8df"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mco1_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "5767456c2fbdbf28b49fec1f7110a992f28f2b3f099a64055f430334508fd6eb",
+          "rgb_sha256": "c8026634b21c30081d463171b1b0edc31b55a543675e90d3240ead09077ab0d8",
+          "original_size": [
+            1024,
+            683
+          ],
+          "original_sha256": "6a7c809568b03747de022b91bb7fff1eeaa922ea759ddc56ce6117db9bcf146d",
+          "original_rgb_sha256": "97619855deb83ad3ddd3a4f92868dacc110f9a77f2143ba6556d17b1f64fa088"
+        }
+      ]
+    },
+    {
+      "id": "fin_mco2",
+      "split": "final36",
+      "key": "16107d5b-0ce9-4b91-923f-7f7d3377aab4",
+      "task_type": "multi_character_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 9,
+      "swap_partner_id": "fin_mco3",
+      "p1_prompt": "He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym.",
+      "s1_prompt": "He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym.",
+      "r5_prompts": [
+        "He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym.",
+        "He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: He holds the string of golden bells, shaking them to produce a soft, tinkling sound in the quiet gym.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mco2_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "2868415b062439f4484f09a015051f36949c50df308b5cf5d61fe809677884f5",
+          "rgb_sha256": "84d00c2fa4c36e1086fb449b7c3c69667a49e68f69a11e5723ec8727cdf0ff84",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "215fe1335cb919e168ab7dcd62df91fe1ca6f313d7e2de9e12e9ee4b9053103e",
+          "original_rgb_sha256": "49329a0a79e5585d5718cec901c6655f89f94f733c3294f52cdc7c6972ce8a7b"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mco2_ref1.png",
+          "size": [
+            448,
+            544
+          ],
+          "expected_tokens": 952,
+          "sha256": "9546da263b1eac725e6101b0613ec4506eb5c085ef74d7584fee63608e5b2840",
+          "rgb_sha256": "12a6df4daa9d8fef1618acafe257e77175169ce411a307c3b01c23f313bbb175",
+          "original_size": [
+            820,
+            1000
+          ],
+          "original_sha256": "927f0c79dca5b1053c2347e66b04622851c42963e94d7a9cffcec27ea639f428",
+          "original_rgb_sha256": "655170e5e6a020008cafb31b2e65a4c84508847de47a2667d6d41d0bd025ec56"
+        }
+      ]
+    },
+    {
+      "id": "fin_mco3",
+      "split": "final36",
+      "key": "1bc7ed0d-02dc-43a6-8869-62a41795626e",
+      "task_type": "multi_character_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 20,
+      "swap_partner_id": "fin_mco4",
+      "p1_prompt": "Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe.",
+      "s1_prompt": "Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe.",
+      "r5_prompts": [
+        "Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe.",
+        "Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Make the human in the second photo examine the steampunk robotic figure from img 1 closely, with a look of curiosity and awe.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mco3_ref0.png",
+          "size": [
+            512,
+            512
+          ],
+          "expected_tokens": 1024,
+          "sha256": "d512c92bc87fde6acc3c2c215ed886d3ca99209318ed4c24d222018fa8955469",
+          "rgb_sha256": "8ebfe653c57aadf6f28f58bee815b590f4a37ed3b5c36588d4175391c37c5d78",
+          "original_size": [
+            1024,
+            1024
+          ],
+          "original_sha256": "dd32be1edb3dfec34ff3b7ed52450011fd6cb6335b89789de04c3536b56e9622",
+          "original_rgb_sha256": "7000183c062e888be52066705f29bdc2227043015fa1e65d7ac60fc62c433a04"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mco3_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "249e39a2ad2117fac76eedfe8175f5eda8aa90d728588efa90e336df7af473dc",
+          "rgb_sha256": "d97fdedf7996d68c04149844075056da94d3fed1f1b92e973aa273e0638dd049",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "87812d4edbfb9af8f8ce9a4c5860d4e2a2452c0b73b0a9cc1886269d8577c4db",
+          "original_rgb_sha256": "203056f4dc4ae5a4dd5b9dc26fd7d21501a204d97c2831e2373876efa319a215"
+        }
+      ]
+    },
+    {
+      "id": "fin_mco4",
+      "split": "final36",
+      "key": "1bcc2601-0233-43bd-b9ac-2cde09b8a3f1",
+      "task_type": "multi_character_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 36,
+      "swap_partner_id": "fin_mco5",
+      "p1_prompt": "I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting.",
+      "s1_prompt": "I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting.",
+      "r5_prompts": [
+        "I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting.",
+        "I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: I want the person in image 2 to hold the pine branch with pinecones in first figure, examining the frost-covered needles and snow-dusted pinecones with curiosity, in a mountain setting.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mco4_ref0.png",
+          "size": [
+            352,
+            672
+          ],
+          "expected_tokens": 924,
+          "sha256": "cbf27ce47ea10340cc2cfcb65ac8f9feb98abc82e6e77031612f00a7b84cd79a",
+          "rgb_sha256": "6dd8ee0f26fb1be7674f19125013f41850e56017347996cd19cefdfdc9eabe53",
+          "original_size": [
+            524,
+            1024
+          ],
+          "original_sha256": "701a8f38e6f1621a478f040cacd80be8d996d385f60da1d95656d66a85d26cc7",
+          "original_rgb_sha256": "3be9cd03523f2163c5e36dacbf2bf8e69eb9343a56c418dbdd5859865748aede"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mco4_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "c1b9cd4c4543a7133a1c415f5091ba8c01efb599f2e3ec5c804cbd12edbd2019",
+          "rgb_sha256": "1d669e86857c4ac940631c04fead19f15545cc82ef96b8551ff344f0119c9175",
+          "original_size": [
+            664,
+            1024
+          ],
+          "original_sha256": "608479971f8589109abea3cf08e6e435a2fee31925b57d734f846d09cdc209b7",
+          "original_rgb_sha256": "4d504ec9057f22df3d95e451cc6d0ce744b7b6b3f6b4997bdaf3725711332b7c"
+        }
+      ]
+    },
+    {
+      "id": "fin_mco5",
+      "split": "final36",
+      "key": "1d320b20-e0ba-4c1a-a558-053aafef19cc",
+      "task_type": "multi_character_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 16,
+      "swap_partner_id": "fin_mco6",
+      "p1_prompt": "He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him.",
+      "s1_prompt": "He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him.",
+      "r5_prompts": [
+        "He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him.",
+        "He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: He softly reaches out to the kitten as it peeks out from behind the wooden staircase railing, curious and looking directly at him.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mco5_ref0.png",
+          "size": [
+            448,
+            576
+          ],
+          "expected_tokens": 1008,
+          "sha256": "ca6d1a0723af7f67d3d3de8f9663f9eb4b6d3f43922d361cee9676a0666fc538",
+          "rgb_sha256": "ffef07ea094f3f13c8f0f89f24791191b08afe8d6bd3c3ccddeaa425b9811974",
+          "original_size": [
+            819,
+            1024
+          ],
+          "original_sha256": "4c859b266bbf86f4dcf52666ed7c810c2de13a0a2d63d7b9c035990f3efdfff9",
+          "original_rgb_sha256": "10f3b34633912ed8c32603b0d77d81a894b7908d3714c359c37481e3522f6159"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mco5_ref1.png",
+          "size": [
+            448,
+            544
+          ],
+          "expected_tokens": 952,
+          "sha256": "8cb160883571ba558b9416007b27665c707ea29b988f4b1594bdce5cd3777920",
+          "rgb_sha256": "8b82397d04bfdc1973932b6a49b830397e57426dd0b962d0961993778618aab5",
+          "original_size": [
+            832,
+            1024
+          ],
+          "original_sha256": "a938656d2c64abbc75987d6c1cdfde72e50f4302421eca42f4ec97900c7577a9",
+          "original_rgb_sha256": "622adbfd5c73fcd1a549c75481c01a9e8e487b8b33a09ec70a54f06007984938"
+        }
+      ]
+    },
+    {
+      "id": "fin_mco6",
+      "split": "final36",
+      "key": "213d79c7-5dad-407c-85ba-8161686aa3fe",
+      "task_type": "multi_character_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 12,
+      "swap_partner_id": "fin_mco1",
+      "p1_prompt": "She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls.",
+      "s1_prompt": "She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls.",
+      "r5_prompts": [
+        "She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls.",
+        "She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: She gently strokes the cat curled up on her lap in a dimly lit Victorian-style study, where a single vintage lamp casts warm golden light onto the velvet armchair and polished wooden floor. The cat\u2019s fur glows subtly in the light, its wide, glistening eyes gazing up at her with a mix of curiosity and trust. Dust particles float visibly in the air, and the shadows of bookshelves stretch across the walls.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mco6_ref0.png",
+          "size": [
+            608,
+            416
+          ],
+          "expected_tokens": 988,
+          "sha256": "964bfe741eeffcb3408fb38280d46deb8565feba3b3539c84c585e380b85bc27",
+          "rgb_sha256": "f40766cc3bd4a090e0259df276e1f9c5e7bb66dccb07994035caae84102e390f",
+          "original_size": [
+            1024,
+            715
+          ],
+          "original_sha256": "07533757919183b13545869f483032523ed1c499e19ada473d4b8c41b4ff3c15",
+          "original_rgb_sha256": "7659e156e65229bc473f7703c4cd365762f4c0c96c094aa7220c696ae76eb673"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mco6_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "eda92a682677de51409a8cfb527aebba793e05f0628c5df157bfc9014c82802a",
+          "rgb_sha256": "876bb1f83f8c2826c2d886ab3b7b18852a20a87e9856803e870127a31b0f9d4b",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "7c16857ba0ecbc6001bf37a772e382b3dcb3f3eb41d05dfbee195ddd204b7738",
+          "original_rgb_sha256": "51e1c70e0766a23121c7f25e11b2542cee8fdb70f260fec94b6997c5005116de"
+        }
+      ]
+    },
+    {
+      "id": "fin_mo1",
+      "split": "final36",
+      "key": "1a942456-04ed-43d9-a22c-2a926bfcd72c",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 190,
+      "swap_partner_id": "fin_mo2",
+      "p1_prompt": "The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch.",
+      "s1_prompt": "The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch.",
+      "r5_prompts": [
+        "The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch.",
+        "The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: The wristwatch rests on the wooden table, while the kitten sits on the bed\u2019s edge, curiously watching the watch.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mo1_ref0.png",
+          "size": [
+            672,
+            384
+          ],
+          "expected_tokens": 1008,
+          "sha256": "6f25ac92868fa4272c4993d50b782bb33bc0f987758086a5350928ec7d2a149f",
+          "rgb_sha256": "8ad44086fefd7aa801beeecb982c474a476d05113d63f171596fc10d7fb2da83",
+          "original_size": [
+            1024,
+            576
+          ],
+          "original_sha256": "227bbbce27abd381db396d54520055bb926bf04f39d8fb9dc8e3b04a969c1d39",
+          "original_rgb_sha256": "1e5157968368a39d6bc5818d62a12a80582dc51291ae5ccc1aa567aebd9b3345"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mo1_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "4ac051966b4c483e05e1de77a14d2afad4c98496f111b5249b48e0cbef327b49",
+          "rgb_sha256": "0a3999e407c287e98da2ea8237cb17e2fffef7633818da64872e9f61f5f950d2",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "dade6796c226cffca0628eb382cbc72a1b786c386e643e4d16f07dd1d0bdd9c3",
+          "original_rgb_sha256": "b37e255226790f233cbd799c8230b3d6298dcd2e4e9f29e6b3cc6b2095fbf4b7"
+        }
+      ]
+    },
+    {
+      "id": "fin_mo2",
+      "split": "final36",
+      "key": "1c49cdf6-f046-4f9d-8ab7-1a4714fdd62b",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 189,
+      "swap_partner_id": "fin_mo3",
+      "p1_prompt": "Make the stack of envelopes on the dining table and hang the light fixture above the table.",
+      "s1_prompt": "Make the stack of envelopes on the dining table and hang the light fixture above the table. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Make the stack of envelopes on the dining table and hang the light fixture above the table.",
+      "r5_prompts": [
+        "Make the stack of envelopes on the dining table and hang the light fixture above the table.",
+        "Make the stack of envelopes on the dining table and hang the light fixture above the table. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Make the stack of envelopes on the dining table and hang the light fixture above the table. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Make the stack of envelopes on the dining table and hang the light fixture above the table.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Make the stack of envelopes on the dining table and hang the light fixture above the table."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: Make the stack of envelopes on the dining table and hang the light fixture above the table.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: Make the stack of envelopes on the dining table and hang the light fixture above the table.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mo2_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "84cd1d15de78734c3ffd18e4692f0c83d576b0e50e6408a1e8cef3ceefbb14f0",
+          "rgb_sha256": "82d5c51564b7c38163b15843e392a51c7914497d7b3624f1e58027cf671e71cb",
+          "original_size": [
+            1024,
+            658
+          ],
+          "original_sha256": "3507a0e1cdf60887e366c3043f5d93065029720d8c0b1cba15a5754b77213912",
+          "original_rgb_sha256": "85e939729b3761e8c6d1060f490f6b3446558ba8123e7777fb037431a6ee6231"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mo2_ref1.png",
+          "size": [
+            672,
+            384
+          ],
+          "expected_tokens": 1008,
+          "sha256": "3bec9870a0ca0278f4e6790c4df30d215daba0cdc9f0131d2334ebede222db71",
+          "rgb_sha256": "373dfae3bcbdad8fa1a2a6a81c3ccc1b0da5d8d90d2d3645c01aecf2dead4ef5",
+          "original_size": [
+            1024,
+            575
+          ],
+          "original_sha256": "a2ace22b5e3e6b6cb9d7178fb9cb1ec277610bb8aeef86bd7cdbf043a68985d7",
+          "original_rgb_sha256": "74994b0c3cd556c0051785a9d6dc59f4c7ef75535bdbd77ab573cc5bf526e466"
+        }
+      ]
+    },
+    {
+      "id": "fin_mo3",
+      "split": "final36",
+      "key": "2567743b-eb15-4948-af71-9c0a8b71636b",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 156,
+      "swap_partner_id": "fin_mo4",
+      "p1_prompt": "A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace.",
+      "s1_prompt": "A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace.",
+      "r5_prompts": [
+        "A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace.",
+        "A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: A vintage truck with a yellow and blue color scheme is parked outside a bright, minimalistic home office, while a single habanero pepper rests on the white desk, adding a pop of color to the clean workspace.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mo3_ref0.png",
+          "size": [
+            704,
+            384
+          ],
+          "expected_tokens": 1056,
+          "sha256": "733c9af87f769ec01c7e32449042e30fedb893a746c10caf42599aa8d4b7ca8e",
+          "rgb_sha256": "8a010b5ab486875f94f732905e5d7f74c573aa26aae108a1e9e83ac26ba83778",
+          "original_size": [
+            1024,
+            542
+          ],
+          "original_sha256": "c708e32b4f5b23ee0cb63c156ec163664b46105d91d3a00c1c4ced45854be958",
+          "original_rgb_sha256": "c742e1dc51419f3af010321e9f7501d614bf4d5f221e2886f03f8e9860138932"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mo3_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "10474dce7302831e60e14e783be30f266e705b8843904496a56a3391137be870",
+          "rgb_sha256": "776d74352edde165ed7268a7ecbf74cb3e3b37608dfbcb18d019a9770bc6dc15",
+          "original_size": [
+            1024,
+            680
+          ],
+          "original_sha256": "2e13dd395b48f5bdf7d4e12ae26152fb28ba8a71c4e9caa0cba0ebc0e63b1a7b",
+          "original_rgb_sha256": "4e72ce5551071baa9ad99b6f074f6e05b6a92328a1d0f39d5e81e979fdda603a"
+        }
+      ]
+    },
+    {
+      "id": "fin_mo4",
+      "split": "final36",
+      "key": "26720d30-6416-46d1-b93e-0f57d9be573c",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 177,
+      "swap_partner_id": "fin_mo5",
+      "p1_prompt": "The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store.",
+      "s1_prompt": "The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store.",
+      "r5_prompts": [
+        "The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store.",
+        "The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: The glass jar with flowers is placed on a shelf in the shop, next to the glass display case filled with assorted nuts, while the pink glass elephant figurine sits on the counter, reflecting the bright lighting of the store.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mo4_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "a1d7ef5fd52bf04a14dbc4e6e6de4c2419bab126581138173698a7fd25117d98",
+          "rgb_sha256": "cdf4c2aec57f187cde92efd49caf61f34ec2e12b940cfb859a54d824c3e2764e",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "dcd01e8514e0872283c2b380fba82fb921d26a565a469eed3068b2d43eeab062",
+          "original_rgb_sha256": "bbfd6f73f78eb09b54fb845a1dda5e408eb330daec579d63564c73e09e45abd8"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mo4_ref1.png",
+          "size": [
+            576,
+            448
+          ],
+          "expected_tokens": 1008,
+          "sha256": "1f7d2f971d1f24e62caca0efa0a17d8010aa52d904b2fe5b8ded88ad7274db9c",
+          "rgb_sha256": "bf8f968c1ee96ec5b1bdf0b5de6f38b5fbc82120d3f101d9274103578fcdf643",
+          "original_size": [
+            1024,
+            768
+          ],
+          "original_sha256": "1327b9f3e3f8c0223bfbded7b3ff35344b774ed6d42b5867cbd55cc65a24951e",
+          "original_rgb_sha256": "e026b4b3b94704a447f0e21045ab5f9e6d2892560a85b9e68a59e4e5eda615f0"
+        }
+      ]
+    },
+    {
+      "id": "fin_mo5",
+      "split": "final36",
+      "key": "3a725d8d-d710-4397-a6ad-171a947ce15a",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 178,
+      "swap_partner_id": "fin_mo6",
+      "p1_prompt": "The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby.",
+      "s1_prompt": "The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby.",
+      "r5_prompts": [
+        "The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby.",
+        "The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: The loaf of bread sits on the coffee table, while the curious calico kitten playfully paws at it from the plush rug nearby.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mo5_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "2cddfa1e1e055643db4735851b7cdfc059cbecfdeba501b53660906f83f2ed2e",
+          "rgb_sha256": "0d46b7daa491b106b02664af04d818097527c33b6dda25d99306ea73fcafb432",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "e7b989a37675c2d37c9073de45bf781015618423cfd72d253b8da3e9c0cefb1c",
+          "original_rgb_sha256": "e7be7392dd351673a4e9b61e5691625a41efb54fdfce68e6a5b6c4576c83d1f7"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mo5_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "07edaa36479a516d55c996524e1eee72e04ad9b40c526d1cb2bf87d16968eddb",
+          "rgb_sha256": "7a2b51bf2d0b568ca53490faabc5a33d71df0d26c8e0582a9cad64fd30537eda",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "53ba76d59eeae1b11fb809daac624db47640d189887f8a419237b7fda76a4d37",
+          "original_rgb_sha256": "430632dd80c91d71324eb95438e05db18da15f4c5823b26af17f7c0000c1db94"
+        }
+      ]
+    },
+    {
+      "id": "fin_mo6",
+      "split": "final36",
+      "key": "3dbfe46e-d9d4-4562-b40d-1a5980fbe0bb",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 182,
+      "swap_partner_id": "fin_mo1",
+      "p1_prompt": "The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock.",
+      "s1_prompt": "The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock.",
+      "r5_prompts": [
+        "The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock.",
+        "The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: The toy figure and the keys are on a classroom desk. A student reaches out with trembling hands as sunlight streams through the broken blinds, casting fragmented patterns across the scattered homework and a slowly ticking clock.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_mo6_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "9c29611cd9db768beb132a37fefa2fc91fc0fcb5aab73707847e0ad1288f9487",
+          "rgb_sha256": "106e1c434a3c5672ac3999c3b74126f3caac588428e1220e96d2204b3413d4ff",
+          "original_size": [
+            1024,
+            680
+          ],
+          "original_sha256": "eb449027171e8e7fe564198542935752839eecbbd853fe2fbdfe18651687b546",
+          "original_rgb_sha256": "ec5f519c238bbdb07e440e63712b784da50b0a4f52ff6952ff75f52f44a35157"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_mo6_ref1.png",
+          "size": [
+            448,
+            608
+          ],
+          "expected_tokens": 1064,
+          "sha256": "4a92b94550403f62be7fa02560908692a1018442dab4e753d9edeedb76ec9705",
+          "rgb_sha256": "69f1647bc3e824a71f5a5db03d2707ac7cb8af143e54e12f6bdae5c82a73deef",
+          "original_size": [
+            767,
+            1024
+          ],
+          "original_sha256": "d57a081d6b466e5a68122d38a52c3f9b2dea43acf3bab42dfb16336b510aa21b",
+          "original_rgb_sha256": "cd1e778c64121291a3ee9f70a32f5ad69bb93c7ad71472c4ef22cfbdafb78052"
+        }
+      ]
+    },
+    {
+      "id": "fin_sc1",
+      "split": "final36",
+      "key": "2624a9f0-eca1-428f-97b0-e8f204b9a52b",
+      "task_type": "scene_character",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 89,
+      "swap_partner_id": "fin_sc2",
+      "p1_prompt": "Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1.",
+      "s1_prompt": "Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1.",
+      "r5_prompts": [
+        "Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1.",
+        "Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Please have the human in the 2nd image and the man in the third photo shake hands in the place from figure 1.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sc1_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "a2226c0022678659322f6a6f30dba5f1b7d0a05ba42da791a02ba7ab1205bc36",
+          "rgb_sha256": "fb0ef1c77af5707b9621083f241c18eb9c5ce34ac0a085096e45f16f8682b442",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "b693eba6664a31d524dd6f74416a1b1dc1ff8ebbb4275ee909f909e3efc4450a",
+          "original_rgb_sha256": "1e144f1aef105c0b69a25e6e6b1cdaa8073ab1e2fa0036579e235fd2d5d8c3de"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sc1_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e848fa748832057fb04a6249127543ee93326f4a22d95f6927f5fa3e05a8cf34",
+          "rgb_sha256": "390bf553fde58e9aa6a60400490b124fc660131c9213401bc117d936a615c1d3",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "c08f915789fa144ad0f908bd5543c139a6977f04ccd3e648af0717cf89d36d67",
+          "original_rgb_sha256": "bd9fd8bbb006c1540d8f94d0f77b90b353899c8d3369bd2f933290f0a2823060"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sc1_ref2.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "c801546fd08e35be45f0f12f08e7fd1f1a907b7d33b5334b0d8a292f92d10902",
+          "rgb_sha256": "498e5198abd9725d71572f91e33254c96061887901cdf8d870016466908fe250",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "9795bba101f1b4ef518b804e51ab1e73a1abb8eebabd7694219e3881d86fb153",
+          "original_rgb_sha256": "9676616e9e6a0e210f070698ad058f3685c1f20b96ff0524e447c6c21ed3a172"
+        }
+      ]
+    },
+    {
+      "id": "fin_sc2",
+      "split": "final36",
+      "key": "2c3eda9c-2b46-4eff-8cd0-b609ddc1454f",
+      "task_type": "scene_character",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 97,
+      "swap_partner_id": "fin_sc3",
+      "p1_prompt": "Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area.",
+      "s1_prompt": "Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area.",
+      "r5_prompts": [
+        "Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area.",
+        "Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Please have the individual in figure 1 hug the woman from picture 2 in the context in img 3, in the modern, stylish kitchen and dining area.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sc2_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "cc80efb7dfbf2b0fc4e3432539d0bb1b5a499df1ded84ec5e6103f9899d0d7b7",
+          "rgb_sha256": "a5d86a7503d47a2ede70e895def7f898b613fb6d32dbc037e4e88ed864e0de77",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "adaa22a107e546a2b339d7ba32960f9c387c287cd2fc22cabb49df85659ef45d",
+          "original_rgb_sha256": "cdd4c193e83fa89493e791a89bde260f4311d3c276a4b432b2a43367798b0076"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sc2_ref1.png",
+          "size": [
+            448,
+            576
+          ],
+          "expected_tokens": 1008,
+          "sha256": "78795f4537b87de5159c1dcfc6b24b00a69070b989fde4fa4682d0faa9af081b",
+          "rgb_sha256": "d6f0d2051ddbe13ef6ad37fbb0628d1530e0b42079d712fcb0fc3c4b0af4aae9",
+          "original_size": [
+            818,
+            1024
+          ],
+          "original_sha256": "0ee4056523e4e778a27091584feebec268492ef69a5b24285716142daf7fba6c",
+          "original_rgb_sha256": "6ec6bd703abcb491f55900698126f09c8c960be3baf487ecf2c23bb7113e9de9"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sc2_ref2.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "5ff4a717fc159b9510a100878843e0c19195535c8639200be27531c3278c0f3d",
+          "rgb_sha256": "04f89d30545930922f98fb4b4cfc76f202f85c39ad014f5c471ebe771c4779fa",
+          "original_size": [
+            1024,
+            666
+          ],
+          "original_sha256": "1510bad20fb57e679eb3c60f63e12b34f7f31e030cdac4d9483354c6674c7b15",
+          "original_rgb_sha256": "343396e25d28a6f27087a5e98daa04b0b77b3c0cb570a93ba798e9ee1d8eaf93"
+        }
+      ]
+    },
+    {
+      "id": "fin_sc3",
+      "split": "final36",
+      "key": "0f1d8ea4-90b4-46b4-8514-9c3657ec77f8",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 66,
+      "swap_partner_id": "fin_sc4",
+      "p1_prompt": "She reads a book in a calm, indoor location.",
+      "s1_prompt": "She reads a book in a calm, indoor location. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She reads a book in a calm, indoor location.",
+      "r5_prompts": [
+        "She reads a book in a calm, indoor location.",
+        "She reads a book in a calm, indoor location. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "She reads a book in a calm, indoor location. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She reads a book in a calm, indoor location.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: She reads a book in a calm, indoor location."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: She reads a book in a calm, indoor location.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: She reads a book in a calm, indoor location.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sc3_ref0.png",
+          "size": [
+            448,
+            544
+          ],
+          "expected_tokens": 952,
+          "sha256": "d95601aa8bdaca14fdeadbac25b32c995e4aff1d106e881bf3c87c2864e0f5ef",
+          "rgb_sha256": "88ab187f92d478f54945d5e87c0c498fa04e05a4ba282dabd6d11a5a7d243723",
+          "original_size": [
+            570,
+            700
+          ],
+          "original_sha256": "f3c829052e1316080747be324e2991c0a1dcf06ce99fe14a9414100543d1e1cd",
+          "original_rgb_sha256": "17656f113e253d1345ee5b274e6627bfbe9d56f149dfbf9229bb9f7952c0e6c5"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sc3_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "0f6f3b4544e3273561b75d1fa2dd10f87da0b91f3e44079b15fd78e16b217f40",
+          "rgb_sha256": "5f65e5869d473595893cae283a5129259ecb51313b2883029e2758359276fd2e",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "d9bcc5689b1493c5a8e0ee5883f652581125aeb09614c4cc78639948fd3007d4",
+          "original_rgb_sha256": "c2d12f52cb6fb11d24167566807bfcd8e58db1ffc0848fcf8f61e36298344dc5"
+        }
+      ]
+    },
+    {
+      "id": "fin_sc4",
+      "split": "final36",
+      "key": "1c7d4a6c-d4eb-4b88-ad5e-a2bcf7449f0b",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 63,
+      "swap_partner_id": "fin_sc5",
+      "p1_prompt": "She is lying in the peaceful bedroom from the second image.",
+      "s1_prompt": "She is lying in the peaceful bedroom from the second image. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She is lying in the peaceful bedroom from the second image.",
+      "r5_prompts": [
+        "She is lying in the peaceful bedroom from the second image.",
+        "She is lying in the peaceful bedroom from the second image. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "She is lying in the peaceful bedroom from the second image. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She is lying in the peaceful bedroom from the second image.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: She is lying in the peaceful bedroom from the second image."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: She is lying in the peaceful bedroom from the second image.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: She is lying in the peaceful bedroom from the second image.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sc4_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "bd9abcaf1fda4358879e56e7b1252df1c03eee1a1a3a263736bb04817776c7b0",
+          "rgb_sha256": "d4f4d78b1aaf1d2321bc92c2d8de97b775f354920b9bae209fa2506dcb5d5e0d",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "603e421e6a7adf4463225f35bc723025e9b80544059a1c287b87aab26c34d0d1",
+          "original_rgb_sha256": "5e4b65df26629353791040c64efba34bbaa9fd7ecc89048ade2713245082db87"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sc4_ref1.png",
+          "size": [
+            416,
+            608
+          ],
+          "expected_tokens": 988,
+          "sha256": "838de487ebab3ba1e151e753b5db8e1ab6924889d1895f252dfce0dd7713ab20",
+          "rgb_sha256": "7889d5304c34b0520afeeb757a662cfa11b13b44905d625eb9763ef1f87204ca",
+          "original_size": [
+            686,
+            1024
+          ],
+          "original_sha256": "74dd3b03f3ff4c466f5f0a9df069ced13fcc0952baed0074354a7ef7b862c3f2",
+          "original_rgb_sha256": "c09f0c4f136345090cac3d3f34b53cbfc7aa2553025a9553f019e6dbea653654"
+        }
+      ]
+    },
+    {
+      "id": "fin_sc5",
+      "split": "final36",
+      "key": "499333bf-55d8-4dd2-8ef8-d20b6cb30f85",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 54,
+      "swap_partner_id": "fin_sc6",
+      "p1_prompt": "He cooks in the scene in the first picture.",
+      "s1_prompt": "He cooks in the scene in the first picture. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He cooks in the scene in the first picture.",
+      "r5_prompts": [
+        "He cooks in the scene in the first picture.",
+        "He cooks in the scene in the first picture. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "He cooks in the scene in the first picture. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He cooks in the scene in the first picture.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: He cooks in the scene in the first picture."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: He cooks in the scene in the first picture.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: He cooks in the scene in the first picture.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sc5_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "f4f4493bebd7c8b85a87f613bc7d483a97379578a38549c1908226d05a1c102b",
+          "rgb_sha256": "a61b8a10c9be09cc7ca564b3ee869c0e6866f4151dda0a50b3549941833b9ebb",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "2a350fa2c8ea08740d894e5d5a524af7f0bb866a2aff37a43908559e138d6147",
+          "original_rgb_sha256": "866ddaf9d1d6d1738380e39e2c1ee236d9d56dbdf6d5d296b4e6da0183c42a86"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sc5_ref1.png",
+          "size": [
+            608,
+            416
+          ],
+          "expected_tokens": 988,
+          "sha256": "77a58347c8dfa45f9baf190bf07364a15560288eb6d1639f354b15b657a117cd",
+          "rgb_sha256": "674ff3508562b7109fbd97ec0fabf45df5a1094217cb80af492980f7acb90a4d",
+          "original_size": [
+            620,
+            430
+          ],
+          "original_sha256": "846ed9fa377dc8f677864d9c4dd5a166a41f20616b6a8d7b4edbe050a72c61b9",
+          "original_rgb_sha256": "a51721b36e17568006e46fe5824cc06cb0f84baffce3054003a0a79a267b5e16"
+        }
+      ]
+    },
+    {
+      "id": "fin_sc6",
+      "split": "final36",
+      "key": "57b5d94f-13bf-47ec-a365-7b516d8f754b",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 59,
+      "swap_partner_id": "fin_sc1",
+      "p1_prompt": "She talks on the phone in the serene, warm-lit setting from the first image.",
+      "s1_prompt": "She talks on the phone in the serene, warm-lit setting from the first image. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She talks on the phone in the serene, warm-lit setting from the first image.",
+      "r5_prompts": [
+        "She talks on the phone in the serene, warm-lit setting from the first image.",
+        "She talks on the phone in the serene, warm-lit setting from the first image. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "She talks on the phone in the serene, warm-lit setting from the first image. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: She talks on the phone in the serene, warm-lit setting from the first image.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: She talks on the phone in the serene, warm-lit setting from the first image."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: She talks on the phone in the serene, warm-lit setting from the first image.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: She talks on the phone in the serene, warm-lit setting from the first image.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sc6_ref0.png",
+          "size": [
+            416,
+            608
+          ],
+          "expected_tokens": 988,
+          "sha256": "b47dac261ad1cc43b5d54e42eafd57795f131c45626ac7a905c08bdb3140fe01",
+          "rgb_sha256": "f2b64f497cd64f5fac92f81e9b8184055167033664cb7fe78842d2ae83791543",
+          "original_size": [
+            683,
+            1024
+          ],
+          "original_sha256": "f45fe7d778a36ab876b5b21183a51e7aa0057eea55fe09c984d0f5b7be1aa885",
+          "original_rgb_sha256": "95417aeb29a6a01901c675ea4e981109df190bfe6dfd2f1bb32b0782c785e3c0"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sc6_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e12b9b2f707cc7d62b1315bc7040b51babf326abcc32f06b85702fbe175be9cc",
+          "rgb_sha256": "bcaec3a5e81d40c59af6c37fa918a9b2fa5123edc38dd3c49cdcbc347baf085d",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "c3e8fa6a6a37f7a1abf8b16f92866809701a97a2b2dbc15eacf0850755749fc0",
+          "original_rgb_sha256": "ad693370a48f468fc69dcdee8b849a43ef125da16ef0a043b4aa8a49e6de0a31"
+        }
+      ]
+    },
+    {
+      "id": "fin_sco1",
+      "split": "final36",
+      "key": "04f5bdcb-e607-41ac-b8fc-e4b395af25f8",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 196,
+      "swap_partner_id": "fin_sco2",
+      "p1_prompt": "Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them.",
+      "s1_prompt": "Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them.",
+      "r5_prompts": [
+        "Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them.",
+        "Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Have the person play the traditional drum joyfully at the rustic restaurant table, with the ceramic cup of coffee beside them.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sco1_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "275cce4ac1b2106af105ef1de88ae432044ac10a7b7af1bc92e257bf3ddc6348",
+          "rgb_sha256": "1223e50e5b4217a7b931080bd745733bbcca0587abdbdfcf0761421474cec2ef",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "cd1fe29b95c5f8429765293ef820c94b7a85288baeef9a42e161b7a17e20e3a9",
+          "original_rgb_sha256": "5cb6482f57c60c08eec9fccdec38b8bb1220b9a4f4d059ffc824c9b085acf206"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sco1_ref1.png",
+          "size": [
+            448,
+            608
+          ],
+          "expected_tokens": 1064,
+          "sha256": "4a2951e650948b8b5a4ca2ee0bcefd7616fe431972686404c49dfe1795267739",
+          "rgb_sha256": "fad2f64425d100f44b29bd1de947102d24db611ca0110693d4870405af932b8a",
+          "original_size": [
+            768,
+            1024
+          ],
+          "original_sha256": "2b552a8e794232ee5a72ed1aaa5dc99a9e8154ced3db1d48b2d0beb780414bf5",
+          "original_rgb_sha256": "556e1f9a2d6ddddf9e453323f36326ab8f706665b77e5c7ce405a1cdfcc65bc1"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sco1_ref2.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "6d52bf8b3fbdc2d89120a729179400badeca0c47959710d4f5eeed2d140bc52c",
+          "rgb_sha256": "b56aeb25d64e5e1aa935d5703d86206f7cb00d472df881cb443a51c687495623",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "820a3718eaa184452f356ae934a7b335d6afb36f59c8436cbdff963179710421",
+          "original_rgb_sha256": "752d3158dcdb24e85486a89cd96519a94131fd1518127b74071ab4a45e539ba5"
+        }
+      ]
+    },
+    {
+      "id": "fin_sco2",
+      "split": "final36",
+      "key": "0c3346b7-db05-4ae0-bf87-58cd901b2562",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 154,
+      "swap_partner_id": "fin_sco3",
+      "p1_prompt": "He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground.",
+      "s1_prompt": "He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground.",
+      "r5_prompts": [
+        "He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground.",
+        "He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: He stands in the grand cathedral in formal attire, while the heron with the fish remains outside on the wet ground.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sco2_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "238cb060cf4905b9b30ae3ccb40a200007b8ecddacb42409163e6653fc2b5ef1",
+          "rgb_sha256": "c2c3525726b3269cd9323e7fb8f795272410eb11d5837d6bf55074e114fcfa87",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "8e964ef461d9b473dfa003998fba0d5e3728efdad5df10203e690559ab250801",
+          "original_rgb_sha256": "71fc9fd8d68364ea9e4503ef4c416dabbcdfcf7e2c2b2c8c13a19166632ba4db"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sco2_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "d96bb9829772d0ddea8b4bfeffe99f6da41adc9816e344e6de45729234a90d57",
+          "rgb_sha256": "6c95cd78e13272eb55fcbd52a3afb38c20e6c94b153f71d344eefdd70652a208",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "3c7f3a144716f035558899da836a225023c5d8048c99853edf95637ae972d42f",
+          "original_rgb_sha256": "c8aba5c76c73537ce48f6cb636196e379df3d00d98c84bc9122f6d06e3a5778f"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sco2_ref2.png",
+          "size": [
+            608,
+            448
+          ],
+          "expected_tokens": 1064,
+          "sha256": "3a4b5d9a0ad07f567f3ce315fb4458a41b2153a75b722c34137ab836ee946199",
+          "rgb_sha256": "17cbd8f521d300b74d557131c3711ae4b89cc757f84c232597942a20d73b2eb7",
+          "original_size": [
+            1024,
+            760
+          ],
+          "original_sha256": "dd307c505a29cf2c79a6055a01ddaee948d8388a89f3749c77cc520552afe1e5",
+          "original_rgb_sha256": "208860d7490bea03bfdf47afd1db5272f18be11865e29fe9aff8da8b01cb31ae"
+        }
+      ]
+    },
+    {
+      "id": "fin_sco3",
+      "split": "final36",
+      "key": "19366c23-f38a-496d-ab21-ffb75ea044bc",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 167,
+      "swap_partner_id": "fin_sco4",
+      "p1_prompt": "Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows.",
+      "s1_prompt": "Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows.",
+      "r5_prompts": [
+        "Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows.",
+        "Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Have the man from the first image stand thoughtfully by the kitchen island in the modern kitchen from the second image, while the ripe strawberry from the third image rests on the countertop, catching the light from the large windows.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sco3_ref0.png",
+          "size": [
+            416,
+            608
+          ],
+          "expected_tokens": 988,
+          "sha256": "55154d53ba5eb609dfdb819f1b619e5d7ec007efbe24559e829607886010e355",
+          "rgb_sha256": "9317ac7a376e935fb681d4094a7d01befcb6da21484b71e8cce513f30b3405d3",
+          "original_size": [
+            683,
+            1024
+          ],
+          "original_sha256": "b244a70c5daa2e0f680dcf4f064bb6134e1d2f6078be68c008ce616ecb284471",
+          "original_rgb_sha256": "633fa7cb77761b25a2bebaffe7d18624da7ded34224f9dfe56a0f8cc86743dd1"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sco3_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "4f1945bdf744ca41bec48bf48028c8d0c7abf896b72824f25d0ef53103bfa27d",
+          "rgb_sha256": "b91c320d7801fc05201793469a2d21b88d498f700731fee31228d31499c2db5b",
+          "original_size": [
+            1024,
+            683
+          ],
+          "original_sha256": "cfffd4ee52476d7faff69122d2ac21432ce95bb676f658d3667e42ef0acb5e1f",
+          "original_rgb_sha256": "d28773a76187a8ff769877ff9bcce7ae2db76ac7dc5a28da7853c75bb77ac36b"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sco3_ref2.png",
+          "size": [
+            608,
+            448
+          ],
+          "expected_tokens": 1064,
+          "sha256": "fd8535ea3e344edc1e3b4ba1824cd343857c2d4e1acce2a2ec30385957ae3bc1",
+          "rgb_sha256": "eb82674fcea36346b3022d09fa01519bede6cb460b919f8df53f49d069ff2180",
+          "original_size": [
+            1024,
+            730
+          ],
+          "original_sha256": "bea369f537b8cc115446bf573d7a9487486bd909ed8d2ca7fce1e84acb037d9b",
+          "original_rgb_sha256": "7281e4d77eab6bce66d7b641c9cd4c78f1396cd52c00e0ef0dbe6314703bd7c1"
+        }
+      ]
+    },
+    {
+      "id": "fin_sco4",
+      "split": "final36",
+      "key": "1c52b798-1ea6-4d24-a0ea-2bf2373eb71a",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 198,
+      "swap_partner_id": "fin_sco5",
+      "p1_prompt": "Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them.",
+      "s1_prompt": "Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them.",
+      "r5_prompts": [
+        "Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them.",
+        "Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Have the person from the first image adjust their collar while sitting at the workspace on the black folding table in the second image, with the lush green plant from the third image placed beside them.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sco4_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "fc48be46cb3c05a043503eec90b284cbfa2a46e8a3c2adcf184e384550d16c41",
+          "rgb_sha256": "36fc3bff999ef419a317deb318152d1b9accb8d705b5c98a0d9fa877eb6b0e36",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "dfc633d582239532f3ad3370078442aa04b14d86c49d11b6dac438a7f14017a3",
+          "original_rgb_sha256": "15307b37aba14710dcd039438a45a2b19368f6b09264c3043b92f57db5010ac5"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sco4_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "ce0c63b045a6aabf2e13e6106ab0009a18ef30477eb84af1a399fd0837d996f7",
+          "rgb_sha256": "29a5957429dee0a2226ceef11a076f0833682fd23062922e005b3356ff80b9d9",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "d1043c66989081b437448cd496b192e7d95b373dc73d29b6020011b51cb34d25",
+          "original_rgb_sha256": "9c61ac743dae547a16cfbe55873f2d11c494d2c63bf67f271d2c9ff19d187165"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sco4_ref2.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "04a26ff9586fd7aaa88ffec0ca00a76f38f2b3fc10cad408fea9d7e7f4a44271",
+          "rgb_sha256": "f381944f92d84c990fda9f078ba27d914dcf0662920457a848caff733cf8bfd8",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "0a3e432f41a9e3615485df1a0ffbddcc48ad353022d698f10d6cf791408ad197",
+          "original_rgb_sha256": "af670c4b076103762fb3737b661c37151501b664bc7acd69686250458c854479"
+        }
+      ]
+    },
+    {
+      "id": "fin_sco5",
+      "split": "final36",
+      "key": "1d9be46c-65c6-4ec2-87dd-ad1a7559ce49",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 175,
+      "swap_partner_id": "fin_sco6",
+      "p1_prompt": "The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window.",
+      "s1_prompt": "The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window.",
+      "r5_prompts": [
+        "The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window.",
+        "The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: The person sits at a wooden pew in the church, while the dew-covered leaf lies beside them, glistening in the soft light filtering through the large window.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sco5_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "6e3246218fffc770a3aa64ed6cb77bfa1be4a896a07a5cf24927cae6c9bb2009",
+          "rgb_sha256": "7dc2c8325d50f7e476c62a733a69655ab52af116a82a74a40d7e761265196532",
+          "original_size": [
+            1024,
+            684
+          ],
+          "original_sha256": "fdeed028b1e22af72f9c5be6008dc185cf1c4b240581a7ab10e9f980272c6626",
+          "original_rgb_sha256": "b636a8c2f561bbd21dfaa7c9140324b819da154dc182f9db13aebcd60bcd6d1a"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sco5_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "f055c70c572c0e338ecc22202009dbc0939a50896ebad9f92285438fc7ed4783",
+          "rgb_sha256": "edc49e883bfc1c5e42b7004ddfd56ec65a39ff3f07d7309b81332e57aab35b8b",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "4274ce5b5b48d93ea401796e13e447b943ead87067c127f1bb0f0ede8a99f8c6",
+          "original_rgb_sha256": "a52ad2d1a52432df122652ba18d0a2824753b2b59e0189c602d3b57ced2b9036"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sco5_ref2.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "7b8495a1158e7c37fa3c56dc7b04ee138ac4c97e04ab57315282ec68f235d376",
+          "rgb_sha256": "539b751059bd9f1f39ec7c135dc019b4c8b95e107b1c503d5cf1ad3b100cf017",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "e8f38ce4c2cc2ae73f0753692a4ab21c3fe207b54ce54a93af35b4403b56f513",
+          "original_rgb_sha256": "f61c849273404811a87b67658387c17d16f84d784a8ab9114ae967cc3cedd113"
+        }
+      ]
+    },
+    {
+      "id": "fin_sco6",
+      "split": "final36",
+      "key": "2a379e20-738d-4965-8d8f-d84964495b09",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 189,
+      "swap_partner_id": "fin_sco1",
+      "p1_prompt": "Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork.",
+      "s1_prompt": "Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork.",
+      "r5_prompts": [
+        "Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork.",
+        "Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork."
+      ],
+      "head_swap_prompt": "Integrate the newly provided primary subject cleanly while keeping the rest of the scene consistent: Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork.",
+      "tail_swap_prompt": "Replace the secondary element using the newly provided reference while keeping the main character's identity intact: Have the person from the third image stand among the classical columns in the second, holding the pecan pie from the first image on a silver fork.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_sco6_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "bd67e580632c10633f4a2ceab706307ed91a3cae1b3f14fe9a71f06e9d1ab69d",
+          "rgb_sha256": "7f7cf80ce23da6287e90f90963c63d22c7f09395eea3f7b72a5dff1d47659d8c",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "b16437b40069c2db201fde96c8eb6414316c85671e22d1025a23526db86faf3e",
+          "original_rgb_sha256": "91e9d35d8d7f136cc7c2162f171c62db9333de4aa5dc8620415f57a25bcd740d"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_sco6_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "f337852e34372cec666c497727cd64c309be9257cd95f7ea89d899715a85a498",
+          "rgb_sha256": "6c93e1872b290ffbb05aa4be1107bc585d97d341237294aa57cb94f573b56a82",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "942593ed399f791aacff259f6113da12e8a593bbf1d0bc17a88e14083724930e",
+          "original_rgb_sha256": "b5ead1489d8d85c008c2097519cb0fa5042e3ea1f8a765a41dabad0abdaf5b1a"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/fin_sco6_ref2.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e2575e46a670de62eb97b5348eda0b7b6d7d8fe69cc01824a25ac11b13087d9d",
+          "rgb_sha256": "0af2d07e640e488d04e1682733e33c42926063a6a1b346a5fc4ea520bd7dd076",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "25401b6afa85d29ad8bd1a780de900e5a67b686d20c0605301880bfe19d0bcef",
+          "original_rgb_sha256": "d1c24662624516dca262cc619037e0f9c45567c272f0909d27ee78dc63e7da0b"
+        }
+      ]
+    },
+    {
+      "id": "fin_so1",
+      "split": "final36",
+      "key": "1a9d4f5f-5544-48b4-b466-07321f1c7ba3",
+      "task_type": "scene_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 135,
+      "swap_partner_id": "fin_so2",
+      "p1_prompt": "Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image).",
+      "s1_prompt": "Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image). Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image).",
+      "r5_prompts": [
+        "Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image).",
+        "Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image). Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image). Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image).",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image)."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image).",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: Transfer the seagull from the outdoor setting (first image) to the cozy reading nook (second image).",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_so1_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e26eb197a78042ff2ec2e80036ad47381ec10411ceb1aa7b2e745450e0a1c851",
+          "rgb_sha256": "41d3b3651af9490915cc18f951cdd177ab5672489a84e846ab4ac608df510f7d",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "18e6f34444fc8233d41af0bf58e3f379424fcc9d33040374b3a8646569328adb",
+          "original_rgb_sha256": "34846db975bffd953e223b20003d843653835902f99973f327712fd3966ce7a1"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_so1_ref1.png",
+          "size": [
+            448,
+            608
+          ],
+          "expected_tokens": 1064,
+          "sha256": "88c1dcf97af86f5c082bb7015e327fe345d52b5536e457c25de257219c5eef27",
+          "rgb_sha256": "5c7b88be62a460ec2d696fff1af07afa308dd5de1b16a64f175fe7aa88275ca5",
+          "original_size": [
+            767,
+            1024
+          ],
+          "original_sha256": "394dea56aec2161badecc89f6c803803843de1c9d73bf6e5f6a6cf1aabdc2c7c",
+          "original_rgb_sha256": "a2309859d27ee4fcfb21daa2bdb8584b727ea72a3af0d1a859fc457c2f69a7ef"
+        }
+      ]
+    },
+    {
+      "id": "fin_so2",
+      "split": "final36",
+      "key": "1b971b09-6c0c-42a8-a57b-811032f54ee2",
+      "task_type": "scene_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 147,
+      "swap_partner_id": "fin_so3",
+      "p1_prompt": "Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere.",
+      "s1_prompt": "Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere.",
+      "r5_prompts": [
+        "Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere.",
+        "Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: Have the lizard from the rock image climb gracefully onto the ornate golden dome of the grand church, basking in the overcast light while the intricate architectural details provide a textured backdrop, with the trees swaying gently in the somber atmosphere.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_so2_ref0.png",
+          "size": [
+            448,
+            608
+          ],
+          "expected_tokens": 1064,
+          "sha256": "f05b1c002a32b1ba6f7833e50da40238ce3b5161035333c1ced5abf0e6901fd4",
+          "rgb_sha256": "1ac5b11218855158943094cdd1e2bccf54adaaf06ce8a2fb51e995e8dd821e58",
+          "original_size": [
+            768,
+            1024
+          ],
+          "original_sha256": "924682154bfdb44510f4369cb1d0b1c14ffdcf7d09d3a6ea1d97795dec3bccc2",
+          "original_rgb_sha256": "5175a872fc9dcb9099d7647e94a1e2ec80a5613696e8fc83530878a0ed68799d"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_so2_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "6a38d0a63de31e2cfa8cb251b00c45820f8258440261d8ba0cbd53423e16671d",
+          "rgb_sha256": "05dd5338c3c50954a1f475561ab9e8f7ac2f6f89096f88285a9870e716d63013",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "f6c5e236e391b04dfd1eb4b62ef3994c49997c79610f7649a740bb80d4fd0ba6",
+          "original_rgb_sha256": "48c5d2eefd42ad9a095b86aa3d28e0fd8ff0947e0ea13cf388ddc032c1990287"
+        }
+      ]
+    },
+    {
+      "id": "fin_so3",
+      "split": "final36",
+      "key": "2540ac06-4380-4f1d-a5f1-6e33fbbc0486",
+      "task_type": "scene_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 101,
+      "swap_partner_id": "fin_so4",
+      "p1_prompt": "The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room.",
+      "s1_prompt": "The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room.",
+      "r5_prompts": [
+        "The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room.",
+        "The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: The pink rose from image 1 rests delicately on one of the benches in the gallery from image 2, its vibrant petals contrasting with the muted tones of the room.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_so3_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "07c7cc5f48f2f5d32ca14217ca474651775978d273bf48db3ad1e6b52c5b7965",
+          "rgb_sha256": "56795756850157e3050c307c16d152f70026767251d20a3418513fda49642a37",
+          "original_size": [
+            1024,
+            680
+          ],
+          "original_sha256": "2f0f66b6ea260c5bea85aedcdc0dd159d2cac9eefbfbf7edef389129911ff487",
+          "original_rgb_sha256": "207c3ea9cf00d44a34d9313cfeb280dbac222767f5a72b3a9591fcfaacf689f7"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_so3_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "6e2bfdda8a2270280ea8865c44122b69200110f7de8b3ab4e5d0bc8ed389bc6e",
+          "rgb_sha256": "2f26b03c364cc98ab01a711bae08a5603f1b69e184af8e40617e00a135ce658a",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "daae1768a52215b6f8346ca107ed9261b55b86ff119cceea6c2f3b645d170ab3",
+          "original_rgb_sha256": "5ca0d1e2bac7cbc460fa6d895be45d2d547f448aa7c37c86867cf5c3df67d9da"
+        }
+      ]
+    },
+    {
+      "id": "fin_so4",
+      "split": "final36",
+      "key": "2a038d7e-fab9-456e-87ca-353caac95ff5",
+      "task_type": "scene_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 109,
+      "swap_partner_id": "fin_so5",
+      "p1_prompt": "Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze.",
+      "s1_prompt": "Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze.",
+      "r5_prompts": [
+        "Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze.",
+        "Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: Perched gracefully on one of the wooden benches, the young cat observes the vibrant autumn foliage, its curious gaze reflecting the serenity of the traditional Chinese temple nearby, while the colorful ribbons from its recent triumph flutter gently in the breeze.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_so4_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "a05b55597b217a4bf372ed73ba3ae9c5590e57b972cf8e61166dfd46b195a465",
+          "rgb_sha256": "099c36cf937c30ec4d7e8084ee76f6d1b13f28f2e71f9eb76d7eca967d13a24c",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "cf53bf19d323f136a57051fd1d69d5eff98d0d0df1ec151fcf4a5be155ec0827",
+          "original_rgb_sha256": "70e3dc6f464e443b27b143efef1f4163275ef2d53a9da379fcc4898f6b2910c9"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_so4_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "dfbbead7204727858c8fcec40b45db41d59ad61c57531c475b1e0b277605747b",
+          "rgb_sha256": "6d10853ca3e744cf5c87121bf16707c16500f80c11b729721075cf34b6d2116f",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "6f8583199be869bb6b3dc595b6d61dbf2d4b81d6001877b56d5dee221a087ccc",
+          "original_rgb_sha256": "880077ee49c0b220bd4d2b1e9e105c9565e1eafc908bf911dbedc8d09be575d7"
+        }
+      ]
+    },
+    {
+      "id": "fin_so5",
+      "split": "final36",
+      "key": "2fd87eb7-08e8-42e8-93ca-d1c607f6954e",
+      "task_type": "scene_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 102,
+      "swap_partner_id": "fin_so6",
+      "p1_prompt": "Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene.",
+      "s1_prompt": "Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene.",
+      "r5_prompts": [
+        "Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene.",
+        "Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: Have the barn owl from the close-up image perch on the cushioned chair next to the desk in the cozy home office scene.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_so5_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "757e596ccfb7ac137a9561d11a959023f418be28ebc76d20dfd32b8b7f2ced6b",
+          "rgb_sha256": "7a90870c09ab7613aaa180a7be4c81e22ee60a6600f74f214670adfccb893795",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "80fab62734010721124ef04b75835ee6c6f7bb4ddf99b5d22e17fa889ba6c647",
+          "original_rgb_sha256": "d80b6a0df387ca9118b93e2850eec5022888cc171364f99f66dca4c21e6370b9"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_so5_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "8539994134fad91deb0f7cda5419d8b21ffd6c2df0ed6453e1996dfede67d398",
+          "rgb_sha256": "567ca5e35e4eb4ff819b30dd5a1d6714e8e433054010dba8ca7ada07c33b7b35",
+          "original_size": [
+            1024,
+            680
+          ],
+          "original_sha256": "e5f81c93c75d182bc62f4befe8fe5fd7b9d0122e5d6df9806e00a9cf592ff1f2",
+          "original_rgb_sha256": "7c33374f0a4a229f858e86f4871cc19fb27b1e14f3daf8360268a049f3d3a97d"
+        }
+      ]
+    },
+    {
+      "id": "fin_so6",
+      "split": "final36",
+      "key": "324d3c7c-d5d9-4bf9-a998-a868a7ac54c9",
+      "task_type": "scene_object",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 143,
+      "swap_partner_id": "fin_so1",
+      "p1_prompt": "Place the toy Volkswagen Kombi on the reception counter in the modern interior space.",
+      "s1_prompt": "Place the toy Volkswagen Kombi on the reception counter in the modern interior space. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+      "s2_prompt": "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Place the toy Volkswagen Kombi on the reception counter in the modern interior space.",
+      "r5_prompts": [
+        "Place the toy Volkswagen Kombi on the reception counter in the modern interior space.",
+        "Place the toy Volkswagen Kombi on the reception counter in the modern interior space. Keep every reference subject's identity and exact layout unchanged, enhancing subtle surface textures and soft key lighting.",
+        "Place the toy Volkswagen Kombi on the reception counter in the modern interior space. Keep all subject identities intact while adding delicate rim lighting and crisp micro-contrast.",
+        "Transform the environment of this exact multi-reference scene into a warm sunlit stone courtyard at golden hour while strictly preserving every subject's appearance: Place the toy Volkswagen Kombi on the reception counter in the modern interior space.",
+        "Place all subjects from this scene under cool blue-hour architectural lantern lighting with clean photographic depth of field while preserving every identity: Place the toy Volkswagen Kombi on the reception counter in the modern interior space."
+      ],
+      "head_swap_prompt": "Use the newly provided primary object while preserving the secondary elements and overall arrangement: Place the toy Volkswagen Kombi on the reception counter in the modern interior space.",
+      "tail_swap_prompt": "Swap in the newly provided secondary object while keeping the primary subject and composition unchanged: Place the toy Volkswagen Kombi on the reception counter in the modern interior space.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/fin_so6_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "8daa320a3f8111873d07067f2f7143487c4481423e0cec16daccc5a0c70029e3",
+          "rgb_sha256": "ec8e04fbc066e9f016f52b1ef60826b8b4cd5f6740e109d04dc6b7c08c949240",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "9f5d033bdbba925f6562c359fa981a9c011bf8b2540704dd7f4338ca6047a360",
+          "original_rgb_sha256": "dbdcbbfa1c3f70c0e53f503e44754c49f2c2582ba39fd813e9e31ed47309963f"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/fin_so6_ref1.png",
+          "size": [
+            416,
+            608
+          ],
+          "expected_tokens": 988,
+          "sha256": "d249d68664c864fb3781c47e1d967110e54f3d7c2456af680a406727462c9b95",
+          "rgb_sha256": "28ffdc875f73a66d90897d002b3a1b7444f6345bd97cb26f09941c2c6cebf598",
+          "original_size": [
+            683,
+            1024
+          ],
+          "original_sha256": "e8b317cee851d11784bac0a6b0e4433e82a0375e018cbb812439a2558e7cc4c1",
+          "original_rgb_sha256": "bb266ccc056fb2475970fdaaa0656d6cc6dc6db836228619632ba507ea5e40d2"
+        }
+      ]
+    }
+  ]
+}

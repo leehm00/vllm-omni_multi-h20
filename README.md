@@ -30,3 +30,29 @@ bash scripts/run_h20.sh
 ```
 
 After completion, print and copy back `<run_dir>/h20_summary.md` (default under `/data7/homie/data/vllm-omni-multi-h20/...`).
+
+## Phase-2 Publication Suite (`H0`–`H3`, `v2`)
+
+The `v2` suite adds a two-stage publication-grade evaluation across 5 strictly-disjoint asset bundles (`188` SHA-verified files across `multiref_dev6`, `waterfall_k1_4`, `multiref_cal12`, `multiref_holdout12` (`Val12`), and `multiref_final36` (`Final36`)):
+
+- **Stage 1** (`H0`, `H1F_cal`, `H1Q_cal`):
+  - **`H0`**: Fair uninstrumented timing audit (`Native-Uninstrumented` vs GPU probe vs old CPU probe + `Resident-BF16` preload accounting), packed single-DMA INT8 vs unpacked pinned/paged transfer breakdown, and single-pass live vs static schedule parity.
+  - **`H1F_cal` / `H1Q_cal`**: Threshold calibration on `assets/multiref_cal12` (`Cal12`) producing frozen `frozen_calibration_{flux2,qwen}.json` (`Online-PerRef`, `Strong-Within-PerRef`, `TeaCache-Safe`, `TeaCache-Fast`). Zero peeking into `Val12` or `Final36`.
+- **Stage 2** (`H1F`, `H1Q`, `H2F`, `H2Q`, `H3S`, `H3FF`, `H3FQ_a`, `H3FQ_b`):
+  - **`H1F` / `H1Q`**: 10-arm `Val12` comparison (`Native`, `Strong-Within-PerRef`, `TeaCache-Safe/Fast`, `Cross-WholeBundle`, `Cross-Fixed-Safe`, `Fixed-Ref0`, `Random-PerRef`, single-pass `Online-PerRef`, `Oracle-PerRef`) with `PSNR/SSIM/LPIPS/CLIP-T/Per-Ref CLIP-I` and paired 95% bootstrap CIs.
+  - **`H2F` / `H2Q`**: `R=5` matched-seed sessions (`512²` & `1024²`), `S3` head/tail swap, `S4` dynamic `Add-Ref`/`Drop-Ref` Pre-RoPE remapping, and `R=10` `CleanAnchorPool` ablation.
+  - **`H3S`**: Real host-RAM constrained `LRU vs ValueDensity` eviction, tight-RAM calibrated simulator, packed single-DMA vs unpacked INT8 2-session PCIe contention, and orthogonal composition (`Online-PerRef + Probe E + AttnPrune-75%`).
+  - **`H3FF` / `H3FQ_a` / `H3FQ_b`**: Strictly frozen `Final36` (`108` eval points/model across all 6 OmniContext categories; optionally pass `--enable-vlm-judge` when offline `Qwen2.5-VL` weights exist).
+
+```bash
+# 1. Preflight verify all 5 asset bundles + calibration setup
+bash scripts/run_h20_v2.sh --dry-run --check-inputs
+
+# 2. Fast GPU smoke (~10-15 min across idle GPUs)
+bash scripts/run_h20_v2.sh --mode smoke
+
+# 3. Full formal Phase-2 H20 suite (auto-resumable via --resume <run_dir>)
+bash scripts/run_h20_v2.sh
+```
+
+After completion, inspect `<run_dir>/h20_v2_summary.md`.

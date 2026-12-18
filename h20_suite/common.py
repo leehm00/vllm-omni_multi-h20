@@ -146,3 +146,40 @@ def skipped_shard_result(shard_id: str, reason: str, out_dir: Path, env_info: di
     md = f"# {shard_id} Skipped\n\n- **Status**: `skipped_missing_model`\n- **Reason**: {reason}\n"
     write_shard_outputs(out_dir, payload, md)
     return payload
+
+
+def skipped_by_flag_result(shard_id: str, reason: str, out_dir: Path, env_info: dict[str, Any]) -> dict[str, Any]:
+    payload = {
+        "shard": shard_id,
+        "status": "skipped_by_flag",
+        "reason": reason,
+        "env": env_info,
+    }
+    md = f"# {shard_id} Skipped by Flag\n\n- **Status**: `skipped_by_flag`\n- **Reason**: {reason}\n"
+    write_shard_outputs(out_dir, payload, md)
+    return payload
+
+
+def synthesize_r5_prompts(case: dict[str, Any]) -> list[str]:
+    """Build a deterministic 5-round multi-round prompt sequence for any registered bundle case."""
+    r5 = case.get("r5_prompts")
+    if isinstance(r5, list) and len(r5) >= 5:
+        return [str(p) for p in r5[:5]]
+    p1 = str(case.get("p1_prompt", "Combine all reference subjects cleanly in one coherent scene."))
+    s1 = str(case.get("s1_prompt", p1))
+    s2 = str(case.get("s2_prompt", s1))
+    return [
+        p1,
+        s1,
+        s2,
+        f"{s1} Shift the ambient lighting toward warm golden-hour rim light while preserving every reference identity.",
+        f"{s2} Place the scene under crisp cool studio lighting with consistent subject geometry.",
+    ]
+
+
+def synthesize_r3_prompts(case: dict[str, Any]) -> list[str]:
+    """Build a deterministic 3-round cross-seed evaluation chain following the Round-0 anchor."""
+    s1 = str(case.get("s1_prompt", case.get("p1_prompt", "")))
+    s2 = str(case.get("s2_prompt", s1))
+    s3 = f"{s1} Keep the identity and proportions consistent while shifting to soft twilight atmosphere."
+    return [s1, s2, s3]

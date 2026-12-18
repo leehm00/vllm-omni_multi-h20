@@ -15,7 +15,7 @@ import torch
 from PIL import Image
 from skimage.metrics import structural_similarity
 
-from .env_paths import find_clip_model, find_lpips_alexnet_weights
+from .env_paths import find_clip_model, find_lpips_alexnet_weights, find_vlm_judge_model
 
 
 def rgb_sha256(image: Image.Image) -> str:
@@ -133,18 +133,47 @@ class OfflineClipImageMetric:
             self._model = None
             self._processor = None
 
+    @staticmethod
+    def _extract_feature_tensor(out: Any) -> torch.Tensor:
+        if isinstance(out, torch.Tensor):
+            return out
+        return getattr(out, "pooler_output", out[0])
+
+    def _encode_images(self, images: list[Image.Image]) -> torch.Tensor:
+        import torch.nn.functional as F
+
+        inputs = self._processor(images=[im.convert("RGB") for im in images], return_tensors="pt")
+        with torch.inference_mode():
+            out = self._extract_feature_tensor(self._model.get_image_features(**inputs))
+            return F.normalize(out.float(), dim=-1)
+
+    def _encode_text(self, text: str) -> torch.Tensor:
+        import torch.nn.functional as F
+
+        inputs = self._processor(text=[str(text)], padding=True, truncation=True, max_length=77, return_tensors="pt")
+        with torch.inference_mode():
+            out = self._extract_feature_tensor(self._model.get_text_features(**inputs))
+            return F.normalize(out.float(), dim=-1)
+
     def __call__(self, img_a: Image.Image, img_b: Image.Image) -> float | None:
         if not self.available or self._model is None or self._processor is None:
             return None
-        import torch.nn.functional as F
-
-        inputs = self._processor(images=[img_a.convert("RGB"), img_b.convert("RGB")], return_tensors="pt")
-        with torch.inference_mode():
-            out = self._model.get_image_features(**inputs)
-            if not isinstance(out, torch.Tensor):
-                out = getattr(out, "pooler_output", out[0])
-            feats = F.normalize(out, dim=-1)
+        feats = self._encode_images([img_a, img_b])
         return float((feats[0] * feats[1]).sum().item())
+
+    def text_image_sim(self, img: Image.Image, text: str) -> float | None:
+        if not self.available or self._model is None or self._processor is None or not text:
+            return None
+        im_f = self._encode_images([img])[0]
+        tx_f = self._encode_text(text)[0]
+        return float((im_f * tx_f).sum().item())
+
+    def per_ref_subject_sims(self, output_img: Image.Image, ref_images: list[Image.Image]) -> list[float] | None:
+        if not self.available or self._model is None or self._processor is None or not ref_images:
+            return None
+        feats = self._encode_images([output_img, *ref_images])
+        out_f = feats[0]
+        return [float((out_f * feats[idx + 1]).sum().item()) for idx in range(len(ref_images))]
 
 
 def compute_image_metrics(
@@ -193,3 +222,154 @@ def tensor_parity(ref: torch.Tensor, cand: torch.Tensor) -> dict[str, float]:
         "l2_rel_err": l2_rel,
         "cosine_sim": cos,
     }
+
+
+def compute_full_quality_metrics(
+    ref_native: Image.Image,
+    cand: Image.Image,
+    *,
+    prompt: str = "",
+    ref_images: list[Image.Image] | None = None,
+    lpips_metric: OfflineLpipsMetric | None = None,
+    clip_metric: OfflineClipImageMetric | None = None,
+    cached_native_clip_t: float | None = None,
+    cached_native_ref_sims: list[float] | None = None,
+    json_safe_psnr_cap: float | None = 999.0,
+) -> dict[str, Any]:
+    """Compute fidelity-to-Native PLUS independent CLIP-T, Per-Ref CLIP-I subject sims, and RGB shift."""
+    base = compute_image_metrics(
+        ref_native,
+        cand,
+        lpips_metric=lpips_metric,
+        clip_metric=clip_metric,
+        json_safe_psnr_cap=json_safe_psnr_cap,
+    )
+    arr_n = np.asarray(ref_native.convert("RGB"), dtype=np.float32)
+    arr_c = np.asarray(cand.convert("RGB"), dtype=np.float32)
+    rgb_mean_shift = float(np.abs(arr_n.mean(axis=(0, 1)) - arr_c.mean(axis=(0, 1))).max())
+    rgb_std_shift = float(np.abs(arr_n.std(axis=(0, 1)) - arr_c.std(axis=(0, 1))).max())
+
+    clip_t_nat = cached_native_clip_t
+    clip_t_cand = None
+    ref_sims_nat = cached_native_ref_sims
+    ref_sims_cand = None
+    if clip_metric is not None and clip_metric.available:
+        if prompt:
+            if clip_t_nat is None:
+                clip_t_nat = clip_metric.text_image_sim(ref_native, prompt)
+            clip_t_cand = clip_metric.text_image_sim(cand, prompt)
+        if ref_images:
+            if ref_sims_nat is None:
+                ref_sims_nat = clip_metric.per_ref_subject_sims(ref_native, ref_images)
+            ref_sims_cand = clip_metric.per_ref_subject_sims(cand, ref_images)
+
+    mean_ref_nat = float(np.mean(ref_sims_nat)) if ref_sims_nat else None
+    mean_ref_cand = float(np.mean(ref_sims_cand)) if ref_sims_cand else None
+    min_ref_nat = float(min(ref_sims_nat)) if ref_sims_nat else None
+    min_ref_cand = float(min(ref_sims_cand)) if ref_sims_cand else None
+    return {
+        **base,
+        "clip_sim_to_native": base["clip_sim"],
+        "clip_t_native": clip_t_nat,
+        "clip_t_cand": clip_t_cand,
+        "delta_clip_t": (float(clip_t_cand - clip_t_nat) if (clip_t_cand is not None and clip_t_nat is not None) else None),
+        "per_ref_clip_i_native": ref_sims_nat,
+        "per_ref_clip_i_cand": ref_sims_cand,
+        "mean_ref_clip_i_native": mean_ref_nat,
+        "mean_ref_clip_i_cand": mean_ref_cand,
+        "min_ref_clip_i_native": min_ref_nat,
+        "min_ref_clip_i_cand": min_ref_cand,
+        "delta_mean_ref_clip_i": (
+            float(mean_ref_cand - mean_ref_nat) if (mean_ref_cand is not None and mean_ref_nat is not None) else None
+        ),
+        "delta_min_ref_clip_i": (
+            float(min_ref_cand - min_ref_nat) if (min_ref_cand is not None and min_ref_nat is not None) else None
+        ),
+        "rgb_mean_shift": rgb_mean_shift,
+        "rgb_std_shift": rgb_std_shift,
+    }
+
+
+def paired_bootstrap_ci(
+    values: list[float],
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> dict[str, float | int | None]:
+    clean = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    n = len(clean)
+    if n == 0:
+        return {"n": 0, "mean": None, "ci_low": None, "ci_high": None}
+    arr = np.asarray(clean, dtype=np.float64)
+    mean = float(arr.mean())
+    if n == 1:
+        return {"n": 1, "mean": mean, "ci_low": mean, "ci_high": mean}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(int(n_boot), n))
+    boots = arr[idx].mean(axis=1)
+    lo = float(np.quantile(boots, alpha / 2.0))
+    hi = float(np.quantile(boots, 1.0 - alpha / 2.0))
+    return {"n": n, "mean": mean, "ci_low": lo, "ci_high": hi}
+
+
+class OfflineVlmEditJudge:
+    """Optional offline Qwen2.5-VL rubric judge when explicitly enabled and weights exist locally."""
+
+    RUBRIC_PROMPT = (
+        "You are an impartial image-editing evaluator. Given the reference images, the editing instruction, "
+        "and the edited result image, rate 1-5 (integers) for: instruction_following, subject_consistency, visual_quality. "
+        "Return strict JSON with keys instruction_following, subject_consistency, visual_quality."
+    )
+
+    def __init__(self, model_dir: str | Path | None = None, *, enabled: bool = False, device: str = "cuda:0") -> None:
+        self.available = False
+        self.error: str | None = None
+        self.model_dir: str | None = None
+        self._model = None
+        self._processor = None
+        self._device = device
+        if not enabled:
+            self.error = "disabled"
+            return
+        resolved = find_vlm_judge_model(model_dir)
+        if resolved is None:
+            self.error = "offline Qwen2.5-VL judge model directory not found"
+            return
+        self.model_dir = str(resolved)
+        try:
+            from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
+
+            self._processor = AutoProcessor.from_pretrained(str(resolved), local_files_only=True)
+            self._model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                str(resolved), torch_dtype=torch.bfloat16, local_files_only=True, device_map="auto"
+            ).eval()
+            self.available = True
+        except Exception as exc:  # pragma: no cover
+            self.error = repr(exc)
+            self._model = None
+            self._processor = None
+
+    def score(self, ref_images: list[Image.Image], prompt: str, result_img: Image.Image) -> dict[str, Any] | None:
+        if not self.available or self._model is None or self._processor is None:
+            return None
+        import json as _json
+        import re as _re
+
+        content: list[dict[str, Any]] = [{"type": "image", "image": im.convert("RGB")} for im in ref_images]
+        content.append({"type": "image", "image": result_img.convert("RGB")})
+        content.append({"type": "text", "text": f"{self.RUBRIC_PROMPT}\nInstruction: {prompt}"})
+        messages = [{"role": "user", "content": content}]
+        text = self._processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = self._processor(text=[text], images=[*[im.convert("RGB") for im in ref_images], result_img.convert("RGB")], padding=True, return_tensors="pt")
+        inputs = inputs.to(self._model.device)
+        with torch.inference_mode():
+            out_ids = self._model.generate(**inputs, max_new_tokens=96, do_sample=False)
+        gen = self._processor.batch_decode(out_ids[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)[0]
+        m = _re.search(r"\{.*\}", gen, flags=_re.DOTALL)
+        if not m:
+            return {"raw": gen}
+        try:
+            return _json.loads(m.group(0))
+        except Exception:
+            return {"raw": gen}

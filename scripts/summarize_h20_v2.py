@@ -1,0 +1,296 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Aggregate Phase-2 (v2) H0-H3 shards (including H3FQ_a+H3FQ_b merge) into h20_v2_summary.{md,json}."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from h20_suite.h3_system_ortho_finaltest import aggregate_final36_rows
+from h20_suite.run_h20_v2 import ALL_V2_SHARDS
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _fmt_ci(ci: dict[str, Any] | None, *, digits: int = 4, suffix: str = "") -> str:
+    if not ci or ci.get("mean") is None:
+        return "-"
+    m = float(ci["mean"])
+    lo = float(ci["ci_low"])
+    hi = float(ci["ci_high"])
+    return f"{m:.{digits}f}{suffix} [{lo:.{digits}f}, {hi:.{digits}f}]"
+
+
+def _render_val_table(title: str, obj: dict[str, Any]) -> list[str]:
+    out = [f"### {title}", ""]
+    out.append(f"- Cases: `{obj.get('n_cases')}` | Eval Points: `{obj.get('n_eval_points')}`")
+    sc = obj.get("scorecard") or {}
+    out.append(
+        f"- Top-1 Sensitive-Ref Acc: `{sc.get('sensitive_ref_top1_acc')}` (`{sc.get('sensitive_ref_top1_counts')}`) | "
+        f"Beats WholeBundle LPIPS: `{sc.get('beats_wholebundle_lpips')}` | Beats Within: `{sc.get('beats_within_lpips_or_speedup')}` | "
+        f"Beats Random: `{sc.get('beats_random_lpips')}` | Beats Fixed-Ref0: `{sc.get('beats_fixed_ref0_lpips')}`"
+    )
+    out.extend(
+        [
+            "",
+            "| Arm | N | PSNR | LPIPS [95% CI] | <=0.05 | dCLIP-T | dCLIP-I | dCLIP-I(min) | MAC Spd | E2E Spd [95% CI] | FB% |",
+            "|---|---:|---:|---|---:|---:|---:|---:|---:|---|---:|",
+        ]
+    )
+    for a in obj.get("arm_summary", []):
+        dct = (a.get("delta_clip_t_ci") or {}).get("mean")
+        dci = (a.get("delta_mean_ref_clip_i_ci") or {}).get("mean")
+        dcm = (a.get("delta_min_ref_clip_i_ci") or {}).get("mean")
+        out.append(
+            f"| {a['arm']} | {a['n']} | {'-' if a.get('psnr_mean') is None else a['psnr_mean']} | {_fmt_ci(a.get('lpips_ci'))} | "
+            f"{a.get('lpips_pass_05', '-')} | {'-' if dct is None else f'{dct:+.4f}'} | "
+            f"{'-' if dci is None else f'{dci:+.4f}'} | {'-' if dcm is None else f'{dcm:+.4f}'} | "
+            f"{a.get('mac_speedup_mean', 1.0):.3f}x | {_fmt_ci(a.get('e2e_speedup_ci'), digits=3, suffix='x')} | "
+            f"{100.0 * float(a.get('fallback_rate', 0.0)):.1f}% |"
+        )
+    out.append("")
+    return out
+
+
+def _render_final36_table(title: str, obj: dict[str, Any]) -> list[str]:
+    out = [f"### {title}", ""]
+    out.append(f"- Cases: `{obj.get('n_cases')}` | Eval Points: `{obj.get('n_eval_points')}`")
+    out.extend(
+        [
+            "",
+            "| Arm | N | PSNR | LPIPS [95% CI] | <=0.05 | dCLIP-T | dCLIP-I | E2E Spd [95% CI] | FB% |",
+            "|---|---:|---:|---|---:|---:|---:|---|---:|",
+        ]
+    )
+    for a in obj.get("arm_summary", []):
+        dct = (a.get("delta_clip_t_ci") or {}).get("mean")
+        dci = (a.get("delta_mean_ref_clip_i_ci") or {}).get("mean")
+        out.append(
+            f"| {a['arm']} | {a['n']} | {'-' if a.get('psnr_mean') is None else a['psnr_mean']} | {_fmt_ci(a.get('lpips_ci'))} | "
+            f"{a.get('lpips_pass_05', '-')} | {'-' if dct is None else f'{dct:+.4f}'} | "
+            f"{'-' if dci is None else f'{dci:+.4f}'} | {_fmt_ci(a.get('e2e_speedup_ci'), digits=3, suffix='x')} | "
+            f"{100.0 * float(a.get('fallback_rate', 0.0)):.1f}% |"
+        )
+    cats = obj.get("category_breakdown") or []
+    if cats:
+        out.extend(
+            [
+                "",
+                "| Category | Arm | N | Mean LPIPS | Mean E2E Spd |",
+                "|---|---|---:|---:|---:|",
+            ]
+        )
+        for c in cats:
+            out.append(
+                f"| {c['category']} | {c['arm']} | {c['n']} | {c['mean_lpips'] if c['mean_lpips'] is not None else '-'} | {c['mean_e2e_speedup']:.3f}x |"
+            )
+    out.append("")
+    return out
+
+
+def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
+    run_dir = Path(run_dir).expanduser().resolve()
+    plan = _read_json(run_dir / "RUN_PLAN_V2.json") or {}
+    shards: dict[str, dict[str, Any]] = {}
+    for sid in ALL_V2_SHARDS:
+        obj = _read_json(run_dir / sid / "result.json")
+        if obj is not None:
+            shards[sid] = obj
+
+    # Merge Qwen Final36 slices (H3FQ_a + H3FQ_b) when present & ok
+    q_rows: list[dict[str, Any]] = []
+    for q_sid in ("H3FQ_a", "H3FQ_b"):
+        q_obj = shards.get(q_sid)
+        if q_obj and q_obj.get("status") == "ok" and q_obj.get("rows"):
+            q_rows.extend(q_obj["rows"])
+    final36_qwen_merged = aggregate_final36_rows(q_rows, model_label="qwen-2509") if q_rows else None
+
+    md: list[str] = [
+        "# H20 Phase-2 (v2) Multi-Reference Multi-Round Summary",
+        "",
+        f"- **Run Dir**: `{run_dir}`",
+        f"- **Host**: `{plan.get('host', 'unknown')}` | **Mode**: `{plan.get('mode', 'unknown')}`",
+        "",
+        "## Shard Execution Overview",
+        "",
+        "| Shard | Status | GPU | Wall(s) |",
+        "|---|---|---|---:|",
+    ]
+    for sid in ALL_V2_SHARDS:
+        s = shards.get(sid)
+        if s is None:
+            md.append(f"| {sid} | not_present | - | - |")
+        else:
+            md.append(
+                f"| {sid} | `{s.get('status', '?')}` | {s.get('gpu_idx', '-')} | {s.get('wall_seconds', '-')} |"
+            )
+    md.append("")
+
+    # H0
+    h0 = shards.get("H0")
+    if h0 and h0.get("status") == "ok":
+        md.extend(["## H0: Fair Timing Audit, Packed Single-DMA INT8 & Online Parity", ""])
+        md.extend(
+            [
+                "| Model | Res | Arm | Denoise(s) | Total(s) | Preload(s) | Overhead(ms) |",
+                "|---|---:|---|---:|---:|---:|---:|",
+            ]
+        )
+        for r in h0.get("audit1_fair_timing", []):
+            md.append(
+                f"| {r['model']} | {r['resolution']} | {r['arm']} | {r['denoise_s']:.4f} | "
+                f"{r['total_request_s']:.4f} | {r['resident_preload_s']:.4f} | {r['overhead_vs_uninst_ms']:.2f} |"
+            )
+        md.extend(
+            [
+                "",
+                "| Model | Res | Transfer Arm | Denoise(s) | H2D(MiB) | DMAs | CPU Stage(ms) | Launch(ms) | Wait(ms) | LPIPS |",
+                "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in h0.get("audit2_int8_transfer", []):
+            lp = "-" if r["lpips_to_native"] is None else f"{r['lpips_to_native']:.4f}"
+            md.append(
+                f"| {r['model']} | {r['resolution']} | {r['arm']} | {r['denoise_s']:.4f} | {r['h2d_mib']:.2f} | "
+                f"{r['n_dma_calls']} | {r['cpu_stage_ms']:.2f} | {r['dma_launch_ms']:.2f} | {r['wait_event_ms']:.2f} | {lp} |"
+            )
+        md.extend(
+            [
+                "",
+                "| Model | Res | Online Reuse | FB | Probe(ms) | PSNR Live/Static | Exact RGB | Passed |",
+                "|---|---:|---|---|---:|---:|---|---|",
+            ]
+        )
+        for r in h0.get("audit3_online_parity", []):
+            md.append(
+                f"| {r['model']} | {r['resolution']} | {r['reuse_refs']} | {r['fallback_mode']} | "
+                f"{r['total_probe_ms']:.2f} | {r['psnr_live_vs_static']:.3f} | {r['exact_rgb_match']} | {r['passed']} |"
+            )
+        md.append("")
+
+    # H1 Cal
+    cal_items = [shards.get("H1F_cal"), shards.get("H1Q_cal")]
+    if any(x and x.get("status") == "ok" for x in cal_items):
+        md.extend(["## H1 Calibration: Frozen Cal12 Thresholds (Zero Leakage)", ""])
+        for cobj in cal_items:
+            if cobj and cobj.get("status") == "ok":
+                cal = cobj["calibration"]
+                oc = cal["online_cross"]
+                tc = cal["teacache"]
+                md.append(
+                    f"- **{cobj['model']}**: `tau_reuse={oc['tau_reuse']}`, `tau_fallback={oc['tau_fallback']}`, "
+                    f"`hetero={oc['always_keep_top1_fresh_if_hetero']}` (`Cal12`: {cal['online_cross_cal_summary']}) | "
+                    f"`TeaCache`: `safe={tc['safe_thresh']}`, `fast={tc['fast_thresh']}`"
+                )
+        md.append("")
+
+    # H1 Val
+    h1f, h1q = shards.get("H1F"), shards.get("H1Q")
+    if (h1f and h1f.get("status") == "ok") or (h1q and h1q.get("status") == "ok"):
+        md.extend(["## H1 Validation: Val12 10-Arm Evaluation", ""])
+        if h1f and h1f.get("status") == "ok":
+            md.extend(_render_val_table("FLUX.2-klein-4B (Val12)", h1f))
+        if h1q and h1q.get("status") == "ok":
+            md.extend(_render_val_table("Qwen-2509 (Val12)", h1q))
+
+    # H2
+    for sid, label in (("H2F", "FLUX.2-klein-4B"), ("H2Q", "Qwen-2509")):
+        h2 = shards.get(sid)
+        if not (h2 and h2.get("status") == "ok"):
+            continue
+        md.extend([f"## {sid}: Unified Multi-Round Sessions & Anchor Pool ({label})", ""])
+        md.extend(
+            [
+                "| Case | Res | K | Arm | Bank(MiB) | Cum(s) | Spd | Break-Even | Mean LPIPS | Worst LPIPS | FB% |",
+                "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in h2.get("s12_sessions", []):
+            md.append(
+                f"| {r['case_id']} | {r['resolution']} | {r['k_refs']} | {r['arm']} | {r['bank_mib']:.1f} | "
+                f"{r['cum_total_s']:.2f} | {r['amortized_speedup']:.3f}x | {r['break_even_round'] if r['break_even_round'] is not None else '-'} | "
+                f"{r['mean_lpips'] if r['mean_lpips'] is not None else '-'} | {r['worst_lpips'] if r['worst_lpips'] is not None else '-'} | {100.0 * r['fallback_rate']:.1f}% |"
+            )
+        md.extend(["", "| Op / Swap | Dir | Arm | Reuse | FB | PSNR | LPIPS | Ghost dCLIP | E2E Spd |", "|---|---|---|---|---|---:|---:|---:|---:|"])
+        for r in h2.get("s3_swap", []):
+            md.append(
+                f"| {r['swap_id']} | {r['direction']} | {r['arm']} | {r['reuse_refs']} | {r['fallback_mode']} | "
+                f"{r['psnr']:.3f} | {r['lpips'] if r['lpips'] is not None else '-'} | {r['ghost_dclip'] if r['ghost_dclip'] is not None else '-'} | {r['e2e_speedup']:.3f}x |"
+            )
+        for r in h2.get("s4_dynamic", []):
+            md.append(
+                f"| {r['op']} | dyn | {r['arm']} | {r['reuse_refs']} | {r['fallback_mode']} | "
+                f"{r['psnr']:.3f} | {r['lpips'] if r['lpips'] is not None else '-'} | {r['ghost_b_dclip'] if r['ghost_b_dclip'] is not None else '-'} | {r['e2e_speedup']:.3f}x |"
+            )
+        md.extend(["", "| Case | R | Pool Arm | Cum(s) | Spd | Mean LPIPS | Worst LPIPS | Promotions |", "|---|---:|---|---:|---:|---:|---:|---:|"])
+        for r in h2.get("r10_pool", []):
+            md.append(
+                f"| {r['case_id']} | {r['rounds']} | {r['arm']} | {r['cum_total_s']:.2f} | {r['amortized_speedup']:.3f}x | "
+                f"{r['mean_lpips']:.4f} | {r['worst_lpips']:.4f} | {r['anchor_promotions']} |"
+            )
+        md.append("")
+
+    # H3S
+    h3s = shards.get("H3S")
+    if h3s and h3s.get("status") == "ok":
+        md.extend(["## H3S: Real Host-RAM Eviction, 2-Session Contention & Orthogonal Composition", ""])
+        md.extend(["| Budget(MiB) | Policy | Hits | Misses | Hit Rate | Evicted(MiB) | Recompute(s) |", "|---:|---|---:|---:|---:|---:|---:|"])
+        for r in h3s.get("real_host_ram_eviction", []):
+            md.append(
+                f"| {r['ram_budget_mib']} | {r['policy']} | {r['hits']} | {r['misses']} | {100.0 * r['hit_rate']:.1f}% | {r['evicted_mib']:.1f} | {r['recompute_cost_s']:.2f} |"
+            )
+        md.extend(["", "| Res | BW | Contention Policy | Thr(req/s) | P95(s) | Overlap | FB% |", "|---:|---|---|---:|---:|---:|---:|"])
+        for r in h3s.get("two_session_contention", []):
+            md.append(
+                f"| {r['resolution']} | {r['bw_label']} | {r['policy_label']} | {r['throughput_req_s']:.3f} | {r['p95_s']:.3f} | {100.0 * r['overlap_eff']:.1f}% | {100.0 * r['fallback_rate']:.1f}% |"
+            )
+        md.extend(["", "| Model | Case | Ortho Arm | PSNR | LPIPS | dCLIP-T | MAC Spd | E2E Spd |", "|---|---|---|---:|---:|---:|---:|---:|"])
+        for r in h3s.get("orthogonal_composition", []):
+            dct = "-" if r["delta_clip_t"] is None else f"{r['delta_clip_t']:+.4f}"
+            lp_s = "-" if r["lpips"] is None else f"{r['lpips']:.4f}"
+            md.append(
+                f"| {r['model']} | {r['case_id']} | {r['arm']} | {r['psnr']:.3f} | {lp_s} | {dct} | {r['mac_speedup']:.3f}x | {r['e2e_speedup']:.3f}x |"
+            )
+        md.append("")
+
+    # H3 Final36
+    h3ff = shards.get("H3FF")
+    if (h3ff and h3ff.get("status") == "ok") or final36_qwen_merged is not None:
+        md.extend(["## H3 Final36: Strictly Frozen 36-Case Test-Set Generalization", ""])
+        if h3ff and h3ff.get("status") == "ok":
+            md.extend(_render_final36_table("FLUX.2-klein-4B (Final36)", h3ff))
+        if final36_qwen_merged is not None:
+            md.extend(_render_final36_table("Qwen-2509 (Final36 Merged H3FQ_a+H3FQ_b)", final36_qwen_merged))
+
+    summary_json = {
+        "run_dir": str(run_dir),
+        "plan": plan,
+        "shards": shards,
+        "final36_qwen_merged": final36_qwen_merged,
+    }
+    json_path = run_dir / "h20_v2_summary.json"
+    md_path = run_dir / "h20_v2_summary.md"
+    json_path.write_text(json.dumps(summary_json, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text("\n".join(md).rstrip() + "\n", encoding="utf-8")
+    return {"summary_json": json_path, "summary_md": md_path}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Summarize a Phase-2 (v2) H20 run directory")
+    parser.add_argument("run_dir", type=Path)
+    args = parser.parse_args()
+    out = summarize_v2_run_directory(args.run_dir)
+    print(json.dumps({k: str(v) for k, v in out.items()}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

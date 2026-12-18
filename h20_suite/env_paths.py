@@ -131,6 +131,18 @@ def find_lpips_alexnet_weights() -> Path | None:
     return _first_existing_file(candidates)
 
 
+def find_vlm_judge_model(override: str | Path | None = None) -> Path | None:
+    """Optional offline Qwen2.5-VL judge model on H20 (/data7/homie/models/Qwen2.5-VL-*)."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_VLM_JUDGE"),
+        "/data7/homie/models/Qwen2.5-VL-7B-Instruct",
+        "/data7/homie/models/Qwen/Qwen2.5-VL-7B-Instruct",
+        "/data7/homie/models/Qwen2.5-VL-72B-Instruct-AWQ",
+    ]
+    return _first_existing_dir(candidates, marker_files=("config.json",))
+
+
 def default_results_root(override: str | Path | None = None) -> Path:
     """Choose default output directory (/data7/homie/data/vllm-omni-multi-h20 on H20, else ./results)."""
     if override:
@@ -149,12 +161,14 @@ def discover_environment(
     qwen_override: str | Path | None = None,
     flux2_override: str | Path | None = None,
     clip_override: str | Path | None = None,
+    vlm_judge_override: str | Path | None = None,
     out_override: str | Path | None = None,
 ) -> dict[str, Any]:
     qwen = find_qwen_model(qwen_override)
     flux2 = find_flux2_model(flux2_override)
     clip = find_clip_model(clip_override)
     alexnet = find_lpips_alexnet_weights()
+    vlm_judge = find_vlm_judge_model(vlm_judge_override)
     out_root = default_results_root(out_override)
     return {
         "repo_root": str(REPO_ROOT),
@@ -164,6 +178,7 @@ def discover_environment(
         "flux2_model": str(flux2) if flux2 is not None else None,
         "clip_model": str(clip) if clip is not None else None,
         "lpips_alexnet_weights": str(alexnet) if alexnet is not None else None,
+        "vlm_judge_model": str(vlm_judge) if vlm_judge is not None else None,
     }
 
 
@@ -226,6 +241,59 @@ def verify_assets(assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
         "files_verified": wf_files,
     }
     return {"verified_files": checked, "bundles": details}
+
+
+def verify_v2_assets(assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
+    """Verify all 5 v1+v2 asset bundles (dev6, waterfall, holdout12, cal12, final36) & zero overlap."""
+    base = verify_assets(assets_root)
+    checked = int(base["verified_files"])
+    details = dict(base["bundles"])
+
+    for bundle_name in ("multiref_cal12", "multiref_final36"):
+        root = assets_root / bundle_name
+        reg = json.loads((root / "REGISTRATION.json").read_text(encoding="utf-8"))
+        n_files = 0
+        for case in reg["cases"]:
+            for rec in case["images"]:
+                img_path = root / rec["path"]
+                if not img_path.is_file():
+                    raise FileNotFoundError(f"Missing {bundle_name} asset: {img_path}")
+                digest = _file_sha256(img_path)
+                if digest != rec["sha256"]:
+                    raise ValueError(f"SHA256 mismatch for {img_path}: {digest} != {rec['sha256']}")
+                checked += 1
+                n_files += 1
+        details[bundle_name] = {"cases": len(reg["cases"]), "files_verified": n_files}
+
+    # Verify strict zero overlap across dev6, waterfall_k1_4, holdout12(Val12), cal12, final36
+    seen_keys: dict[str, str] = {}
+    seen_orig_shas: dict[str, str] = {}
+    for bname in ("multiref_dev6", "multiref_holdout12", "multiref_cal12", "multiref_final36"):
+        reg = json.loads((assets_root / bname / "REGISTRATION.json").read_text(encoding="utf-8"))
+        for case in reg["cases"]:
+            k = str(case["key"])
+            if k in seen_keys:
+                raise ValueError(f"Duplicate key {k} across {seen_keys[k]} and {bname}")
+            seen_keys[k] = bname
+            for rec in case["images"]:
+                osh = str(rec.get("original_rgb_sha256") or rec["rgb_sha256"])
+                if osh in seen_orig_shas and seen_orig_shas[osh] != bname:
+                    raise ValueError(f"Duplicate original_rgb_sha256 {osh} across {seen_orig_shas[osh]} and {bname}")
+                seen_orig_shas[osh] = bname
+
+    wf_reg = json.loads((assets_root / "waterfall_k1_4" / "REGISTRATION.json").read_text(encoding="utf-8"))
+    for case in wf_reg["cases"]:
+        for sk in case.get("metadata", {}).get("source_keys", []):
+            if str(sk) in seen_keys:
+                raise ValueError(f"Waterfall source key {sk} overlaps {seen_keys[str(sk)]}")
+    for sp in wf_reg.get("swap_pairs", []):
+        for key in ("A", "B", "C", "A_prime", "B_prime", "C_prime"):
+            if key in sp and isinstance(sp[key], dict):
+                osh = str(sp[key].get("original_rgb_sha256") or "")
+                if osh and osh in seen_orig_shas:
+                    raise ValueError(f"Waterfall swap hash {osh} overlaps {seen_orig_shas[osh]}")
+
+    return {"verified_files": checked, "bundles": details, "disjoint_keys": len(seen_keys), "disjoint_hashes": len(seen_orig_shas)}
 
 
 def nvidia_smi_query(gpu_idx: int) -> dict[str, Any]:

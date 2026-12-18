@@ -1,0 +1,361 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-pass GPU-side Per-Ref drift sketch observer, threshold decision logic, and Clean Anchor Pool."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import torch
+import torch.nn.functional as F
+
+
+def pool_pre_rope_k(k_pre: torch.Tensor, *, pool_stride: int = 4) -> torch.Tensor:
+    """Spatially pool [1, S, H, D] Pre-RoPE key on GPU into a compact BF16 sketch [1, S', H, D]."""
+    b, s, h, d = int(k_pre.shape[0]), int(k_pre.shape[1]), int(k_pre.shape[2]), int(k_pre.shape[3])
+    stride = int(pool_stride)
+    if stride <= 1 or s < stride:
+        return k_pre.detach().to(dtype=torch.bfloat16).contiguous()
+    flat = k_pre.detach().reshape(b, s, h * d).permute(0, 2, 1)
+    pooled = F.avg_pool1d(flat, kernel_size=stride, stride=stride)
+    sp = int(pooled.shape[-1])
+    return pooled.permute(0, 2, 1).reshape(b, sp, h, d).to(dtype=torch.bfloat16).contiguous()
+
+
+@dataclass
+class GpuSketchBank:
+    """Compact Pre-RoPE key sketches captured at early warmup ``probe_step`` across ``probe_layers``."""
+
+    probe_step: int
+    probe_layers: tuple[int, ...]
+    pool_stride: int = 4
+    n_refs: int = 0
+    entries: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)  # (layer_idx, ref_k) -> [1, S', H, D]
+    gpu_cache: dict[str, dict[tuple[int, int], torch.Tensor]] = field(default_factory=dict)
+
+    def put_from_device(self, layer_idx: int, ref_k: int, k_pre: torch.Tensor) -> None:
+        sk = pool_pre_rope_k(k_pre, pool_stride=self.pool_stride)
+        sk_cpu = sk.to(device="cpu", non_blocking=False).contiguous()
+        self.entries[(int(layer_idx), int(ref_k))] = sk_cpu
+        self.n_refs = max(self.n_refs, int(ref_k) + 1)
+
+    def entries_for_device(self, device: torch.device | str) -> dict[tuple[int, int], torch.Tensor]:
+        dev = torch.device(device)
+        dkey = str(dev)
+        cached = self.gpu_cache.get(dkey)
+        if cached is not None and len(cached) == len(self.entries):
+            return cached
+        moved = {
+            k: (v if v.device == dev else v.to(device=dev, non_blocking=False))
+            for k, v in self.entries.items()
+        }
+        self.gpu_cache[dkey] = moved
+        return moved
+
+    @property
+    def nbytes(self) -> int:
+        return sum(int(t.numel() * t.element_size()) for t in self.entries.values())
+
+    def clear(self) -> None:
+        self.entries.clear()
+        self.gpu_cache.clear()
+
+
+@dataclass(frozen=True)
+class OnlineSelectorConfig:
+    """Frozen threshold & routing configuration calibrated on Cal12."""
+
+    model: Literal["qwen", "flux2"]
+    mode: Literal["cross", "within"] = "cross"
+    probe_step: int = 1
+    probe_layers: tuple[int, ...] = (0, 4, 10, 17)
+    pool_stride: int = 4
+    tau_reuse: float = 0.28
+    tau_fallback: float = 0.55
+    min_reuse_count: int = 1
+    always_keep_top1_fresh_if_hetero: float | None = 1.20
+    qwen_fallback_mode: Literal["late25", "fresh"] = "late25"
+    reuse_start_cross: int = 2
+    within_anchor_step: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "mode": self.mode,
+            "probe_step": int(self.probe_step),
+            "probe_layers": list(self.probe_layers),
+            "pool_stride": int(self.pool_stride),
+            "tau_reuse": float(self.tau_reuse),
+            "tau_fallback": float(self.tau_fallback),
+            "min_reuse_count": int(self.min_reuse_count),
+            "always_keep_top1_fresh_if_hetero": self.always_keep_top1_fresh_if_hetero,
+            "qwen_fallback_mode": self.qwen_fallback_mode,
+            "reuse_start_cross": int(self.reuse_start_cross),
+            "within_anchor_step": int(self.within_anchor_step),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> OnlineSelectorConfig:
+        return cls(
+            model=data["model"],
+            mode=data.get("mode", "cross"),
+            probe_step=int(data["probe_step"]),
+            probe_layers=tuple(int(x) for x in data["probe_layers"]),
+            pool_stride=int(data.get("pool_stride", 4)),
+            tau_reuse=float(data["tau_reuse"]),
+            tau_fallback=float(data["tau_fallback"]),
+            min_reuse_count=int(data.get("min_reuse_count", 1)),
+            always_keep_top1_fresh_if_hetero=(
+                None if data.get("always_keep_top1_fresh_if_hetero") is None else float(data["always_keep_top1_fresh_if_hetero"])
+            ),
+            qwen_fallback_mode=data.get("qwen_fallback_mode", "late25"),
+            reuse_start_cross=int(data.get("reuse_start_cross", 2 if data["model"] == "flux2" else 15)),
+            within_anchor_step=int(data.get("within_anchor_step", 1 if data["model"] == "flux2" else 14)),
+        )
+
+
+@dataclass
+class OnlineDecision:
+    per_ref_scores: dict[int, float]
+    sensitive_ref: int
+    heterogeneity_ratio: float
+    reuse_refs: tuple[int, ...]
+    fresh_refs: tuple[int, ...]
+    fallback_mode: Literal["none", "late25", "full_fresh"]
+    selected_anchor_idx: int = 0
+    gpu_sketch_ms: float = 0.0
+    scalar_sync_ms: float = 0.0
+    plan_update_ms: float = 0.0
+    total_probe_ms: float = 0.0
+
+
+def decide_per_ref_action(
+    scores: dict[int, float],
+    cfg: OnlineSelectorConfig,
+    *,
+    selected_anchor_idx: int = 0,
+) -> OnlineDecision:
+    """Shared deterministic Per-Ref selection & fallback decision used in both Cal12 calibration and online GPU execution."""
+    if not scores:
+        return OnlineDecision(
+            per_ref_scores={},
+            sensitive_ref=0,
+            heterogeneity_ratio=1.0,
+            reuse_refs=(),
+            fresh_refs=(),
+            fallback_mode="full_fresh",
+            selected_anchor_idx=selected_anchor_idx,
+        )
+
+    ordered_keys = sorted(scores)
+    vals = [float(scores[k]) for k in ordered_keys]
+    sens_ref = max(ordered_keys, key=lambda k: scores[k])
+    min_val = min(vals)
+    max_val = max(vals)
+    hetero = float(max_val / max(1e-6, min_val))
+
+    if min_val > cfg.tau_fallback:
+        fb: Literal["none", "late25", "full_fresh"] = (
+            cfg.qwen_fallback_mode if (cfg.model == "qwen" and cfg.qwen_fallback_mode == "late25" and cfg.mode == "cross") else "full_fresh"
+        )
+        if fb == "late25":
+            return OnlineDecision(
+                per_ref_scores=dict(scores),
+                sensitive_ref=sens_ref,
+                heterogeneity_ratio=hetero,
+                reuse_refs=tuple(ordered_keys),
+                fresh_refs=(),
+                fallback_mode="late25",
+                selected_anchor_idx=selected_anchor_idx,
+            )
+        return OnlineDecision(
+            per_ref_scores=dict(scores),
+            sensitive_ref=sens_ref,
+            heterogeneity_ratio=hetero,
+            reuse_refs=(),
+            fresh_refs=tuple(ordered_keys),
+            fallback_mode="full_fresh",
+            selected_anchor_idx=selected_anchor_idx,
+        )
+
+    reuse = [k for k in ordered_keys if float(scores[k]) <= cfg.tau_reuse]
+    if (
+        len(ordered_keys) >= 2
+        and cfg.always_keep_top1_fresh_if_hetero is not None
+        and hetero >= float(cfg.always_keep_top1_fresh_if_hetero)
+        and max_val > 0.65 * float(cfg.tau_reuse)
+        and sens_ref in reuse
+        and len(reuse) > 1
+    ):
+        reuse.remove(sens_ref)
+
+    if len(reuse) < int(cfg.min_reuse_count):
+        if cfg.model == "qwen" and cfg.qwen_fallback_mode == "late25" and cfg.mode == "cross":
+            return OnlineDecision(
+                per_ref_scores=dict(scores),
+                sensitive_ref=sens_ref,
+                heterogeneity_ratio=hetero,
+                reuse_refs=tuple(ordered_keys),
+                fresh_refs=(),
+                fallback_mode="late25",
+                selected_anchor_idx=selected_anchor_idx,
+            )
+        return OnlineDecision(
+            per_ref_scores=dict(scores),
+            sensitive_ref=sens_ref,
+            heterogeneity_ratio=hetero,
+            reuse_refs=(),
+            fresh_refs=tuple(ordered_keys),
+            fallback_mode="full_fresh",
+            selected_anchor_idx=selected_anchor_idx,
+        )
+
+    fresh = [k for k in ordered_keys if k not in reuse]
+    return OnlineDecision(
+        per_ref_scores=dict(scores),
+        sensitive_ref=sens_ref,
+        heterogeneity_ratio=hetero,
+        reuse_refs=tuple(reuse),
+        fresh_refs=tuple(fresh),
+        fallback_mode="none",
+        selected_anchor_idx=selected_anchor_idx,
+    )
+
+
+class CleanAnchorEntry:
+    def __init__(self, anchor_id: int, round_idx: int, bank: Any, sketch_bank: GpuSketchBank) -> None:
+        self.anchor_id = int(anchor_id)
+        self.round_idx = int(round_idx)
+        self.bank = bank
+        self.sketch_bank = sketch_bank
+        self.hits = 0
+        self.last_used_round = int(round_idx)
+
+
+class CleanAnchorPool:
+    """Pool of verified clean KV banks + early GPU sketches for multi-anchor R=5/R=10 selection."""
+
+    def __init__(self, *, max_anchors: int = 3) -> None:
+        self.max_anchors = max(1, int(max_anchors))
+        self.entries: list[CleanAnchorEntry] = []
+        self._next_id = 0
+
+    def add_clean_anchor(self, bank: Any, sketch_bank: GpuSketchBank, *, round_idx: int) -> int:
+        aid = self._next_id
+        self._next_id += 1
+        ent = CleanAnchorEntry(anchor_id=aid, round_idx=round_idx, bank=bank, sketch_bank=sketch_bank)
+        if len(self.entries) >= self.max_anchors and len(self.entries) > 1:
+            # Always preserve entries[0] (Round-0 clean anchor); evict LRU among promoted anchors
+            victim_idx = min(range(1, len(self.entries)), key=lambda idx: (self.entries[idx].last_used_round, self.entries[idx].hits))
+            self.entries[victim_idx].sketch_bank.clear()
+            self.entries[victim_idx].bank.clear()
+            self.entries.pop(victim_idx)
+        self.entries.append(ent)
+        return aid
+
+    def mark_hit(self, entry_idx: int, *, round_idx: int) -> None:
+        if 0 <= entry_idx < len(self.entries):
+            self.entries[entry_idx].hits += 1
+            self.entries[entry_idx].last_used_round = int(round_idx)
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "num_anchors": len(self.entries),
+            "anchors": [
+                {"anchor_id": e.anchor_id, "round_idx": e.round_idx, "hits": e.hits, "sketch_kib": round(e.sketch_bank.nbytes / 1024.0, 1)}
+                for e in self.entries
+            ],
+        }
+
+    def clear(self) -> None:
+        for e in self.entries:
+            e.sketch_bank.clear()
+            e.bank.clear()
+        self.entries.clear()
+
+
+class GpuOnlineDriftObserver:
+    """Zero-D2H-tensor-copy GPU accumulator evaluated at ``probe_step``; syncs only ``n_refs`` scalars."""
+
+    def __init__(
+        self,
+        cfg: OnlineSelectorConfig,
+        n_refs: int,
+        sketch_banks: list[GpuSketchBank],
+        *,
+        device: torch.device | str,
+    ) -> None:
+        self.cfg = cfg
+        self.n_refs = int(n_refs)
+        self.probe_step = int(cfg.probe_step)
+        self.probe_layers = frozenset(int(l) for l in cfg.probe_layers)
+        self.sketch_banks = list(sketch_banks)
+        self.device = torch.device(device)
+        self.num_anchors = max(1, len(self.sketch_banks))
+
+        self._anchor_dev_entries: list[dict[tuple[int, int], torch.Tensor]] = [{} for _ in self.sketch_banks]
+        self._num_sq = torch.zeros((self.num_anchors, self.n_refs), dtype=torch.float32, device=self.device)
+        self._den_sq = torch.zeros((self.num_anchors, self.n_refs), dtype=torch.float32, device=self.device)
+        self._observed_any = False
+        self.gpu_sketch_s = 0.0
+        self.scalar_sync_s = 0.0
+        self.plan_update_s = 0.0
+        self.decision: OnlineDecision | None = None
+
+    def observe_layer(self, layer_idx: int, ref_k: int, k_pre_gpu: torch.Tensor) -> None:
+        if int(layer_idx) not in self.probe_layers or int(ref_k) >= self.n_refs:
+            return
+        t0 = time.perf_counter()
+        sk_cur = pool_pre_rope_k(k_pre_gpu, pool_stride=self.cfg.pool_stride).float()
+        rk = int(ref_k)
+        li = int(layer_idx)
+        for a_idx, sb in enumerate(self.sketch_banks):
+            entries = self._anchor_dev_entries[a_idx]
+            if not entries and sb.entries:
+                entries = sb.entries_for_device(self.device)
+                self._anchor_dev_entries[a_idx] = entries
+            sk_ref = entries.get((li, rk))
+            if sk_ref is None:
+                continue
+            ref_f = sk_ref.float()
+            # Guard sequence mismatch cleanly (e.g. if AddRef has differing lengths)
+            min_s = min(int(sk_cur.shape[1]), int(ref_f.shape[1]))
+            diff = sk_cur[:, :min_s] - ref_f[:, :min_s]
+            self._num_sq[a_idx, rk] += (diff * diff).sum()
+            self._den_sq[a_idx, rk] += (ref_f[:, :min_s] * ref_f[:, :min_s]).sum()
+            self._observed_any = True
+        self.gpu_sketch_s += time.perf_counter() - t0
+
+    def finalize_and_decide(self) -> OnlineDecision:
+        if self.decision is not None:
+            return self.decision
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        t_sync0 = time.perf_counter()
+        rel_mat = torch.sqrt(self._num_sq / self._den_sq.clamp_min(1e-8))
+        # Single tiny host sync: only num_anchors x n_refs floats
+        host_mat = rel_mat.detach().cpu().tolist()
+        self.scalar_sync_s = time.perf_counter() - t_sync0
+
+        t_plan0 = time.perf_counter()
+        best_anchor = 0
+        if self._observed_any and self.num_anchors > 1:
+            # Prefer anchor with lowest worst-case (and mean) per-ref drift
+            best_anchor = min(
+                range(self.num_anchors),
+                key=lambda a: (max(host_mat[a]), sum(host_mat[a]) / max(1, len(host_mat[a]))),
+            )
+        scores: dict[int, float] = {}
+        den_row = self._den_sq[best_anchor].detach().cpu().tolist()
+        for k in range(self.n_refs):
+            scores[k] = float(host_mat[best_anchor][k]) if float(den_row[k]) > 0.0 else 999.0
+        dec = decide_per_ref_action(scores, self.cfg, selected_anchor_idx=best_anchor)
+        self.plan_update_s = time.perf_counter() - t_plan0
+
+        dec.gpu_sketch_ms = 1000.0 * self.gpu_sketch_s
+        dec.scalar_sync_ms = 1000.0 * self.scalar_sync_s
+        dec.plan_update_ms = 1000.0 * self.plan_update_s
+        dec.total_probe_ms = dec.gpu_sketch_ms + dec.scalar_sync_ms + dec.plan_update_ms
+        self.decision = dec
+        return dec

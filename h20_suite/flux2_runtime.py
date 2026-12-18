@@ -31,8 +31,10 @@ from .fused_int8_rope import (
     triton_available,
     triton_bf16_rope_k_and_v_scatter,
     triton_int8_dequant_rope_k_and_v_scatter,
+    unpack_packed_int8_blob,
 )
 from .metrics import rgb_sha256
+from .online_selector import GpuOnlineDriftObserver, GpuSketchBank, OnlineDecision
 
 SupplyMode = Literal["native", "resident", "sync_h2d_bf16", "async_h2d_bf16", "async_h2d_int8"]
 PROBE_FLUX2_DRIFT_LAYERS = frozenset((0, 4, 10, 17, 24))
@@ -129,6 +131,7 @@ class Flux2PreRopeStepBank:
     payload_dtype: Literal["bf16", "int8"] = "int8"
     group_size: int = 32
     pin_memory: bool = True
+    packed_int8: bool = False
     keep_on_device: bool = False
     capture_steps: tuple[int, ...] = ()
     entries: dict[tuple[int, int, int], Any] = field(default_factory=dict)
@@ -166,7 +169,9 @@ class Flux2PreRopeStepBank:
             )
             self.encode_seconds += time.perf_counter() - t0
             t1 = time.perf_counter()
-            cpu_packed = copy_int8_kv_to_host_async(packed, copy_stream=copy_stream, pin_memory=self.pin_memory)
+            cpu_packed = copy_int8_kv_to_host_async(
+                packed, copy_stream=copy_stream, pin_memory=self.pin_memory, packed_blob=self.packed_int8
+            )
             self.d2h_seconds += time.perf_counter() - t1
             self.d2h_bytes += cpu_packed.compressed_bytes
             self.entries[key] = cpu_packed
@@ -188,28 +193,56 @@ class Flux2PreRopeStepBank:
             copy_stream.synchronize()
             self.d2h_seconds += time.perf_counter() - t0
 
-    def to_int8_copy(self, *, group_size: int = 32) -> Flux2PreRopeStepBank:
-        if self.payload_dtype == "int8":
-            return self
+    def to_int8_copy(
+        self,
+        *,
+        group_size: int = 32,
+        pin_memory: bool = True,
+        packed: bool = False,
+    ) -> Flux2PreRopeStepBank:
+        if self.payload_dtype == "int8" and (not packed or all(getattr(v, "is_packed", False) for v in self.entries.values())):
+            if bool(pin_memory) == bool(self.pin_memory):
+                return self
+        use_pin = bool(pin_memory and torch.cuda.is_available())
         out = Flux2PreRopeStepBank(
             payload_dtype="int8",
             group_size=group_size,
-            pin_memory=self.pin_memory,
+            pin_memory=use_pin,
+            packed_int8=bool(packed),
             keep_on_device=False,
             capture_steps=self.capture_steps,
             ref_sha_by_k=dict(self.ref_sha_by_k),
             ref_tokens_by_k=dict(self.ref_tokens_by_k),
         )
         t0 = time.perf_counter()
-        use_pin = bool(self.pin_memory and torch.cuda.is_available())
-        for key, (k_cpu, v_cpu) in self.entries.items():
-            packed = encode_pre_rope_grouped_int8(
-                k_cpu, v_cpu, layout="qwen", group_size=group_size, scale_dtype=torch.float16
-            )
-            if use_pin:
-                packed = packed.pin_memory()
-            out.entries[key] = packed
-            out.d2h_bytes += packed.compressed_bytes
+        for key, val in self.entries.items():
+            if isinstance(val, PreRopeInt8KV):
+                if packed:
+                    pkt = val.pack_contiguous(pin_memory=use_pin)
+                elif use_pin:
+                    pkt = val.pin_memory()
+                else:
+                    pkt = PreRopeInt8KV(
+                        k_int8=val.k_int8.detach().cpu().contiguous(),
+                        k_scale=val.k_scale.detach().cpu().contiguous(),
+                        v_int8=val.v_int8.detach().cpu().contiguous(),
+                        v_scale=val.v_scale.detach().cpu().contiguous(),
+                        layout=val.layout,
+                        group_size=val.group_size,
+                        scale_dtype=val.scale_dtype,
+                        shape=val.shape,
+                    )
+            else:
+                k_cpu, v_cpu = val
+                pkt = encode_pre_rope_grouped_int8(
+                    k_cpu, v_cpu, layout="qwen", group_size=group_size, scale_dtype=torch.float16
+                )
+                if packed:
+                    pkt = pkt.pack_contiguous(pin_memory=use_pin)
+                elif use_pin:
+                    pkt = pkt.pin_memory()
+            out.entries[key] = pkt
+            out.d2h_bytes += pkt.compressed_bytes
         out.encode_seconds = time.perf_counter() - t0
         return out
 
@@ -394,6 +427,8 @@ class StepExecutionContext:
     collect_drift: bool = False
     measure_noisy_to_ref_attn: bool = False
     measure_per_token_attn: bool = False
+    capture_sketch_bank: GpuSketchBank | None = None
+    online_observer: GpuOnlineDriftObserver | None = None
     h2d_bytes: int = 0
     h2d_sync_wait_s: float = 0.0
     drift_records: list[dict[str, Any]] = field(default_factory=list)
@@ -683,7 +718,26 @@ class SCADualAttnProcessor:
         need_cross = bool(ctx.capture_refs and ctx.capture_bank is not None)
         need_drift = bool(ctx.collect_drift and ctx.drift_reference_bank is not None and self.layer_idx in PROBE_FLUX2_DRIFT_LAYERS)
         need_probe = bool(ctx.measure_noisy_to_ref_attn and self.layer_idx in PROBE_FLUX2_ATTN_LAYERS)
-        if not reused_refs and not ctx.retired_refs and not need_within and not need_cross and not need_drift and not need_probe:
+        need_sketch = bool(
+            ctx.capture_sketch_bank is not None
+            and ctx.step_idx == ctx.capture_sketch_bank.probe_step
+            and self.layer_idx in ctx.capture_sketch_bank.probe_layers
+        )
+        need_online_obs = bool(
+            ctx.online_observer is not None
+            and ctx.step_idx == ctx.online_observer.probe_step
+            and self.layer_idx in ctx.online_observer.probe_layers
+        )
+        if (
+            not reused_refs
+            and not ctx.retired_refs
+            and not need_within
+            and not need_cross
+            and not need_drift
+            and not need_probe
+            and not need_sketch
+            and not need_online_obs
+        ):
             return self.orig_processor(attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb)
 
         query, key, value, encoder_query, encoder_key, encoder_value = _get_qkv_projections(
@@ -713,6 +767,10 @@ class SCADualAttnProcessor:
                     ctx.drift_records.append(
                         {"step": ctx.step_idx, "layer": self.layer_idx, "ref_idx": ref_k, **_compute_flux2_kv_drift(kk, vv, ref_ent)}
                     )
+            if need_sketch and ctx.capture_sketch_bank is not None:
+                ctx.capture_sketch_bank.put_from_device(self.layer_idx, ref_k, kk)
+            if need_online_obs and ctx.online_observer is not None:
+                ctx.online_observer.observe_layer(self.layer_idx, ref_k, kk)
 
         txt_len = int(encoder_hidden_states.shape[1]) if encoder_hidden_states is not None else 0
         if attn.added_kv_proj_dim is not None:
@@ -781,7 +839,26 @@ class SCASingleAttnProcessor:
         need_cross = bool(ctx.capture_refs and ctx.capture_bank is not None)
         need_drift = bool(ctx.collect_drift and ctx.drift_reference_bank is not None and self.layer_idx in PROBE_FLUX2_DRIFT_LAYERS)
         need_probe = bool(ctx.measure_noisy_to_ref_attn and self.layer_idx in PROBE_FLUX2_ATTN_LAYERS)
-        if not reused_refs and not ctx.retired_refs and not need_within and not need_cross and not need_drift and not need_probe:
+        need_sketch = bool(
+            ctx.capture_sketch_bank is not None
+            and ctx.step_idx == ctx.capture_sketch_bank.probe_step
+            and self.layer_idx in ctx.capture_sketch_bank.probe_layers
+        )
+        need_online_obs = bool(
+            ctx.online_observer is not None
+            and ctx.step_idx == ctx.online_observer.probe_step
+            and self.layer_idx in ctx.online_observer.probe_layers
+        )
+        if (
+            not reused_refs
+            and not ctx.retired_refs
+            and not need_within
+            and not need_cross
+            and not need_drift
+            and not need_probe
+            and not need_sketch
+            and not need_online_obs
+        ):
             return self.orig_processor(attn, hidden_states, attention_mask, image_rotary_emb)
 
         proj = attn.to_qkv_mlp_proj(hidden_states)
@@ -811,6 +888,10 @@ class SCASingleAttnProcessor:
                     ctx.drift_records.append(
                         {"step": ctx.step_idx, "layer": self.layer_idx, "ref_idx": ref_k, **_compute_flux2_kv_drift(kk, vv, ref_ent)}
                     )
+            if need_sketch and ctx.capture_sketch_bank is not None:
+                ctx.capture_sketch_bank.put_from_device(self.layer_idx, ref_k, kk)
+            if need_online_obs and ctx.online_observer is not None:
+                ctx.online_observer.observe_layer(self.layer_idx, ref_k, kk)
 
         if image_rotary_emb is not None:
             query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
@@ -900,6 +981,8 @@ def _run_transformer_step(
     noisy_reuse_steps: tuple[int, ...] = (),
     noisy_delta_cache: dict[int, torch.Tensor] | None = None,
     record_noisy_delta_step: int | None = None,
+    capture_sketch_bank: GpuSketchBank | None = None,
+    online_observer: GpuOnlineDriftObserver | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     num_dual = len(transformer.transformer_blocks)
     num_single = len(transformer.single_transformer_blocks)
@@ -997,6 +1080,8 @@ def _run_transformer_step(
         collect_drift=collect_drift,
         measure_noisy_to_ref_attn=measure_noisy_to_ref_attn,
         measure_per_token_attn=measure_per_token_attn,
+        capture_sketch_bank=capture_sketch_bank,
+        online_observer=online_observer,
     )
     for p in dual_procs:
         p.ctx = ctx
@@ -1088,6 +1173,66 @@ def _run_transformer_step(
             p.ctx = None
 
 
+def mutate_flux2_plans_from_decision(
+    plans: dict[int, SCARefPlan],
+    hashes: list[str],
+    decision: OnlineDecision,
+    cfg: Any,
+    *,
+    num_inference_steps: int,
+) -> None:
+    """Update remaining-step FLUX.2 plans in place right after the GPU probe step."""
+    if decision.fallback_mode == "full_fresh":
+        for k, p in plans.items():
+            plans[k] = SCARefPlan(
+                ref_idx=k,
+                ref_sha256=hashes[k],
+                reuse_steps=(),
+                token_mask=p.token_mask,
+                retire_step=p.retire_step,
+                role=p.role,
+                expected_remaining_uses=p.expected_remaining_uses,
+            )
+        return
+
+    if cfg.mode == "cross":
+        reuse_steps = tuple(range(int(cfg.reuse_start_cross), int(num_inference_steps)))
+        src_round: int | None = 0
+        anc_step: int | None = None
+    else:
+        anc_step = int(cfg.within_anchor_step)
+        reuse_steps = tuple(range(anc_step + 1, int(num_inference_steps)))
+        src_round = None
+
+    reuse_set = set(decision.reuse_refs)
+    for k, p in plans.items():
+        if k in reuse_set:
+            eff_steps = tuple(s for s in reuse_steps if p.retire_step is None or s < int(p.retire_step))
+            eff_src = src_round if eff_steps else None
+            eff_anc = anc_step if eff_steps else None
+            plans[k] = SCARefPlan(
+                ref_idx=k,
+                ref_sha256=hashes[k],
+                reuse_steps=eff_steps,
+                source_round=eff_src,
+                anchor_step=eff_anc,
+                token_mask=p.token_mask,
+                retire_step=p.retire_step,
+                role=p.role,
+                expected_remaining_uses=p.expected_remaining_uses,
+            )
+        else:
+            plans[k] = SCARefPlan(
+                ref_idx=k,
+                ref_sha256=hashes[k],
+                reuse_steps=(),
+                token_mask=p.token_mask,
+                retire_step=p.retire_step,
+                role=p.role,
+                expected_remaining_uses=p.expected_remaining_uses,
+            )
+
+
 @torch.no_grad()
 def run_flux2_request(
     pipe: Any,
@@ -1117,6 +1262,12 @@ def run_flux2_request(
     measure_noisy_to_ref_attn: bool = False,
     measure_per_token_attn: bool = False,
     pre_step_hook: Callable[[int, dict[int, SCARefPlan], Flux2PreRopeStepBank, dict[tuple[int, int, int], Any]], None] | None = None,
+    packed_int8: bool = False,
+    capture_sketch_step: int | None = None,
+    capture_sketch_layers: tuple[int, ...] = (0, 4, 10, 17),
+    online_observer: GpuOnlineDriftObserver | None = None,
+    online_anchor_banks: list[Flux2PreRopeStepBank] | None = None,
+    uninstrumented: bool = False,
 ) -> dict[str, Any]:
     """Execute one zero-offload FLUX.2-klein-4B request with selective capture & 4-tier C3 supply."""
     from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu, retrieve_timesteps
@@ -1279,6 +1430,7 @@ def run_flux2_request(
             payload_dtype=capture_dtype,
             group_size=32,
             pin_memory=(dev.type == "cuda"),
+            packed_int8=bool(packed_int8),
             capture_steps=tuple(sorted(cap_set)),
             ref_sha_by_k={k: hashes[k] for k in range(len(images))},
             ref_tokens_by_k={k: int(packed_ref_latents[k].shape[0]) for k in range(len(images))},
@@ -1287,6 +1439,22 @@ def run_flux2_request(
         else None
     )
     capture_stream = torch.cuda.Stream(device=dev, priority=-1) if (cap_set and dev.type == "cuda") else None
+    capture_sketch_bank = (
+        GpuSketchBank(
+            probe_step=int(capture_sketch_step),
+            probe_layers=tuple(int(l) for l in capture_sketch_layers),
+            n_refs=len(images),
+        )
+        if capture_sketch_step is not None
+        else None
+    )
+    if (
+        online_observer is not None
+        and online_observer.cfg.mode == "within"
+        and capture_sketch_bank is not None
+        and online_observer.sketch_banks
+    ):
+        online_observer.sketch_banks[0] = capture_sketch_bank
 
     heads = int(pipe.transformer.config.num_attention_heads)
     head_dim = int(pipe.transformer.config.attention_head_dim)
@@ -1294,10 +1462,14 @@ def run_flux2_request(
     total_seq = int(prompt_embeds.shape[1]) + image_seq_len + sum(ref_tok_list)
 
     resident_gpu_bank: dict[tuple[int, int, int], Any] = {}
+    resident_preload_s = 0.0
     has_cross_reuse = any(eff_plans[k].reuse_steps for k in range(len(images))) and (
         cross_bank is not None or pre_step_hook is not None
     )
-    if supply_mode == "resident" and cross_bank is not None and cross_bank.entries and has_cross_reuse:
+    if not uninstrumented and supply_mode == "resident" and cross_bank is not None and cross_bank.entries and has_cross_reuse:
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        t_res0 = time.perf_counter()
         needed_steps = {s for k in range(len(images)) for s in eff_plans[k].reuse_steps}
         for (s_idx, l_idx, rk), val in cross_bank.entries.items():
             anc = eff_plans[rk].anchor_step
@@ -1308,10 +1480,11 @@ def run_flux2_request(
                 )
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
+        resident_preload_s = time.perf_counter() - t_res0
 
     slot_pool: LastReaderSlotPool | None = None
     ring_buf: BoundedPinnedRingBuffer | None = None
-    if has_cross_reuse and supply_mode in ("resident", "async_h2d_bf16", "async_h2d_int8"):
+    if not uninstrumented and has_cross_reuse and supply_mode in ("resident", "async_h2d_bf16", "async_h2d_int8"):
         slot_pool = LastReaderSlotPool((1, total_seq, heads, head_dim), n_slots=2, dtype=torch.bfloat16, device=dev)
         if supply_mode in ("async_h2d_bf16", "async_h2d_int8") and ref_tok_list:
             ring_buf = BoundedPinnedRingBuffer(
@@ -1322,10 +1495,14 @@ def run_flux2_request(
                 group_size=32,
                 n_slots=max(8, 2 * len(images) + 2),
                 device=dev,
+                packed_int8=bool(packed_int8),
             )
 
     within_kv_by_ref: dict[int, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
-    dual_procs, single_procs, orig_dual, orig_single = install_sca_processors(pipe.transformer)
+    if uninstrumented:
+        dual_procs, single_procs, orig_dual, orig_single = [], [], [], []
+    else:
+        dual_procs, single_procs, orig_dual, orig_single = install_sca_processors(pipe.transformer)
     noisy_delta_cache: dict[int, torch.Tensor] = {}
     step_timings_s: list[float] = []
     h2d_sync_wait_s = 0.0
@@ -1336,6 +1513,7 @@ def run_flux2_request(
     step_kv_refs: list[tuple[int, ...]] = []
     reused_by_step_layer: dict[tuple[int, int], list[int]] = {}
     use_triton_flag = triton_available() and dev.type == "cuda"
+    online_decision: OnlineDecision | None = None
 
     ev_den0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
     t_den0 = time.perf_counter()
@@ -1344,68 +1522,127 @@ def run_flux2_request(
     try:
         for i, t in enumerate(timesteps):
             st0 = time.perf_counter()
-            if pre_step_hook is not None and cross_bank is not None:
-                pre_step_hook(i, eff_plans, cross_bank, resident_gpu_bank)
-            timestep = t.expand(latents.shape[0]).to(latents.dtype)
-            if i in cap_set:
-                target_refs = set(range(len(images))) if capture_target_refs is None else set(capture_target_refs)
+            if uninstrumented:
+                timestep = t.expand(latents.shape[0]).to(latents.dtype)
+                latent_model_input = torch.cat([latents, *ref_latents_batched], dim=1).to(pipe.transformer.dtype)
+                lat_ids_3d = latent_ids if latent_ids.ndim == 3 else latent_ids.unsqueeze(0)
+                ref_ids_3d = [rid if rid.ndim == 3 else rid.unsqueeze(0) for rid in ref_ids_list]
+                concat_ids = torch.cat([lat_ids_3d, *ref_ids_3d], dim=1)
+                txt_ids_in = text_ids if text_ids.ndim == 3 else text_ids.unsqueeze(0)
+                noise_pred = pipe.transformer(
+                    hidden_states=latent_model_input,
+                    timestep=timestep / 1000,
+                    guidance=None,
+                    encoder_hidden_states=prompt_embeds,
+                    txt_ids=txt_ids_in,
+                    img_ids=concat_ids,
+                    return_dict=False,
+                )[0][:, :image_seq_len]
+                step_active_refs.append(tuple(range(len(images))))
+                step_kv_refs.append(tuple(range(len(images))))
             else:
-                target_refs = set()
-            within_cap = set(range(len(images))) if (capture_within_step is not None and i == capture_within_step) else set()
-            noise_pred, step_meta = _run_transformer_step(
-                pipe.transformer,
-                noisy_latents=latents,
-                latent_ids=latent_ids,
-                ref_latents_list=ref_latents_batched,
-                ref_ids_list=ref_ids_list,
-                ref_rotary_native=ref_rotary_native,
-                ref_rotary_f32=ref_rotary_f32,
-                prompt_embeds=prompt_embeds,
-                text_ids=text_ids,
-                timestep=timestep / 1000,
-                step_idx=i,
-                plans=eff_plans,
-                cross_bank=cross_bank,
-                within_kv_by_ref=within_kv_by_ref,
-                capture_refs=target_refs,
-                within_capture_refs=within_cap,
-                capture_bank=capture_bank,
-                capture_stream=capture_stream,
-                supply_mode=supply_mode,
-                resident_gpu_bank=resident_gpu_bank,
-                ring_buf=ring_buf,
-                slot_pool=slot_pool,
-                use_triton=use_triton_flag,
-                dual_procs=dual_procs,
-                single_procs=single_procs,
-                drift_reference_bank=drift_reference_bank,
-                collect_drift=i in drift_probe_steps,
-                measure_noisy_to_ref_attn=measure_noisy_to_ref_attn,
-                measure_per_token_attn=measure_per_token_attn,
-                noisy_skip_blocks=noisy_skip_blocks,
-                noisy_reuse_steps=noisy_reuse_steps,
-                noisy_delta_cache=noisy_delta_cache if noisy_skip_blocks else None,
-                record_noisy_delta_step=record_noisy_delta_step,
-            )
-            h2d_sync_wait_s += float(step_meta["h2d_sync_wait_s"])
-            h2d_unfused_bytes += int(step_meta["h2d_bytes"])
-            drift_records.extend(step_meta["drift_records"])
-            attn_mass_records.extend(step_meta["attn_mass_records"])
-            step_active_refs.append(tuple(step_meta["active_refs"]))
-            retired_set = set(step_meta["retired_refs"])
-            step_kv_refs.append(tuple(k for k in range(len(images)) if k not in retired_set))
-            for l_idx, rlist in step_meta["reused_refs_by_layer"].items():
-                if rlist:
-                    reused_by_step_layer[(i, l_idx)] = rlist
+                if pre_step_hook is not None and cross_bank is not None:
+                    pre_step_hook(i, eff_plans, cross_bank, resident_gpu_bank)
+                timestep = t.expand(latents.shape[0]).to(latents.dtype)
+                if i in cap_set:
+                    target_refs = set(range(len(images))) if capture_target_refs is None else set(capture_target_refs)
+                else:
+                    target_refs = set()
+                within_cap = set(range(len(images))) if (capture_within_step is not None and i == capture_within_step) else set()
+                noise_pred, step_meta = _run_transformer_step(
+                    pipe.transformer,
+                    noisy_latents=latents,
+                    latent_ids=latent_ids,
+                    ref_latents_list=ref_latents_batched,
+                    ref_ids_list=ref_ids_list,
+                    ref_rotary_native=ref_rotary_native,
+                    ref_rotary_f32=ref_rotary_f32,
+                    prompt_embeds=prompt_embeds,
+                    text_ids=text_ids,
+                    timestep=timestep / 1000,
+                    step_idx=i,
+                    plans=eff_plans,
+                    cross_bank=cross_bank,
+                    within_kv_by_ref=within_kv_by_ref,
+                    capture_refs=target_refs,
+                    within_capture_refs=within_cap,
+                    capture_bank=capture_bank,
+                    capture_stream=capture_stream,
+                    supply_mode=supply_mode,
+                    resident_gpu_bank=resident_gpu_bank,
+                    ring_buf=ring_buf,
+                    slot_pool=slot_pool,
+                    use_triton=use_triton_flag,
+                    dual_procs=dual_procs,
+                    single_procs=single_procs,
+                    drift_reference_bank=drift_reference_bank,
+                    collect_drift=i in drift_probe_steps,
+                    measure_noisy_to_ref_attn=measure_noisy_to_ref_attn,
+                    measure_per_token_attn=measure_per_token_attn,
+                    noisy_skip_blocks=noisy_skip_blocks,
+                    noisy_reuse_steps=noisy_reuse_steps,
+                    noisy_delta_cache=noisy_delta_cache if noisy_skip_blocks else None,
+                    record_noisy_delta_step=record_noisy_delta_step,
+                    capture_sketch_bank=capture_sketch_bank,
+                    online_observer=online_observer,
+                )
+                h2d_sync_wait_s += float(step_meta["h2d_sync_wait_s"])
+                h2d_unfused_bytes += int(step_meta["h2d_bytes"])
+                drift_records.extend(step_meta["drift_records"])
+                attn_mass_records.extend(step_meta["attn_mass_records"])
+                step_active_refs.append(tuple(step_meta["active_refs"]))
+                retired_set = set(step_meta["retired_refs"])
+                step_kv_refs.append(tuple(k for k in range(len(images)) if k not in retired_set))
+                for l_idx, rlist in step_meta["reused_refs_by_layer"].items():
+                    if rlist:
+                        reused_by_step_layer[(i, l_idx)] = rlist
 
             latents = pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+            if not uninstrumented and online_observer is not None and i == online_observer.probe_step and online_decision is None:
+                online_decision = online_observer.finalize_and_decide()
+                if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
+                    cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
+                mutate_flux2_plans_from_decision(
+                    eff_plans, hashes, online_decision, online_observer.cfg, num_inference_steps=num_inference_steps
+                )
+                has_active_cross = (
+                    any(eff_plans[k].reuse_steps for k in range(len(images)))
+                    and online_observer.cfg.mode == "cross"
+                    and cross_bank is not None
+                )
+                if has_active_cross and supply_mode in ("resident", "async_h2d_bf16", "async_h2d_int8"):
+                    if slot_pool is None:
+                        slot_pool = LastReaderSlotPool((1, total_seq, heads, head_dim), n_slots=2, dtype=torch.bfloat16, device=dev)
+                    if supply_mode in ("async_h2d_bf16", "async_h2d_int8") and ring_buf is None and ref_tok_list:
+                        ring_buf = BoundedPinnedRingBuffer(
+                            max_tokens=max(ref_tok_list),
+                            heads=heads,
+                            head_dim=head_dim,
+                            mode="int8" if supply_mode == "async_h2d_int8" else "bf16",
+                            group_size=32,
+                            n_slots=max(8, 2 * len(images) + 2),
+                            device=dev,
+                            packed_int8=bool(packed_int8),
+                        )
+                    if supply_mode == "resident" and not resident_gpu_bank and cross_bank is not None:
+                        t_res1 = time.perf_counter()
+                        needed_steps = {s for k in range(len(images)) for s in eff_plans[k].reuse_steps}
+                        for (s_idx, l_idx, rk), val in cross_bank.entries.items():
+                            anc = eff_plans[rk].anchor_step
+                            target_s = int(anc) if anc is not None else int(s_idx)
+                            if s_idx == target_s and (s_idx in needed_steps or anc is not None):
+                                resident_gpu_bank[(s_idx, l_idx, rk)] = (
+                                    val.to(dev) if isinstance(val, PreRopeInt8KV) else (val[0].to(dev), val[1].to(dev))
+                                )
+                        resident_preload_s += time.perf_counter() - t_res1
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             step_timings_s.append(time.perf_counter() - st0)
         if capture_bank is not None and capture_stream is not None:
             capture_bank.finalize_stream(capture_stream)
     finally:
-        restore_sca_processors(pipe.transformer, orig_dual, orig_single)
+        if not uninstrumented:
+            restore_sca_processors(pipe.transformer, orig_dual, orig_single)
 
     denoise_cuda_s = 0.0
     if ev_den0 is not None:
@@ -1440,6 +1677,7 @@ def run_flux2_request(
     total_request_s = time.perf_counter() - req_t0
     h2d_bytes = ring_buf.h2d_bytes if ring_buf is not None else h2d_unfused_bytes
     ring_bytes = ring_buf.ring_cpu_bytes if ring_buf is not None else 0
+    ring_profile = ring_buf.profile_stats() if ring_buf is not None else None
     pool_stats = slot_pool.stats() if slot_pool is not None else None
 
     resident_gpu_bank.clear()
@@ -1475,6 +1713,7 @@ def run_flux2_request(
             "frontend_s": frontend_s,
             "denoise_s": denoise_s,
             "denoise_cuda_s": denoise_cuda_s,
+            "resident_preload_s": float(resident_preload_s),
             "step_timings_s": step_timings_s,
             "vae_decode_s": vae_decode_s,
             "vae_decode_cuda_s": vae_decode_cuda_s,
@@ -1493,7 +1732,26 @@ def run_flux2_request(
         "theoretical_macs_speedup": float(mac_nat) / float(mac_meth) if mac_meth else 1.0,
         "h2d_bytes": int(h2d_bytes),
         "ring_pinned_bytes": int(ring_bytes),
+        "ring_profile": ring_profile,
         "slot_pool_stats": pool_stats,
+        "sketch_bank": capture_sketch_bank,
+        "online_decision": (
+            {
+                "per_ref_scores": online_decision.per_ref_scores,
+                "sensitive_ref": online_decision.sensitive_ref,
+                "heterogeneity_ratio": online_decision.heterogeneity_ratio,
+                "reuse_refs": list(online_decision.reuse_refs),
+                "fresh_refs": list(online_decision.fresh_refs),
+                "fallback_mode": online_decision.fallback_mode,
+                "selected_anchor_idx": online_decision.selected_anchor_idx,
+                "gpu_sketch_ms": online_decision.gpu_sketch_ms,
+                "scalar_sync_ms": online_decision.scalar_sync_ms,
+                "plan_update_ms": online_decision.plan_update_ms,
+                "total_probe_ms": online_decision.total_probe_ms,
+            }
+            if online_decision is not None
+            else None
+        ),
         "capture_bank": capture_bank,
         "capture_bytes": int(capture_bank.nbytes) if capture_bank is not None else 0,
         "capture_encode_s": float(capture_bank.encode_seconds) if capture_bank is not None else 0.0,
@@ -1526,11 +1784,13 @@ def estimate_payload_nbytes(payload: Any) -> int:
 
 def _pin_payload(payload: Any, enable_pin: bool) -> Any:
     if isinstance(payload, PreRopeInt8KV):
-        if enable_pin and not payload.k_int8.is_pinned():
-            try:
-                return payload.pin_memory()
-            except RuntimeError:
-                return payload
+        if enable_pin:
+            is_pinned = payload.packed_blob.is_pinned() if payload.packed_blob is not None else payload.k_int8.is_pinned()
+            if not is_pinned:
+                try:
+                    return payload.pin_memory()
+                except RuntimeError:
+                    return payload
         return payload
     if isinstance(payload, torch.Tensor):
         cpu_t = payload if (payload.device.type == "cpu" and payload.is_contiguous()) else payload.detach().to("cpu").contiguous()
@@ -1562,6 +1822,25 @@ def _copy_payload_to_device(
     if cancel_flag.is_set():
         return None
     if isinstance(payload, PreRopeInt8KV):
+        if payload.packed_blob is not None:
+            copied_blob = _copy_payload_to_device(
+                payload.packed_blob,
+                device,
+                non_blocking=non_blocking,
+                cancel_flag=cancel_flag,
+                chunk_bytes=chunk_bytes,
+                pace_bw_gbps=pace_bw_gbps,
+                copy_lock=copy_lock,
+            )
+            if copied_blob is None:
+                return None
+            return unpack_packed_int8_blob(
+                copied_blob,
+                shape=payload.shape,
+                layout=payload.layout,
+                group_size=payload.group_size,
+                scale_dtype=payload.scale_dtype,
+            )
         out_tensors = []
         for t in (payload.k_int8, payload.k_scale, payload.v_int8, payload.v_scale):
             c = _copy_payload_to_device(
@@ -2172,6 +2451,7 @@ def run_flux2_two_session_contention(
     unthrottled_bw_gbps: float,
     step_deadline_ms: float,
     payload_dtype: Literal["int8", "bf16"] = "int8",
+    packed_int8: bool = False,
     reuse_steps: tuple[int, ...] = (2, 3),
     per_ref_compute_saved_ms: float = 135.0,
     device: str = "cuda:0",
@@ -2354,6 +2634,7 @@ def run_flux2_two_session_contention(
                         capture_steps=reuse_steps if missing_refs else None,
                         capture_dtype=payload_dtype,
                         capture_target_refs=missing_refs,
+                        packed_int8=bool(packed_int8),
                     )
                     for k in admitted:
                         engine.l3.release_reader((0 if task.session_id == "worker_A" else 100) + k)
@@ -2419,6 +2700,7 @@ def run_flux2_two_session_contention(
                         capture_steps=reuse_steps if missing_refs else None,
                         capture_dtype=payload_dtype,
                         capture_target_refs=missing_refs,
+                        packed_int8=bool(packed_int8),
                         pre_step_hook=_pre_step if admitted else None,
                     )
                     req_blocking_h2d_s = wait_box[0] if xfers else 0.0

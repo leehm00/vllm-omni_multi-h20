@@ -34,6 +34,7 @@ from .fused_int8_rope import (
     triton_int8_dequant_rope_k_and_v_scatter,
 )
 from .metrics import rgb_sha256
+from .online_selector import GpuOnlineDriftObserver, GpuSketchBank, OnlineDecision, OnlineSelectorConfig
 
 Action = Literal["fresh", "within", "cross"]
 SupplyMode = Literal["native", "resident", "sync_h2d_bf16", "async_h2d_bf16", "async_h2d_int8"]
@@ -532,6 +533,53 @@ def build_qwen_swap_schedule(
     )
 
 
+def mutate_qwen_schedule_from_decision(
+    base_schedule: ArmSchedule,
+    decision: OnlineDecision,
+    cfg: OnlineSelectorConfig,
+) -> ArmSchedule:
+    """Build updated remaining-step schedule right after GPU probe step finishes."""
+    steps = int(base_schedule.steps)
+    branches = int(base_schedule.branches)
+    n_refs = int(base_schedule.n_refs)
+    actions: list[list[list[Action]]] = [
+        [list(base_schedule.actions[s][b]) for b in range(branches)] for s in range(steps)
+    ]
+    origins: list[list[list[int | None]]] = [
+        [list(base_schedule.origins[s][b]) for b in range(branches)] for s in range(steps)
+    ]
+
+    if decision.fallback_mode != "full_fresh":
+        if cfg.mode == "cross":
+            start_s = 22 if decision.fallback_mode == "late25" else int(cfg.reuse_start_cross)
+            for s in range(start_s, steps):
+                for b in range(branches):
+                    for k in decision.reuse_refs:
+                        if 0 <= k < n_refs:
+                            actions[s][b][k] = "cross"
+                            origins[s][b][k] = s
+        else:
+            anc_s = int(cfg.within_anchor_step)
+            for s in range(anc_s + 1, steps):
+                for b in range(branches):
+                    for k in decision.reuse_refs:
+                        if 0 <= k < n_refs:
+                            actions[s][b][k] = "within"
+                            origins[s][b][k] = anc_s
+
+    return ArmSchedule(
+        name=base_schedule.name,
+        steps=steps,
+        branches=branches,
+        n_refs=n_refs,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        bank_source="none" if cfg.mode == "within" else "same_asset",
+        recompute_layers=base_schedule.recompute_layers,
+        retire_steps_by_ref=base_schedule.retire_steps_by_ref,
+    )
+
+
 def image_groups(img_shapes: list[list[tuple[int, int, int]]]) -> list[int]:
     return [int(math.prod(shape)) for shape in img_shapes[0]]
 
@@ -626,6 +674,7 @@ class PreRopeQwenKVBank:
     payload_dtype: Literal["bf16", "int8"] = "int8"
     group_size: int = 32
     pin_memory: bool = True
+    packed_int8: bool = False
     keep_on_device: bool = False
     group_sizes: list[int] | None = None
     n_layers: int = 0
@@ -664,7 +713,9 @@ class PreRopeQwenKVBank:
             )
             self.encode_seconds += time.perf_counter() - t0
             t1 = time.perf_counter()
-            cpu_packed = copy_int8_kv_to_host_async(packed, copy_stream=copy_stream, pin_memory=self.pin_memory)
+            cpu_packed = copy_int8_kv_to_host_async(
+                packed, copy_stream=copy_stream, pin_memory=self.pin_memory, packed_blob=self.packed_int8
+            )
             self.d2h_seconds += time.perf_counter() - t1
             self.d2h_bytes += cpu_packed.compressed_bytes
             self.entries[key] = cpu_packed
@@ -687,25 +738,42 @@ class PreRopeQwenKVBank:
             copy_stream.synchronize()
             self.d2h_seconds += time.perf_counter() - t0
 
-    def to_int8_copy(self, *, group_size: int = 32) -> PreRopeQwenKVBank:
+    def to_int8_copy(
+        self,
+        *,
+        group_size: int = 32,
+        pin_memory: bool = True,
+        packed: bool = False,
+    ) -> PreRopeQwenKVBank:
         """Convert a BF16 CPU bank to Pre-RoPE Grouped-INT8 CPU bank without rerunning the source round."""
-        if self.payload_dtype == "int8":
+        if self.payload_dtype == "int8" and (not packed or all(getattr(v, "is_packed", False) for v in self.entries.values())):
             return self
+        use_pin = bool(pin_memory and torch.cuda.is_available())
         out = PreRopeQwenKVBank(
             payload_dtype="int8",
             group_size=group_size,
+            pin_memory=use_pin,
+            packed_int8=bool(packed),
             group_sizes=list(self.group_sizes) if self.group_sizes is not None else None,
             n_layers=self.n_layers,
             sigmas=list(self.sigmas),
             capture_calls=self.capture_calls,
         )
         t0 = time.perf_counter()
-        for key, (k_cpu, v_cpu) in self.entries.items():
-            packed = encode_pre_rope_grouped_int8(
-                k_cpu, v_cpu, layout="qwen", group_size=group_size, scale_dtype=torch.float16
-            )
-            out.entries[key] = packed
-            out.d2h_bytes += packed.compressed_bytes
+        for key, val in self.entries.items():
+            if isinstance(val, PreRopeInt8KV):
+                pkt = val.pack_contiguous(pin_memory=use_pin) if packed else (val.pin_memory() if use_pin else val)
+            else:
+                k_cpu, v_cpu = val
+                pkt = encode_pre_rope_grouped_int8(
+                    k_cpu, v_cpu, layout="qwen", group_size=group_size, scale_dtype=torch.float16
+                )
+                if packed:
+                    pkt = pkt.pack_contiguous(pin_memory=use_pin)
+                elif use_pin:
+                    pkt = pkt.pin_memory()
+            out.entries[key] = pkt
+            out.d2h_bytes += pkt.compressed_bytes
         out.encode_seconds = time.perf_counter() - t0
         return out
 
@@ -894,8 +962,20 @@ class _QwenPreRoPECaptureProcessor:
             and self.layer_idx in PROBE_DRIFT_LAYERS
         )
         need_attn_probe = ctx.measure_noisy_to_ref_attn and branch == 0 and self.layer_idx in PROBE_ATTN_LAYERS
+        need_sketch = (
+            ctx.capture_sketch_bank is not None
+            and branch == 0
+            and step == ctx.capture_sketch_bank.probe_step
+            and self.layer_idx in ctx.capture_sketch_bank.probe_layers
+        )
+        need_online_obs = (
+            ctx.online_observer is not None
+            and branch == 0
+            and step == ctx.online_observer.probe_step
+            and self.layer_idx in ctx.online_observer.probe_layers
+        )
         if len(fresh_refs) != ctx.schedule.n_refs or (
-            not need_cross and not within_needed and not need_drift and not need_attn_probe
+            not need_cross and not within_needed and not need_drift and not need_attn_probe and not need_sketch and not need_online_obs
         ):
             return self.orig_processor(
                 attn, hidden_states, encoder_hidden_states, encoder_hidden_states_mask, attention_mask, image_rotary_emb
@@ -941,6 +1021,10 @@ class _QwenPreRoPECaptureProcessor:
                             **_compute_kv_pair_drift(kk, vv, ref_entry),
                         }
                     )
+            if need_sketch and ctx.capture_sketch_bank is not None:
+                ctx.capture_sketch_bank.put_from_device(self.layer_idx, ref_k, kk)
+            if need_online_obs and ctx.online_observer is not None:
+                ctx.online_observer.observe_layer(self.layer_idx, ref_k, kk)
             cursor += sz
 
         if image_rotary_emb is not None:
@@ -1004,6 +1088,9 @@ class _QwenRunCtx:
         drift_probe_steps: tuple[int, ...] = (),
         measure_noisy_to_ref_attn: bool = False,
         max_n_text: int = 0,
+        packed_int8: bool = False,
+        capture_sketch_bank: GpuSketchBank | None = None,
+        online_observer: GpuOnlineDriftObserver | None = None,
     ) -> None:
         self.schedule = schedule
         self.supply_mode = supply_mode
@@ -1026,6 +1113,9 @@ class _QwenRunCtx:
         self.drift_records: list[dict[str, Any]] = []
         self.attn_mass_records: list[dict[str, Any]] = []
         self.max_n_text = int(max_n_text)
+        self.packed_int8 = bool(packed_int8)
+        self.capture_sketch_bank = capture_sketch_bank
+        self.online_observer = online_observer
 
         self.call = -1
         self.group_sizes: list[int] | None = None
@@ -1135,6 +1225,20 @@ def _per_ref_block_forward_sca(
                 ctx.drift_records.append(
                     {"step": step, "layer": layer_idx, "ref_idx": k, **_compute_kv_pair_drift(kk_pre, vv_raw, ref_entry)}
                 )
+        if (
+            ctx.capture_sketch_bank is not None
+            and branch == 0
+            and step == ctx.capture_sketch_bank.probe_step
+            and layer_idx in ctx.capture_sketch_bank.probe_layers
+        ):
+            ctx.capture_sketch_bank.put_from_device(layer_idx, k, kk_pre)
+        if (
+            ctx.online_observer is not None
+            and branch == 0
+            and step == ctx.online_observer.probe_step
+            and layer_idx in ctx.online_observer.probe_layers
+        ):
+            ctx.online_observer.observe_layer(layer_idx, k, kk_pre)
         pre_cursor += sz
 
     assert image_rotary_emb is not None
@@ -1533,6 +1637,7 @@ class PerRefQwenSCARuntime:
                         group_size=32,
                         n_slots=max(8, 2 * len(cached_specs) + 2),
                         device=dev,
+                        packed_int8=ctx.packed_int8,
                     )
                 if ctx.ring_buf is not None and ctx.cross_bank is not None:
                     first_cached = ctx.schedule.cached_refs_for_call(call, 0)
@@ -1621,6 +1726,12 @@ class PerRefQwenSCARuntime:
         drift_reference_bank: PreRopeQwenKVBank | None = None,
         drift_probe_steps: tuple[int, ...] = (),
         measure_noisy_to_ref_attn: bool = False,
+        packed_int8: bool = False,
+        capture_sketch_step: int | None = None,
+        capture_sketch_layers: tuple[int, ...] = (0, 15, 30, 45),
+        online_observer: GpuOnlineDriftObserver | None = None,
+        online_anchor_banks: list[PreRopeQwenKVBank] | None = None,
+        uninstrumented: bool = False,
     ) -> tuple[Image.Image | None, PreRopeQwenKVBank | None, dict[str, Any]]:
         """Execute one full zero-offload Qwen request with stage timing, C1+C2-ViT, and C3 Pre-RoPE supply."""
         from diffusers.pipelines.qwenimage import pipeline_qwenimage_edit_plus as qwen_mod
@@ -1824,20 +1935,41 @@ class PerRefQwenSCARuntime:
         # --- Stage 5: Denoising Loop ---
         capture_calls = frozenset(capture_cross_calls) if capture_cross_calls is not None else frozenset()
         capture_bank = (
-            PreRopeQwenKVBank(payload_dtype=capture_dtype, group_size=32, pin_memory=(dev.type == "cuda"))
+            PreRopeQwenKVBank(
+                payload_dtype=capture_dtype,
+                group_size=32,
+                pin_memory=(dev.type == "cuda"),
+                packed_int8=bool(packed_int8),
+            )
             if capture_calls
             else None
         )
         capture_stream = torch.cuda.Stream(device=dev, priority=-1) if (capture_calls and dev.type == "cuda") else None
+        capture_sketch_bank = (
+            GpuSketchBank(
+                probe_step=int(capture_sketch_step),
+                probe_layers=tuple(int(l) for l in capture_sketch_layers),
+                n_refs=len(images),
+            )
+            if capture_sketch_step is not None
+            else None
+        )
+        if online_observer is not None and online_observer.cfg.mode == "within" and capture_sketch_bank is None:
+            capture_sketch_bank = online_observer.sketch_banks[0]
 
         resident_gpu_bank: dict[tuple[int, int, int], Any] = {}
         resident_mode = "none"
         full_resident_required_bytes = 0
         full_resident_fits_hbm = True
-        if supply_mode == "resident":
+        resident_preload_s = 0.0
+        if not uninstrumented and supply_mode == "resident":
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            t_res0 = time.perf_counter()
             resident_gpu_bank, resident_mode, full_resident_required_bytes, full_resident_fits_hbm = (
                 self._prepare_gpu_resident_bank(cross_bank, schedule, dev)
             )
+            resident_preload_s = time.perf_counter() - t_res0
 
         ctx = _QwenRunCtx(
             schedule,
@@ -1858,6 +1990,9 @@ class PerRefQwenSCARuntime:
                 int(prompt_embeds.shape[1]),
                 int(negative_prompt_embeds.shape[1]) if negative_prompt_embeds is not None else 0,
             ),
+            packed_int8=bool(packed_int8),
+            capture_sketch_bank=capture_sketch_bank,
+            online_observer=online_observer,
         )
 
         vel_hook = None
@@ -1873,9 +2008,10 @@ class PerRefQwenSCARuntime:
             ev_den0.record()
         t_den0 = time.perf_counter()
 
+        online_decision: OnlineDecision | None = None
         try:
-            with self._installed(ctx):
-                for t in timesteps:
+            with contextlib.nullcontext() if uninstrumented else self._installed(ctx):
+                for step_i, t in enumerate(timesteps):
                     latent_model_input = torch.cat([latents, image_latents], dim=1)
                     timestep = t.expand(latents.shape[0]).to(latents.dtype)
                     with self.model.cache_context("cond"):
@@ -1908,6 +2044,20 @@ class PerRefQwenSCARuntime:
                         noise_pred = comb_pred * (cond_norm / noise_norm)
 
                     latents = self.pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+                    if online_observer is not None and step_i == online_observer.probe_step and online_decision is None:
+                        online_decision = online_observer.finalize_and_decide()
+                        if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
+                            ctx.cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
+                        ctx.schedule = mutate_qwen_schedule_from_decision(ctx.schedule, online_decision, online_observer.cfg)
+                        if supply_mode == "resident" and ctx.schedule.cross_calls_needed() and not ctx.resident_gpu_bank:
+                            t_res1 = time.perf_counter()
+                            rb, r_mode, req_b, fits = self._prepare_gpu_resident_bank(ctx.cross_bank, ctx.schedule, dev)
+                            resident_preload_s += time.perf_counter() - t_res1
+                            ctx.resident_gpu_bank = rb
+                            ctx.resident_mode = r_mode
+                            resident_mode = r_mode
+                            full_resident_required_bytes = req_b
+                            full_resident_fits_hbm = fits
                 if capture_bank is not None and capture_stream is not None:
                     capture_bank.finalize_stream(capture_stream)
         finally:
@@ -1943,6 +2093,7 @@ class PerRefQwenSCARuntime:
         h2d_bytes = ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else ctx.h2d_bytes
         pool_stats = ctx.slot_pool.stats() if ctx.slot_pool is not None else None
         ring_bytes = ctx.ring_buf.ring_cpu_bytes if ctx.ring_buf is not None else 0
+        ring_profile = ctx.ring_buf.profile_stats() if ctx.ring_buf is not None else None
 
         # Release temporary GPU ring/pool buffers immediately
         resident_gpu_bank.clear()
@@ -1983,6 +2134,7 @@ class PerRefQwenSCARuntime:
                 "frontend_s": frontend_s,
                 "denoise_s": denoise_s,
                 "denoise_cuda_s": denoise_cuda_s,
+                "resident_preload_s": float(resident_preload_s),
                 "resident_compute_s": float(resident_compute_s),
                 "vae_decode_s": vae_decode_s,
                 "total_request_s": total_request_s,
@@ -1990,7 +2142,26 @@ class PerRefQwenSCARuntime:
             },
             "h2d_bytes": int(h2d_bytes),
             "ring_pinned_bytes": int(ring_bytes),
+            "ring_profile": ring_profile,
             "slot_pool_stats": pool_stats,
+            "sketch_bank": capture_sketch_bank,
+            "online_decision": (
+                {
+                    "per_ref_scores": online_decision.per_ref_scores,
+                    "sensitive_ref": online_decision.sensitive_ref,
+                    "heterogeneity_ratio": online_decision.heterogeneity_ratio,
+                    "reuse_refs": list(online_decision.reuse_refs),
+                    "fresh_refs": list(online_decision.fresh_refs),
+                    "fallback_mode": online_decision.fallback_mode,
+                    "selected_anchor_idx": online_decision.selected_anchor_idx,
+                    "gpu_sketch_ms": online_decision.gpu_sketch_ms,
+                    "scalar_sync_ms": online_decision.scalar_sync_ms,
+                    "plan_update_ms": online_decision.plan_update_ms,
+                    "total_probe_ms": online_decision.total_probe_ms,
+                }
+                if online_decision is not None
+                else None
+            ),
             "capture_bytes": int(capture_bank.nbytes) if capture_bank is not None else 0,
             "capture_encode_s": float(capture_bank.encode_seconds) if capture_bank is not None else 0.0,
             "capture_d2h_s": float(capture_bank.d2h_seconds) if capture_bank is not None else 0.0,

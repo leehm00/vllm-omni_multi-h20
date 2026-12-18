@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -132,6 +133,66 @@ def dequantize_grouped_int8(
     return out.reshape(q.shape).to(out_dtype)
 
 
+def _align64(n: int) -> int:
+    return (int(n) + 63) & ~63
+
+
+def compute_packed_int8_layout(
+    shape: tuple[int, int, int, int],
+    group_size: int,
+    scale_dtype: torch.dtype,
+) -> tuple[tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]], int]:
+    """Compute 64-byte-aligned byte slices for (k_int8, v_int8, k_scale, v_scale) inside one uint8 blob."""
+    kv_elems = int(shape[0] * shape[1] * shape[2] * shape[3])
+    sc_shape = (*shape[:-1], shape[-1] // int(group_size))
+    sc_elems = int(sc_shape[0] * sc_shape[1] * sc_shape[2] * sc_shape[3])
+    sc_elem_size = int(torch.empty((), dtype=scale_dtype).element_size())
+
+    off_k = 0
+    off_v = _align64(off_k + kv_elems)
+    off_ks = _align64(off_v + kv_elems)
+    off_vs = _align64(off_ks + sc_elems * sc_elem_size)
+    total = _align64(off_vs + sc_elems * sc_elem_size)
+    return (
+        (off_k, kv_elems),
+        (off_v, kv_elems),
+        (off_ks, sc_elems * sc_elem_size),
+        (off_vs, sc_elems * sc_elem_size),
+    ), total
+
+
+def unpack_packed_int8_blob(
+    blob: torch.Tensor,
+    *,
+    shape: tuple[int, int, int, int],
+    layout: LayoutType,
+    group_size: int,
+    scale_dtype: torch.dtype,
+) -> PreRopeInt8KV:
+    """Zero-copy view a contiguous uint8 blob back into PreRopeInt8KV."""
+    (sl_k, sl_v, sl_ks, sl_vs), total = compute_packed_int8_layout(shape, group_size, scale_dtype)
+    flat = blob.reshape(-1)
+    if flat.numel() < total:
+        raise ValueError(f"Packed blob too small: {flat.numel()} < {total}")
+    active = flat[:total]
+    sc_shape = (*shape[:-1], shape[-1] // int(group_size))
+    k_i8 = active[sl_k[0] : sl_k[0] + sl_k[1]].view(torch.int8).view(shape)
+    v_i8 = active[sl_v[0] : sl_v[0] + sl_v[1]].view(torch.int8).view(shape)
+    k_sc = active[sl_ks[0] : sl_ks[0] + sl_ks[1]].view(scale_dtype).view(sc_shape)
+    v_sc = active[sl_vs[0] : sl_vs[0] + sl_vs[1]].view(scale_dtype).view(sc_shape)
+    return PreRopeInt8KV(
+        k_int8=k_i8,
+        k_scale=k_sc,
+        v_int8=v_i8,
+        v_scale=v_sc,
+        layout=layout,
+        group_size=group_size,
+        scale_dtype=scale_dtype,
+        shape=shape,
+        packed_blob=active,
+    )
+
+
 @dataclass
 class PreRopeInt8KV:
     """Pre-RoPE grouped-INT8 compressed K and raw V for one reference segment."""
@@ -144,6 +205,40 @@ class PreRopeInt8KV:
     group_size: int
     scale_dtype: torch.dtype
     shape: tuple[int, int, int, int]
+    packed_blob: torch.Tensor | None = None
+
+    @property
+    def is_packed(self) -> bool:
+        return self.packed_blob is not None
+
+    @property
+    def packed_nbytes(self) -> int:
+        if self.packed_blob is not None:
+            return int(self.packed_blob.numel())
+        _, total = compute_packed_int8_layout(self.shape, self.group_size, self.scale_dtype)
+        return int(total)
+
+    def pack_into_blob(self, dst_blob: torch.Tensor) -> PreRopeInt8KV:
+        (sl_k, sl_v, sl_ks, sl_vs), total = compute_packed_int8_layout(self.shape, self.group_size, self.scale_dtype)
+        flat = dst_blob.reshape(-1)
+        if flat.numel() < total:
+            raise ValueError(f"Destination blob too small: {flat.numel()} < {total}")
+        out_blob = flat[:total]
+        out_blob[sl_k[0] : sl_k[0] + sl_k[1]].copy_(self.k_int8.detach().contiguous().reshape(-1).view(torch.uint8))
+        out_blob[sl_v[0] : sl_v[0] + sl_v[1]].copy_(self.v_int8.detach().contiguous().reshape(-1).view(torch.uint8))
+        out_blob[sl_ks[0] : sl_ks[0] + sl_ks[1]].copy_(self.k_scale.detach().contiguous().reshape(-1).view(torch.uint8))
+        out_blob[sl_vs[0] : sl_vs[0] + sl_vs[1]].copy_(self.v_scale.detach().contiguous().reshape(-1).view(torch.uint8))
+        return unpack_packed_int8_blob(
+            out_blob, shape=self.shape, layout=self.layout, group_size=self.group_size, scale_dtype=self.scale_dtype
+        )
+
+    def pack_contiguous(self, *, pin_memory: bool = False) -> PreRopeInt8KV:
+        if self.packed_blob is not None and (not pin_memory or self.packed_blob.is_pinned()):
+            return self
+        _, total = compute_packed_int8_layout(self.shape, self.group_size, self.scale_dtype)
+        use_pin = bool(pin_memory and self.k_int8.device.type == "cpu" and torch.cuda.is_available())
+        blob = torch.empty(total, dtype=torch.uint8, device=self.k_int8.device, pin_memory=use_pin)
+        return self.pack_into_blob(blob)
 
     @property
     def batch_size(self) -> int:
@@ -182,6 +277,15 @@ class PreRopeInt8KV:
         return float(self.bf16_bytes) / float(self.compressed_bytes)
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> PreRopeInt8KV:
+        if self.packed_blob is not None:
+            dev_blob = self.packed_blob.to(device, non_blocking=non_blocking)
+            return unpack_packed_int8_blob(
+                dev_blob,
+                shape=self.shape,
+                layout=self.layout,
+                group_size=self.group_size,
+                scale_dtype=self.scale_dtype,
+            )
         return PreRopeInt8KV(
             k_int8=self.k_int8.to(device, non_blocking=non_blocking),
             k_scale=self.k_scale.to(device, non_blocking=non_blocking),
@@ -194,6 +298,15 @@ class PreRopeInt8KV:
         )
 
     def pin_memory(self) -> PreRopeInt8KV:
+        if self.packed_blob is not None:
+            pin_blob = self.packed_blob if self.packed_blob.is_pinned() else self.packed_blob.pin_memory()
+            return unpack_packed_int8_blob(
+                pin_blob,
+                shape=self.shape,
+                layout=self.layout,
+                group_size=self.group_size,
+                scale_dtype=self.scale_dtype,
+            )
         return PreRopeInt8KV(
             k_int8=self.k_int8.pin_memory(),
             k_scale=self.k_scale.pin_memory(),
@@ -238,12 +351,38 @@ def copy_int8_kv_to_host_async(
     *,
     copy_stream: Any = None,
     pin_memory: bool = True,
+    packed_blob: bool = False,
 ) -> PreRopeInt8KV:
-    """Transfer a GPU ``PreRopeInt8KV`` packet to pinned host RAM over a shared ``copy_stream`` event."""
-    if packed.k_int8.device.type != "cuda":
-        return packed.pin_memory() if (pin_memory and torch.cuda.is_available()) else packed
+    """Transfer a GPU ``PreRopeInt8KV`` packet to pinned host RAM (1 single DMA if ``packed_blob=True``)."""
     use_pin = bool(pin_memory and torch.cuda.is_available())
+    if packed.k_int8.device.type != "cuda":
+        if packed_blob:
+            return packed.pack_contiguous(pin_memory=use_pin)
+        return packed.pin_memory() if use_pin else packed
     dev = packed.k_int8.device
+    if packed_blob:
+        dev_packed = packed if packed.packed_blob is not None else packed.pack_contiguous(pin_memory=False)
+        assert dev_packed.packed_blob is not None
+        src_blob = dev_packed.packed_blob
+        dst_blob = torch.empty(int(src_blob.numel()), dtype=torch.uint8, device="cpu", pin_memory=use_pin)
+        if copy_stream is not None:
+            cur = torch.cuda.current_stream(dev)
+            ev = torch.cuda.Event()
+            ev.record(cur)
+            src_blob.record_stream(copy_stream)
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(ev)
+                dst_blob.copy_(src_blob, non_blocking=True)
+        else:
+            dst_blob.copy_(src_blob, non_blocking=False)
+        return unpack_packed_int8_blob(
+            dst_blob,
+            shape=packed.shape,
+            layout=packed.layout,
+            group_size=packed.group_size,
+            scale_dtype=packed.scale_dtype,
+        )
+
     k_i8 = packed.k_int8.detach().contiguous()
     k_sc = packed.k_scale.detach().contiguous()
     v_i8 = packed.v_int8.detach().contiguous()
@@ -978,19 +1117,24 @@ class LastReaderSlotPool:
 @dataclass
 class _RingSlot:
     slot_id: int
-    k_cpu: torch.Tensor
-    v_cpu: torch.Tensor
+    k_cpu: torch.Tensor | None
+    v_cpu: torch.Tensor | None
     k_scale_cpu: torch.Tensor | None
     v_scale_cpu: torch.Tensor | None
-    k_gpu: torch.Tensor
-    v_gpu: torch.Tensor
+    k_gpu: torch.Tensor | None
+    v_gpu: torch.Tensor | None
     k_scale_gpu: torch.Tensor | None
     v_scale_gpu: torch.Tensor | None
+    blob_cpu: torch.Tensor | None = None
+    blob_gpu: torch.Tensor | None = None
     ready_event: Any = None
     h2d_done_event: Any = None
     consumed_event: Any = None
     in_use: bool = False
     key: Any = None
+    payload_shape: tuple[int, int, int, int] | None = None
+    payload_layout: LayoutType = "qwen"
+    payload_scale_dtype: torch.dtype = torch.float16
 
 
 class BoundedPinnedRingBuffer:
@@ -1006,6 +1150,7 @@ class BoundedPinnedRingBuffer:
         group_size: int = 32,
         n_slots: int = 4,
         device: torch.device | str = "cpu",
+        packed_int8: bool = False,
     ) -> None:
         self.max_tokens = int(max_tokens)
         self.heads = int(heads)
@@ -1014,6 +1159,7 @@ class BoundedPinnedRingBuffer:
         self.group_size = int(group_size)
         self.n_slots = max(2, int(n_slots))
         self.device = torch.device(device)
+        self.packed_int8 = bool(packed_int8 and mode == "int8")
         self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
         self.copy_stream = torch.cuda.Stream(device=self.device, priority=-1) if self._is_cuda else None
         pin = self._is_cuda
@@ -1023,11 +1169,35 @@ class BoundedPinnedRingBuffer:
         self._inflight: dict[Any, tuple[int, int]] = {}  # key -> (slot_id, seq_len)
         self.h2d_bytes = 0
         self.prefetch_count = 0
+        self.cpu_stage_s = 0.0
+        self.dma_launch_s = 0.0
+        self.wait_event_s = 0.0
+        self.n_dma_calls = 0
+        self.n_cpu_stage_fallbacks = 0
 
         kv_shape = (1, self.max_tokens, self.heads, self.head_dim)
         sc_shape = (1, self.max_tokens, self.heads, num_groups)
+        _, max_blob_bytes = compute_packed_int8_layout(kv_shape, self.group_size, torch.float16)
         for i in range(self.n_slots):
-            if mode == "int8":
+            if self.packed_int8:
+                blob_cpu = torch.empty(max_blob_bytes, dtype=torch.uint8, pin_memory=pin)
+                blob_gpu = torch.empty(max_blob_bytes, dtype=torch.uint8, device=self.device)
+                self._slots.append(
+                    _RingSlot(
+                        slot_id=i,
+                        k_cpu=None,
+                        v_cpu=None,
+                        k_scale_cpu=None,
+                        v_scale_cpu=None,
+                        k_gpu=None,
+                        v_gpu=None,
+                        k_scale_gpu=None,
+                        v_scale_gpu=None,
+                        blob_cpu=blob_cpu,
+                        blob_gpu=blob_gpu,
+                    )
+                )
+            elif mode == "int8":
                 k_cpu = torch.empty(kv_shape, dtype=torch.int8, pin_memory=pin)
                 v_cpu = torch.empty(kv_shape, dtype=torch.int8, pin_memory=pin)
                 ks_cpu = torch.empty(sc_shape, dtype=torch.float16, pin_memory=pin)
@@ -1036,31 +1206,46 @@ class BoundedPinnedRingBuffer:
                 v_gpu = torch.empty(kv_shape, dtype=torch.int8, device=self.device)
                 ks_gpu = torch.empty(sc_shape, dtype=torch.float16, device=self.device)
                 vs_gpu = torch.empty(sc_shape, dtype=torch.float16, device=self.device)
+                self._slots.append(
+                    _RingSlot(
+                        slot_id=i,
+                        k_cpu=k_cpu,
+                        v_cpu=v_cpu,
+                        k_scale_cpu=ks_cpu,
+                        v_scale_cpu=vs_cpu,
+                        k_gpu=k_gpu,
+                        v_gpu=v_gpu,
+                        k_scale_gpu=ks_gpu,
+                        v_scale_gpu=vs_gpu,
+                    )
+                )
             else:
                 k_cpu = torch.empty(kv_shape, dtype=torch.bfloat16, pin_memory=pin)
                 v_cpu = torch.empty(kv_shape, dtype=torch.bfloat16, pin_memory=pin)
-                ks_cpu = vs_cpu = None
                 k_gpu = torch.empty(kv_shape, dtype=torch.bfloat16, device=self.device)
                 v_gpu = torch.empty(kv_shape, dtype=torch.bfloat16, device=self.device)
-                ks_gpu = vs_gpu = None
-            self._slots.append(
-                _RingSlot(
-                    slot_id=i,
-                    k_cpu=k_cpu,
-                    v_cpu=v_cpu,
-                    k_scale_cpu=ks_cpu,
-                    v_scale_cpu=vs_cpu,
-                    k_gpu=k_gpu,
-                    v_gpu=v_gpu,
-                    k_scale_gpu=ks_gpu,
-                    v_scale_gpu=vs_gpu,
+                self._slots.append(
+                    _RingSlot(
+                        slot_id=i,
+                        k_cpu=k_cpu,
+                        v_cpu=v_cpu,
+                        k_scale_cpu=None,
+                        v_scale_cpu=None,
+                        k_gpu=k_gpu,
+                        v_gpu=v_gpu,
+                        k_scale_gpu=None,
+                        v_scale_gpu=None,
+                    )
                 )
-            )
 
     @property
     def ring_cpu_bytes(self) -> int:
         total = 0
         for s in self._slots:
+            if s.blob_cpu is not None:
+                total += int(s.blob_cpu.numel() * s.blob_cpu.element_size())
+                continue
+            assert s.k_cpu is not None and s.v_cpu is not None
             total += s.k_cpu.numel() * s.k_cpu.element_size() + s.v_cpu.numel() * s.v_cpu.element_size()
             if s.k_scale_cpu is not None and s.v_scale_cpu is not None:
                 total += s.k_scale_cpu.numel() * s.k_scale_cpu.element_size()
@@ -1090,48 +1275,100 @@ class BoundedPinnedRingBuffer:
             seq_len = int(payload.seq_len)
             if seq_len > self.max_tokens:
                 raise ValueError(f"seq_len={seq_len} exceeds max_tokens={self.max_tokens}")
-            already_pinned = bool(
-                self._is_cuda
-                and payload.k_int8.device.type == "cpu"
-                and payload.k_int8.is_pinned()
-                and payload.v_int8.is_pinned()
-                and payload.k_scale.is_pinned()
-                and payload.v_scale.is_pinned()
-            )
-            self.h2d_bytes += payload.compressed_bytes
-            if self._is_cuda and self.copy_stream is not None:
-                if already_pinned:
-                    k_src, v_src = payload.k_int8, payload.v_int8
-                    ks_src, vs_src = payload.k_scale, payload.v_scale
-                else:
-                    if slot.h2d_done_event is not None:
-                        slot.h2d_done_event.synchronize()
-                    slot.k_cpu[:, :seq_len].copy_(payload.k_int8)
-                    slot.v_cpu[:, :seq_len].copy_(payload.v_int8)
-                    assert slot.k_scale_cpu is not None and slot.v_scale_cpu is not None
-                    slot.k_scale_cpu[:, :seq_len].copy_(payload.k_scale)
-                    slot.v_scale_cpu[:, :seq_len].copy_(payload.v_scale)
-                    k_src, v_src = slot.k_cpu[:, :seq_len], slot.v_cpu[:, :seq_len]
-                    ks_src, vs_src = slot.k_scale_cpu[:, :seq_len], slot.v_scale_cpu[:, :seq_len]
+            slot.payload_shape = payload.shape
+            slot.payload_layout = payload.layout
+            slot.payload_scale_dtype = payload.scale_dtype
 
-                with torch.cuda.stream(self.copy_stream):
-                    if slot.consumed_event is not None:
-                        self.copy_stream.wait_event(slot.consumed_event)
-                    slot.k_gpu[:, :seq_len].copy_(k_src, non_blocking=True)
-                    slot.v_gpu[:, :seq_len].copy_(v_src, non_blocking=True)
-                    assert slot.k_scale_gpu is not None and slot.v_scale_gpu is not None
-                    slot.k_scale_gpu[:, :seq_len].copy_(ks_src, non_blocking=True)
-                    slot.v_scale_gpu[:, :seq_len].copy_(vs_src, non_blocking=True)
-                    ev = torch.cuda.Event()
-                    ev.record(self.copy_stream)
-                    slot.ready_event = ev
-                    slot.h2d_done_event = ev
+            if self.packed_int8:
+                assert slot.blob_cpu is not None and slot.blob_gpu is not None
+                _, nbytes = compute_packed_int8_layout(payload.shape, payload.group_size, payload.scale_dtype)
+                self.h2d_bytes += nbytes
+                if self._is_cuda and self.copy_stream is not None:
+                    already_packed_pinned = bool(
+                        payload.packed_blob is not None
+                        and payload.packed_blob.device.type == "cpu"
+                        and payload.packed_blob.is_pinned()
+                    )
+                    if already_packed_pinned:
+                        blob_src = payload.packed_blob
+                    else:
+                        t_st0 = time.perf_counter()
+                        self.n_cpu_stage_fallbacks += 1
+                        if slot.h2d_done_event is not None:
+                            slot.h2d_done_event.synchronize()
+                        if payload.packed_blob is not None and payload.packed_blob.device.type == "cpu":
+                            slot.blob_cpu[:nbytes].copy_(payload.packed_blob[:nbytes])
+                        else:
+                            payload.pack_into_blob(slot.blob_cpu[:nbytes])
+                        blob_src = slot.blob_cpu[:nbytes]
+                        self.cpu_stage_s += time.perf_counter() - t_st0
+
+                    t_dma0 = time.perf_counter()
+                    with torch.cuda.stream(self.copy_stream):
+                        if slot.consumed_event is not None:
+                            self.copy_stream.wait_event(slot.consumed_event)
+                        slot.blob_gpu[:nbytes].copy_(blob_src, non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record(self.copy_stream)
+                        slot.ready_event = ev
+                        slot.h2d_done_event = ev
+                    self.n_dma_calls += 1
+                    self.dma_launch_s += time.perf_counter() - t_dma0
+                else:
+                    if payload.packed_blob is not None:
+                        slot.blob_gpu[:nbytes].copy_(payload.packed_blob[:nbytes])
+                    else:
+                        payload.pack_into_blob(slot.blob_gpu[:nbytes])
+                    self.n_dma_calls += 1
             else:
-                slot.k_gpu[:, :seq_len].copy_(payload.k_int8)
-                slot.v_gpu[:, :seq_len].copy_(payload.v_int8)
-                assert slot.k_scale_gpu is not None and slot.v_scale_gpu is not None
-                slot.k_scale_gpu[:, :seq_len].copy_(payload.k_scale)
-                slot.v_scale_gpu[:, :seq_len].copy_(payload.v_scale)
+                already_pinned = bool(
+                    self._is_cuda
+                    and payload.k_int8.device.type == "cpu"
+                    and payload.k_int8.is_pinned()
+                    and payload.v_int8.is_pinned()
+                    and payload.k_scale.is_pinned()
+                    and payload.v_scale.is_pinned()
+                )
+                self.h2d_bytes += payload.compressed_bytes
+                assert slot.k_gpu is not None and slot.v_gpu is not None and slot.k_scale_gpu is not None and slot.v_scale_gpu is not None
+                if self._is_cuda and self.copy_stream is not None:
+                    if already_pinned:
+                        k_src, v_src = payload.k_int8, payload.v_int8
+                        ks_src, vs_src = payload.k_scale, payload.v_scale
+                    else:
+                        t_st0 = time.perf_counter()
+                        self.n_cpu_stage_fallbacks += 1
+                        assert slot.k_cpu is not None and slot.v_cpu is not None and slot.k_scale_cpu is not None and slot.v_scale_cpu is not None
+                        if slot.h2d_done_event is not None:
+                            slot.h2d_done_event.synchronize()
+                        slot.k_cpu[:, :seq_len].copy_(payload.k_int8)
+                        slot.v_cpu[:, :seq_len].copy_(payload.v_int8)
+                        slot.k_scale_cpu[:, :seq_len].copy_(payload.k_scale)
+                        slot.v_scale_cpu[:, :seq_len].copy_(payload.v_scale)
+                        k_src, v_src = slot.k_cpu[:, :seq_len], slot.v_cpu[:, :seq_len]
+                        ks_src, vs_src = slot.k_scale_cpu[:, :seq_len], slot.v_scale_cpu[:, :seq_len]
+                        self.cpu_stage_s += time.perf_counter() - t_st0
+
+                    t_dma0 = time.perf_counter()
+                    with torch.cuda.stream(self.copy_stream):
+                        if slot.consumed_event is not None:
+                            self.copy_stream.wait_event(slot.consumed_event)
+                        slot.k_gpu[:, :seq_len].copy_(k_src, non_blocking=True)
+                        slot.v_gpu[:, :seq_len].copy_(v_src, non_blocking=True)
+                        slot.k_scale_gpu[:, :seq_len].copy_(ks_src, non_blocking=True)
+                        slot.v_scale_gpu[:, :seq_len].copy_(vs_src, non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record(self.copy_stream)
+                        slot.ready_event = ev
+                        slot.h2d_done_event = ev
+                    self.n_dma_calls += 4
+                    self.dma_launch_s += time.perf_counter() - t_dma0
+                else:
+                    slot.k_gpu[:, :seq_len].copy_(payload.k_int8)
+                    slot.v_gpu[:, :seq_len].copy_(payload.v_int8)
+                    slot.k_scale_gpu[:, :seq_len].copy_(payload.k_scale)
+                    slot.v_scale_gpu[:, :seq_len].copy_(payload.v_scale)
+                    self.n_dma_calls += 4
         else:
             k_cpu_src, v_cpu_src = payload
             seq_len = int(k_cpu_src.shape[1])
@@ -1143,16 +1380,22 @@ class BoundedPinnedRingBuffer:
             self.h2d_bytes += int(
                 k_cpu_src.numel() * k_cpu_src.element_size() + v_cpu_src.numel() * v_cpu_src.element_size()
             )
+            assert slot.k_gpu is not None and slot.v_gpu is not None
             if self._is_cuda and self.copy_stream is not None:
                 if already_pinned:
                     k_src, v_src = k_cpu_src, v_cpu_src
                 else:
+                    t_st0 = time.perf_counter()
+                    self.n_cpu_stage_fallbacks += 1
+                    assert slot.k_cpu is not None and slot.v_cpu is not None
                     if slot.h2d_done_event is not None:
                         slot.h2d_done_event.synchronize()
                     slot.k_cpu[:, :seq_len].copy_(k_cpu_src)
                     slot.v_cpu[:, :seq_len].copy_(v_cpu_src)
                     k_src, v_src = slot.k_cpu[:, :seq_len], slot.v_cpu[:, :seq_len]
+                    self.cpu_stage_s += time.perf_counter() - t_st0
 
+                t_dma0 = time.perf_counter()
                 with torch.cuda.stream(self.copy_stream):
                     if slot.consumed_event is not None:
                         self.copy_stream.wait_event(slot.consumed_event)
@@ -1162,9 +1405,12 @@ class BoundedPinnedRingBuffer:
                     ev.record(self.copy_stream)
                     slot.ready_event = ev
                     slot.h2d_done_event = ev
+                self.n_dma_calls += 2
+                self.dma_launch_s += time.perf_counter() - t_dma0
             else:
                 slot.k_gpu[:, :seq_len].copy_(k_cpu_src)
                 slot.v_gpu[:, :seq_len].copy_(v_cpu_src)
+                self.n_dma_calls += 2
 
         self._inflight[key] = (slot.slot_id, seq_len)
         self.prefetch_count += 1
@@ -1178,9 +1424,20 @@ class BoundedPinnedRingBuffer:
         slot_id, seq_len = self._inflight[key]
         slot = self._slots[slot_id]
         if self._is_cuda and slot.ready_event is not None:
+            t_w0 = time.perf_counter()
             torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
+            self.wait_event_s += time.perf_counter() - t_w0
+        if self.packed_int8:
+            assert slot.blob_gpu is not None and slot.payload_shape is not None
+            return slot_id, unpack_packed_int8_blob(
+                slot.blob_gpu,
+                shape=slot.payload_shape,
+                layout=slot.payload_layout,
+                group_size=self.group_size,
+                scale_dtype=slot.payload_scale_dtype,
+            )
         if self.mode == "int8":
-            assert slot.k_scale_gpu is not None and slot.v_scale_gpu is not None
+            assert slot.k_gpu is not None and slot.v_gpu is not None and slot.k_scale_gpu is not None and slot.v_scale_gpu is not None
             view = PreRopeInt8KV(
                 k_int8=slot.k_gpu[:, :seq_len],
                 k_scale=slot.k_scale_gpu[:, :seq_len],
@@ -1192,7 +1449,20 @@ class BoundedPinnedRingBuffer:
                 shape=(1, seq_len, self.heads, self.head_dim),
             )
             return slot_id, view
+        assert slot.k_gpu is not None and slot.v_gpu is not None
         return slot_id, (slot.k_gpu[:, :seq_len], slot.v_gpu[:, :seq_len])
+
+    def profile_stats(self) -> dict[str, Any]:
+        return {
+            "packed_int8": self.packed_int8,
+            "prefetch_count": self.prefetch_count,
+            "n_dma_calls": self.n_dma_calls,
+            "n_cpu_stage_fallbacks": self.n_cpu_stage_fallbacks,
+            "cpu_stage_s": self.cpu_stage_s,
+            "dma_launch_s": self.dma_launch_s,
+            "wait_event_s": self.wait_event_s,
+            "h2d_bytes": self.h2d_bytes,
+        }
 
     def release(self, key: Any) -> None:
         item = self._inflight.pop(key, None)

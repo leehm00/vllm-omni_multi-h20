@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Two-stage multi-GPU CLI orchestrator and preflight validator for Phase-2 (v2) H0-H3 experiments."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from ._worker_v2 import SHARD_SPECS
+from .env_paths import REPO_ROOT, default_results_root, discover_environment, list_gpus, select_idle_gpus, utc_now, verify_v2_assets
+
+STAGE1_SHARDS = ("H1Q_cal", "H1F_cal", "H0")
+STAGE2_SHARDS = ("H3FQ_a", "H3FQ_b", "H2Q", "H1Q", "H3FF", "H3S", "H2F", "H1F")
+ALL_V2_SHARDS = (*STAGE1_SHARDS, *STAGE2_SHARDS)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run Phase-2 (v2) H0-H3 multi-ref multi-round benchmark suite")
+    parser.add_argument("--mode", choices=("smoke", "formal"), default="formal")
+    parser.add_argument("--gpus", default="auto", help="Comma/space-separated GPU indices/UUIDs or 'auto'")
+    parser.add_argument("--gpu", default=None, help="Single physical GPU index/UUID override")
+    parser.add_argument("--shards", nargs="+", default=list(ALL_V2_SHARDS), choices=list(ALL_V2_SHARDS))
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--check-inputs", action="store_true")
+    parser.add_argument("--qwen-model", type=str, default=None)
+    parser.add_argument("--flux2-model", type=str, default=None)
+    parser.add_argument("--clip-model", type=str, default=None)
+    parser.add_argument("--vlm-judge-model", type=str, default=None)
+    parser.add_argument("--enable-vlm-judge", action="store_true")
+    parser.add_argument("--skip-qwen", action="store_true")
+    parser.add_argument("--skip-flux2", action="store_true")
+    parser.add_argument("--max-used-mib", type=int, default=1024)
+    return parser.parse_args(argv)
+
+
+def _load_v2_summarizer():
+    spec = importlib.util.spec_from_file_location("summarize_h20_v2", REPO_ROOT / "scripts" / "summarize_h20_v2.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _tail_file(path: Path, n_lines: int = 20) -> str:
+    if not path.is_file():
+        return ""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-n_lines:])
+
+
+def _run_stage(
+    stage_name: str,
+    stage_shards: list[str],
+    *,
+    run_dir: Path,
+    logs_dir: Path,
+    idle_gpus: list[int],
+    args: argparse.Namespace,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    if not stage_shards:
+        return {}, False
+    print(f"\n=== [{stage_name}] Launching {len(stage_shards)} shard(s): {stage_shards} ===", flush=True)
+    queue = deque(stage_shards)
+    queue_lock = threading.Lock()
+    stage_results: dict[str, dict[str, Any]] = {}
+
+    def _worker(gpu_idx: int) -> None:
+        while True:
+            with queue_lock:
+                if not queue:
+                    return
+                sid = queue.popleft()
+            shard_dir = run_dir / sid
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path = shard_dir / "shard_config.json"
+            _, defaults = SHARD_SPECS[sid]
+            cfg_obj = {
+                **defaults,
+                "shard": sid,
+                "shard_id": sid,
+                "mode": args.mode,
+                "gpu_idx": gpu_idx,
+                "out_dir": str(shard_dir),
+                "results_root": str(run_dir),
+                "qwen_model": args.qwen_model,
+                "flux2_model": args.flux2_model,
+                "clip_model": args.clip_model,
+                "vlm_judge_model": args.vlm_judge_model,
+                "enable_vlm_judge": bool(args.enable_vlm_judge),
+                "skip_qwen": bool(args.skip_qwen),
+                "skip_flux2": bool(args.skip_flux2),
+            }
+            cfg_path.write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
+            log_path = logs_dir / f"{sid}.log"
+
+            env = dict(os.environ)
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
+            env["HF_HUB_OFFLINE"] = "1"
+            env["TRANSFORMERS_OFFLINE"] = "1"
+            env["HF_DATASETS_OFFLINE"] = "1"
+            env["TOKENIZERS_PARALLELISM"] = "false"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONPATH"] = str(REPO_ROOT) + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+
+            print(f"[START {sid} ({stage_name}) @ GPU {gpu_idx}] -> {log_path}", flush=True)
+            t_s0 = time.perf_counter()
+            with log_path.open("w", encoding="utf-8") as lf:
+                proc = subprocess.run(
+                    [sys.executable, "-u", "-m", "h20_suite._worker_v2", "--shard", sid, "--cfg", str(cfg_path)],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            wall_s = time.perf_counter() - t_s0
+            res_json = shard_dir / "result.json"
+            st_lbl = "failed"
+            if proc.returncode == 0 and res_json.is_file():
+                try:
+                    st_lbl = json.loads(res_json.read_text(encoding="utf-8")).get("status", "ok")
+                except Exception:
+                    st_lbl = "ok"
+            stage_results[sid] = {
+                "shard": sid,
+                "stage": stage_name,
+                "gpu_idx": gpu_idx,
+                "returncode": proc.returncode,
+                "status": st_lbl,
+                "wall_s": round(wall_s, 1),
+                "log_path": str(log_path),
+            }
+            print(f"[DONE  {sid} ({stage_name}) @ GPU {gpu_idx}] status={st_lbl} wall={wall_s:.1f}s rc={proc.returncode}", flush=True)
+            if proc.returncode != 0:
+                print(f"--- Tail of {log_path} ---\n{_tail_file(log_path, 20)}\n---", file=sys.stderr, flush=True)
+
+    active_gpus = idle_gpus[: len(stage_shards)]
+    with ThreadPoolExecutor(max_workers=len(active_gpus)) as pool:
+        for f in [pool.submit(_worker, g) for g in active_gpus]:
+            f.result()
+
+    any_failed = any(v["returncode"] != 0 for v in stage_results.values())
+    return stage_results, any_failed
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    t_all0 = time.perf_counter()
+
+    env_info = discover_environment(
+        qwen_override=args.qwen_model,
+        flux2_override=args.flux2_model,
+        clip_override=args.clip_model,
+        vlm_judge_override=args.vlm_judge_model,
+        out_override=args.out_dir,
+    )
+    asset_info = verify_v2_assets()
+
+    gpu_req = args.gpu if args.gpu is not None else args.gpus
+    gpu_inv = list_gpus()
+    idle_gpus = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, gpus_inventory=gpu_inv)
+
+    if args.resume is not None:
+        run_dir = args.resume.expanduser().resolve()
+    elif args.out_dir is not None:
+        run_dir = args.out_dir.expanduser().resolve()
+    else:
+        stamp = utc_now().replace(":", "").replace("-", "").split(".")[0] + "Z"
+        run_dir = default_results_root() / f"h20-v2-{args.mode}-{stamp}-{uuid4().hex[:6]}"
+
+    req_set = list(dict.fromkeys(args.shards))
+    s1_all = [s for s in STAGE1_SHARDS if s in req_set]
+    s2_all = [s for s in STAGE2_SHARDS if s in req_set]
+
+    def _filter_resume(sids: list[str]) -> tuple[list[str], list[str]]:
+        todo, skipped = [], []
+        for sid in sids:
+            rf = run_dir / sid / "result.json"
+            if args.resume is not None and rf.is_file():
+                try:
+                    if json.loads(rf.read_text(encoding="utf-8")).get("status") == "ok":
+                        skipped.append(sid)
+                        continue
+                except Exception:
+                    pass
+            todo.append(sid)
+        return todo, skipped
+
+    s1_todo, s1_skip = _filter_resume(s1_all)
+    s2_todo, s2_skip = _filter_resume(s2_all)
+
+    plan = {
+        "suite": "v2",
+        "host": os.uname().nodename,
+        "started_at": utc_now(),
+        "mode": args.mode,
+        "run_dir": str(run_dir),
+        "idle_gpus": idle_gpus,
+        "gpu_inventory": gpu_inv,
+        "stage1_shards": s1_all,
+        "stage2_shards": s2_all,
+        "stage1_todo": s1_todo,
+        "stage2_todo": s2_todo,
+        "skipped_resume": s1_skip + s2_skip,
+        "skip_qwen": bool(args.skip_qwen),
+        "skip_flux2": bool(args.skip_flux2),
+        "enable_vlm_judge": bool(args.enable_vlm_judge),
+        "env": env_info,
+        "assets": asset_info,
+    }
+
+    if args.check_inputs or args.dry_run:
+        print(json.dumps(plan, indent=2))
+        if not idle_gpus and not args.dry_run:
+            print("WARNING: No idle GPUs found matching request.", file=sys.stderr)
+        return 0
+
+    if not idle_gpus:
+        raise RuntimeError(f"No idle GPUs available (request={gpu_req!r}, inventory={gpu_inv})")
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir = run_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "RUN_PLAN_V2.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+
+    if not s1_todo and not s2_todo:
+        print(f"All requested v2 shards already complete in {run_dir}: {s1_skip + s2_skip}")
+        _load_v2_summarizer().summarize_v2_run_directory(run_dir)
+        return 0
+
+    all_status: dict[str, dict[str, Any]] = {}
+    s1_res, s1_fail = _run_stage("Stage1", s1_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=idle_gpus, args=args)
+    all_status.update(s1_res)
+    if s1_fail:
+        print("Stage 1 failed; aborting Stage 2.", file=sys.stderr, flush=True)
+        return 1
+
+    s2_res, s2_fail = _run_stage("Stage2", s2_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=idle_gpus, args=args)
+    all_status.update(s2_res)
+
+    sum_out = _load_v2_summarizer().summarize_v2_run_directory(run_dir)
+    total_wall = time.perf_counter() - t_all0
+    print(f"\nCompleted Phase-2 (v2) suite in {total_wall:.1f}s. Summary written to:\n  {sum_out['summary_md']}\n", flush=True)
+    return 1 if s2_fail else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
