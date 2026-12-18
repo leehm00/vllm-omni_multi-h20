@@ -1,0 +1,2520 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Zero-offload FLUX.2-klein-4B runtime: selective Late23 INT8 capture, Triton fused supply, and 2-session contention."""
+
+from __future__ import annotations
+
+import gc
+import math
+import statistics
+import threading
+import time
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+
+from .contract import SCARefPlan
+from .env_paths import verify_zero_offload
+from .fused_int8_rope import (
+    BoundedPinnedRingBuffer,
+    LastReaderSlotPool,
+    PreRopeInt8KV,
+    copy_int8_kv_to_host_async,
+    copy_tensor_to_host_async,
+    dequantize_grouped_int8,
+    encode_pre_rope_grouped_int8,
+    triton_available,
+    triton_bf16_rope_k_and_v_scatter,
+    triton_int8_dequant_rope_k_and_v_scatter,
+)
+from .metrics import rgb_sha256
+
+SupplyMode = Literal["native", "resident", "sync_h2d_bf16", "async_h2d_bf16", "async_h2d_int8"]
+PROBE_FLUX2_DRIFT_LAYERS = frozenset((0, 4, 10, 17, 24))
+PROBE_FLUX2_ATTN_LAYERS = frozenset((0, 4, 10, 17, 24))
+
+
+# ---------------------------------------------------------------------------
+# Pipeline Loader & C1 Latent Cache
+# ---------------------------------------------------------------------------
+
+
+def load_flux2_pipeline(
+    model_path: str,
+    device: str = "cuda:0",
+    enable_vae_tiling: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """Load FLUX.2-klein-4B completely resident on GPU VRAM (zero Accelerate offload hooks)."""
+    from diffusers import Flux2KleinPipeline
+
+    t0 = time.perf_counter()
+    dev = torch.device(device)
+    torch.cuda.init()
+    torch.cuda.set_device(dev)
+    torch.cuda.reset_peak_memory_stats(dev)
+    pipe = Flux2KleinPipeline.from_pretrained(
+        str(model_path),
+        torch_dtype=torch.bfloat16,
+        local_files_only=True,
+    )
+    pipe.to(dev)
+    if enable_vae_tiling:
+        pipe.vae.enable_tiling()
+    torch.cuda.synchronize(dev)
+    load_s = time.perf_counter() - t0
+    offload_check = verify_zero_offload(pipe, components=("vae", "text_encoder", "transformer"))
+    static_alloc_mib = float(torch.cuda.memory_allocated(dev) / (1024.0**2))
+    return pipe, {
+        "model_path": str(model_path),
+        "device": str(dev),
+        "load_s": load_s,
+        "static_alloc_mib": static_alloc_mib,
+        "vae_tiling": enable_vae_tiling,
+        **offload_check,
+    }
+
+
+@dataclass
+class C1LatentEntry:
+    ref_sha256: str
+    target_h: int
+    target_w: int
+    packed_latent: torch.Tensor
+    latent_h: int
+    latent_w: int
+
+
+class Flux2C1Cache:
+    """In-memory C1 VAE packed latent cache keyed by ``(ref_sha256, h, w)``."""
+
+    def __init__(self) -> None:
+        self._store: dict[tuple[str, int, int], C1LatentEntry] = {}
+        self.hits = 0
+        self.misses = 0
+
+    def reset_stats(self) -> None:
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, ref_sha256: str, target_h: int, target_w: int) -> C1LatentEntry | None:
+        entry = self._store.get((str(ref_sha256), int(target_h), int(target_w)))
+        if entry is None:
+            self.misses += 1
+        else:
+            self.hits += 1
+        return entry
+
+    def put(self, entry: C1LatentEntry) -> None:
+        self._store[(entry.ref_sha256, int(entry.target_h), int(entry.target_w))] = entry
+
+    def stats(self) -> dict[str, Any]:
+        tot = self.hits + self.misses
+        return {"entries": len(self._store), "hits": self.hits, "misses": self.misses, "hit_rate": self.hits / tot if tot else 0.0}
+
+
+# ---------------------------------------------------------------------------
+# Selective Pre-RoPE Step Bank (BF16 or Grouped-INT8, Pinned Async D2H)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Flux2PreRopeStepBank:
+    """Pre-RoPE KV bank keyed by ``(step_idx, layer_idx, ref_k)`` storing [1, seq, H, D] BF16 or INT8."""
+
+    payload_dtype: Literal["bf16", "int8"] = "int8"
+    group_size: int = 32
+    pin_memory: bool = True
+    keep_on_device: bool = False
+    capture_steps: tuple[int, ...] = ()
+    entries: dict[tuple[int, int, int], Any] = field(default_factory=dict)
+    ref_sha_by_k: dict[int, str] = field(default_factory=dict)
+    ref_tokens_by_k: dict[int, int] = field(default_factory=dict)
+    encode_seconds: float = 0.0
+    d2h_seconds: float = 0.0
+    d2h_bytes: int = 0
+
+    def put_from_device(
+        self,
+        step_idx: int,
+        layer_idx: int,
+        ref_k: int,
+        k_pre: torch.Tensor,
+        v_raw: torch.Tensor,
+        *,
+        copy_stream: Any = None,
+    ) -> None:
+        key = (int(step_idx), int(layer_idx), int(ref_k))
+        if self.keep_on_device:
+            self.entries[key] = (
+                k_pre.detach().to(torch.bfloat16).contiguous(),
+                v_raw.detach().to(torch.bfloat16).contiguous(),
+            )
+            return
+        if self.payload_dtype == "int8":
+            t0 = time.perf_counter()
+            packed = encode_pre_rope_grouped_int8(
+                k_pre.detach().to(torch.bfloat16),
+                v_raw.detach().to(torch.bfloat16),
+                layout="qwen",
+                group_size=self.group_size,
+                scale_dtype=torch.float16,
+            )
+            self.encode_seconds += time.perf_counter() - t0
+            t1 = time.perf_counter()
+            cpu_packed = copy_int8_kv_to_host_async(packed, copy_stream=copy_stream, pin_memory=self.pin_memory)
+            self.d2h_seconds += time.perf_counter() - t1
+            self.d2h_bytes += cpu_packed.compressed_bytes
+            self.entries[key] = cpu_packed
+        else:
+            t1 = time.perf_counter()
+            k_b = k_pre.detach().to(torch.bfloat16).contiguous()
+            v_b = v_raw.detach().to(torch.bfloat16).contiguous()
+            pair = (
+                copy_tensor_to_host_async(k_b, copy_stream=copy_stream, pin_memory=self.pin_memory),
+                copy_tensor_to_host_async(v_b, copy_stream=copy_stream, pin_memory=self.pin_memory),
+            )
+            self.d2h_seconds += time.perf_counter() - t1
+            self.d2h_bytes += int(k_b.numel() * 2 + v_b.numel() * 2)
+            self.entries[key] = pair
+
+    def finalize_stream(self, copy_stream: Any) -> None:
+        if copy_stream is not None:
+            t0 = time.perf_counter()
+            copy_stream.synchronize()
+            self.d2h_seconds += time.perf_counter() - t0
+
+    def to_int8_copy(self, *, group_size: int = 32) -> Flux2PreRopeStepBank:
+        if self.payload_dtype == "int8":
+            return self
+        out = Flux2PreRopeStepBank(
+            payload_dtype="int8",
+            group_size=group_size,
+            pin_memory=self.pin_memory,
+            keep_on_device=False,
+            capture_steps=self.capture_steps,
+            ref_sha_by_k=dict(self.ref_sha_by_k),
+            ref_tokens_by_k=dict(self.ref_tokens_by_k),
+        )
+        t0 = time.perf_counter()
+        use_pin = bool(self.pin_memory and torch.cuda.is_available())
+        for key, (k_cpu, v_cpu) in self.entries.items():
+            packed = encode_pre_rope_grouped_int8(
+                k_cpu, v_cpu, layout="qwen", group_size=group_size, scale_dtype=torch.float16
+            )
+            if use_pin:
+                packed = packed.pin_memory()
+            out.entries[key] = packed
+            out.d2h_bytes += packed.compressed_bytes
+        out.encode_seconds = time.perf_counter() - t0
+        return out
+
+    def extract_ref_bundle(self, ref_k: int, *, steps: tuple[int, ...] | None = None) -> dict[str, Any]:
+        """Extract ``{"steps": {step_idx: {layer_idx: payload}}}`` for a single reference object."""
+        step_filter = set(int(s) for s in steps) if steps is not None else None
+        per_step: dict[int, dict[int, Any]] = {}
+        nbytes = 0
+        for (s_idx, l_idx, rk), val in self.entries.items():
+            if rk != int(ref_k):
+                continue
+            if step_filter is not None and s_idx not in step_filter:
+                continue
+            per_step.setdefault(s_idx, {})[l_idx] = val
+            nbytes += estimate_payload_nbytes(val)
+        return {
+            "steps": per_step,
+            "nbytes": nbytes,
+            "meta": {
+                "ref_sha256": self.ref_sha_by_k.get(int(ref_k), ""),
+                "n_tokens": self.ref_tokens_by_k.get(int(ref_k), 0),
+                "payload_dtype": self.payload_dtype,
+            },
+        }
+
+    def merge_ref_bundle(self, ref_k: int, bundle: dict[str, Any]) -> None:
+        steps_dict = bundle.get("steps", {})
+        for s_idx, layer_dict in steps_dict.items():
+            for l_idx, val in layer_dict.items():
+                self.entries[(int(s_idx), int(l_idx), int(ref_k))] = val
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for val in self.entries.values():
+            total += estimate_payload_nbytes(val)
+        return total
+
+    def clear(self) -> None:
+        self.entries.clear()
+
+
+# ---------------------------------------------------------------------------
+# Helpers: Attention Mass, Drift, MACs
+# ---------------------------------------------------------------------------
+
+
+def _measure_flux2_noisy_to_ref_attn_mass(
+    noisy_q: torch.Tensor,
+    key_full: torch.Tensor,
+    ref_slices_in_key: dict[int, tuple[int, int]],
+    *,
+    return_per_token: bool = False,
+) -> tuple[dict[int, float], dict[int, list[float]]]:
+    """Compute exact chunked softmax attention mass (and optional per-token scores) onto each ref KV slice."""
+    if not ref_slices_in_key:
+        return {}, {}
+    q = noisy_q[0].transpose(0, 1).float()  # [H, n_out, D]
+    k_t = key_full[0].permute(1, 2, 0).float()  # [H, D, S_k]
+    n_heads, n_out, head_dim = q.shape
+    scale = 1.0 / math.sqrt(float(head_dim))
+    ref_sums: dict[int, float] = {rk: 0.0 for rk in ref_slices_in_key}
+    tok_sums: dict[int, torch.Tensor] = (
+        {rk: torch.zeros(max(0, re - rs), device=q.device, dtype=torch.float32) for rk, (rs, re) in ref_slices_in_key.items()}
+        if return_per_token
+        else {}
+    )
+    chunk = 128
+    for s0 in range(0, n_out, chunk):
+        q_c = q[:, s0 : s0 + chunk, :]
+        probs = torch.softmax(torch.bmm(q_c, k_t) * scale, dim=-1)
+        for rk, (rs, re) in ref_slices_in_key.items():
+            if re > rs:
+                sl = probs[:, :, rs:re]
+                ref_sums[rk] += float(sl.sum().item())
+                if return_per_token:
+                    tok_sums[rk] += sl.sum(dim=(0, 1))
+    denom = float(n_heads * max(1, n_out))
+    masses = {rk: val / denom for rk, val in ref_sums.items()}
+    per_tok = {rk: (vec / denom).detach().cpu().tolist() for rk, vec in tok_sums.items()} if return_per_token else {}
+    return masses, per_tok
+
+
+def _compute_flux2_kv_drift(k_pre: torch.Tensor, v_raw: torch.Tensor, ref_entry: Any) -> dict[str, float]:
+    if isinstance(ref_entry, PreRopeInt8KV):
+        k_ref = dequantize_grouped_int8(ref_entry.k_int8, ref_entry.k_scale, out_dtype=torch.float32).cpu()
+        v_ref = dequantize_grouped_int8(ref_entry.v_int8, ref_entry.v_scale, out_dtype=torch.float32).cpu()
+    else:
+        k_ref, v_ref = ref_entry
+        k_ref = k_ref.detach().float().cpu()
+        v_ref = v_ref.detach().float().cpu()
+    k_cur = k_pre.detach().float().cpu()
+    v_cur = v_raw.detach().float().cpu()
+    k_rel = float((k_cur - k_ref).norm() / k_ref.norm().clamp_min(1e-8))
+    v_rel = float((v_cur - v_ref).norm() / v_ref.norm().clamp_min(1e-8))
+    k_cos = float(F.cosine_similarity(k_cur.reshape(1, -1), k_ref.reshape(1, -1), dim=-1).item())
+    v_cos = float(F.cosine_similarity(v_cur.reshape(1, -1), v_ref.reshape(1, -1), dim=-1).item())
+    return {"k_rel_rms": k_rel, "v_rel_rms": v_rel, "k_cos": k_cos, "v_cos": v_cos}
+
+
+def estimate_flux2_macs(
+    transformer: Any,
+    *,
+    n_txt: int,
+    n_out: int,
+    ref_tokens: list[int],
+    step_active_refs: list[tuple[int, ...]],
+    step_kv_refs: list[tuple[int, ...]],
+    reused_by_step_layer: dict[tuple[int, int], list[int]] | None = None,
+) -> tuple[int, int]:
+    """Analytic whole-denoising MAC comparison (native vs method) across dual + single blocks."""
+    hidden = int(getattr(transformer.config, "joint_attention_dim", 3072))
+    heads = int(getattr(transformer.config, "num_attention_heads", 24))
+    head_dim = int(getattr(transformer.config, "attention_head_dim", 128))
+    inner = heads * head_dim
+    num_dual = len(transformer.transformer_blocks)
+    num_single = len(transformer.single_transformer_blocks)
+    mlp_ratio = 3  # SwiGLU/GEGLU approx width multiplier
+
+    full_img = n_out + sum(ref_tokens)
+    native_total = 0
+    method_total = 0
+
+    def _layer_cost(is_dual: bool, active_img: int, kv_img: int) -> int:
+        seq_q = n_txt + active_img
+        seq_k = n_txt + kv_img
+        if is_dual:
+            qkv_proj = 3 * (active_img + n_txt) * inner * inner + (active_img + n_txt) * inner * inner
+            ffn = 2 * (active_img + n_txt) * inner * (mlp_ratio * inner)
+        else:
+            qkv_proj = 3 * seq_q * inner * inner + seq_q * inner * inner
+            ffn = 2 * seq_q * inner * (mlp_ratio * inner)
+        attn_m = 2 * seq_q * seq_k * heads * head_dim
+        return int(qkv_proj + ffn + attn_m)
+
+    total_layers = num_dual + num_single
+    for s_idx, (active_rk, kv_rk) in enumerate(zip(step_active_refs, step_kv_refs)):
+        full_kv_img = full_img
+        for l_idx in range(total_layers):
+            is_dual = l_idx < num_dual
+            native_total += _layer_cost(is_dual, full_img, full_kv_img)
+            reused_l = set(reused_by_step_layer.get((s_idx, l_idx), [])) if reused_by_step_layer else set()
+            fresh_l = [k for k in kv_rk if k not in reused_l]
+            active_l = n_out + sum(ref_tokens[k] for k in fresh_l)
+            kv_l = n_out + sum(ref_tokens[k] for k in kv_rk)
+            method_total += _layer_cost(is_dual, active_l, kv_l)
+    return int(native_total), int(method_total)
+
+
+# ---------------------------------------------------------------------------
+# Pre-RoPE Capture & Triton Fused Reuse Processors for FLUX.2-klein-4B
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StepExecutionContext:
+    step_idx: int
+    n_txt: int
+    n_out: int
+    ref_tokens: list[int]
+    active_refs: list[int]
+    active_ref_slices: dict[int, tuple[int, int]]  # ref_k -> (start_in_img, end_in_img)
+    capture_refs: set[int]
+    retired_refs: set[int]
+    reused_refs_by_layer: dict[int, list[int]]
+    within_capture_refs: set[int]
+    within_kv_by_ref: dict[int, dict[int, tuple[torch.Tensor, torch.Tensor]]]
+    cross_bank: Flux2PreRopeStepBank | None
+    capture_bank: Flux2PreRopeStepBank | None
+    capture_stream: Any
+    supply_mode: SupplyMode
+    ref_rotary_native: dict[int, tuple[torch.Tensor, torch.Tensor]]
+    ref_rotary_f32: dict[int, tuple[torch.Tensor, torch.Tensor]]
+    token_masks: dict[int, torch.Tensor | None]
+    resident_gpu_bank: dict[tuple[int, int, int], Any]
+    ring_buf: BoundedPinnedRingBuffer | None
+    slot_pool: LastReaderSlotPool | None
+    use_triton: bool
+    total_layers: int
+    plans: dict[int, SCARefPlan]
+    drift_reference_bank: Flux2PreRopeStepBank | None = None
+    collect_drift: bool = False
+    measure_noisy_to_ref_attn: bool = False
+    measure_per_token_attn: bool = False
+    h2d_bytes: int = 0
+    h2d_sync_wait_s: float = 0.0
+    drift_records: list[dict[str, Any]] = field(default_factory=list)
+    attn_mass_records: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _assemble_and_attend_flux2(
+    *,
+    ctx: StepExecutionContext,
+    layer_idx: int,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    txt_len: int,
+    noisy_q: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    backend: Any,
+    parallel_config: Any,
+) -> torch.Tensor:
+    """Splice cached Pre-RoPE K/V (via Triton+LastReaderPool or PyTorch ref), omitting duplicates & retired refs."""
+    from diffusers.models.transformers.transformer_flux2 import apply_rotary_emb, dispatch_attention_fn
+
+    reused_refs = ctx.reused_refs_by_layer.get(layer_idx, [])
+    reused_set = set(reused_refs)
+    need_probe = ctx.measure_noisy_to_ref_attn and layer_idx in PROBE_FLUX2_ATTN_LAYERS
+
+    # Determine which active refs in `key`/`value` are genuinely fresh in THIS layer (not reused or retired).
+    # `key` has layout [text (txt_len), noisy (n_out), active_ref_0, active_ref_1, ...]
+    keep_segments: list[tuple[int, int]] = [(0, txt_len + ctx.n_out)]
+    fresh_active_order: list[int] = []
+    for k in ctx.active_refs:
+        if k in ctx.retired_refs or k in reused_set:
+            continue
+        s, e = ctx.active_ref_slices[k]
+        keep_segments.append((txt_len + s, txt_len + e))
+        fresh_active_order.append(k)
+
+    # Collapse contiguous kept segments for zero-overhead slicing
+    merged_segments: list[tuple[int, int]] = []
+    for ks, ke in keep_segments:
+        if merged_segments and merged_segments[-1][1] == ks:
+            merged_segments[-1] = (merged_segments[-1][0], ke)
+        else:
+            merged_segments.append((ks, ke))
+
+    if len(merged_segments) == 1 and merged_segments[0] == (0, key.shape[1]):
+        k_base = key
+        v_base = value
+    elif len(merged_segments) == 1:
+        s0, e0 = merged_segments[0]
+        k_base = key[:, s0:e0]
+        v_base = value[:, s0:e0]
+    else:
+        k_base = torch.cat([key[:, s0:e0] for s0, e0 in merged_segments], dim=1)
+        v_base = torch.cat([value[:, s0:e0] for s0, e0 in merged_segments], dim=1)
+
+    base_len = int(k_base.shape[1])
+
+    def _source_step_for(rk: int) -> tuple[str, int]:
+        plan = ctx.plans[rk]
+        if plan.source_round is not None and plan.anchor_step is not None:
+            # Cross-round anchor
+            return "cross", int(plan.anchor_step)
+        if plan.anchor_step is not None and rk not in ctx.within_kv_by_ref:
+            return "cross", int(plan.anchor_step)
+        if ctx.cross_bank is not None and plan.reuse_steps:
+            # Check within first only if cross_bank has no entry
+            src_s = int(plan.anchor_step) if plan.anchor_step is not None else int(ctx.step_idx)
+            if (src_s, layer_idx, rk) in ctx.cross_bank.entries:
+                return "cross", src_s
+        return "within", int(plan.anchor_step) if plan.anchor_step is not None else 0
+
+    all_cross_unmasked = bool(reused_refs) and all(
+        _source_step_for(rk)[0] == "cross" and ctx.token_masks.get(rk) is None for rk in reused_refs
+    )
+    use_pool_triton = (
+        all_cross_unmasked
+        and ctx.slot_pool is not None
+        and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16", "resident")
+    )
+
+    if use_pool_triton:
+        assert ctx.slot_pool is not None
+        next_l = layer_idx + 1
+        if ctx.ring_buf is not None and ctx.cross_bank is not None and next_l < ctx.total_layers:
+            for rk in ctx.reused_refs_by_layer.get(next_l, []):
+                src_kind, src_step = _source_step_for(rk)
+                if src_kind == "cross":
+                    pkey = (src_step, next_l, rk)
+                    if pkey in ctx.cross_bank.entries:
+                        ctx.ring_buf.prefetch(pkey, ctx.cross_bank.entries[pkey])
+
+        slot_id = ctx.slot_pool.acquire((ctx.step_idx, layer_idx), reader_count=1)
+        try:
+            k_buf, v_buf = ctx.slot_pool.get_buffers(slot_id)
+            k_buf[:, :base_len].copy_(k_base)
+            v_buf[:, :base_len].copy_(v_base)
+
+            dst = base_len
+            ref_slices_in_key: dict[int, tuple[int, int]] = {}
+            pos = txt_len + ctx.n_out
+            for fk in fresh_active_order:
+                flen = ctx.ref_tokens[fk]
+                ref_slices_in_key[fk] = (pos, pos + flen)
+                pos += flen
+
+            for rk in reused_refs:
+                _, src_step = _source_step_for(rk)
+                pkey = (src_step, layer_idx, rk)
+                if ctx.supply_mode == "resident":
+                    dev_payload = ctx.resident_gpu_bank[pkey]
+                else:
+                    assert ctx.ring_buf is not None and ctx.cross_bank is not None
+                    wt0 = time.perf_counter()
+                    _, dev_payload = ctx.ring_buf.wait_ready(pkey, fallback_payload=ctx.cross_bank.entries[pkey])
+                    ctx.h2d_sync_wait_s += time.perf_counter() - wt0
+
+                cos_r, sin_r = ctx.ref_rotary_f32[rk]
+                tok_len = ctx.ref_tokens[rk]
+                if isinstance(dev_payload, PreRopeInt8KV):
+                    triton_int8_dequant_rope_k_and_v_scatter(
+                        dev_payload.k_int8,
+                        dev_payload.k_scale,
+                        dev_payload.v_int8,
+                        dev_payload.v_scale,
+                        cos_r,
+                        sin_r,
+                        k_buf,
+                        v_buf,
+                        layout="qwen",
+                        group_size=dev_payload.group_size,
+                        dst_offset=dst,
+                        rope_offset=0,
+                        use_triton=ctx.use_triton,
+                    )
+                else:
+                    dk, dv = dev_payload
+                    triton_bf16_rope_k_and_v_scatter(
+                        dk,
+                        dv,
+                        cos_r,
+                        sin_r,
+                        k_buf,
+                        v_buf,
+                        layout="qwen",
+                        dst_offset=dst,
+                        rope_offset=0,
+                        use_triton=ctx.use_triton,
+                    )
+                if ctx.ring_buf is not None and ctx.supply_mode != "resident":
+                    ctx.ring_buf.release(pkey)
+                ref_slices_in_key[rk] = (dst, dst + tok_len)
+                dst += tok_len
+
+            k_view = k_buf[:, :dst]
+            v_view = v_buf[:, :dst]
+            if need_probe:
+                masses, per_tok = _measure_flux2_noisy_to_ref_attn_mass(
+                    noisy_q, k_view, ref_slices_in_key, return_per_token=ctx.measure_per_token_attn
+                )
+                rec = {"step": ctx.step_idx, "layer": layer_idx, "masses": masses}
+                if per_tok:
+                    rec["token_scores"] = per_tok
+                ctx.attn_mass_records.append(rec)
+            return dispatch_attention_fn(
+                query,
+                k_view,
+                v_view,
+                attn_mask=attention_mask,
+                backend=backend,
+                parallel_config=parallel_config,
+            )
+        finally:
+            ctx.slot_pool.release_reader(slot_id)
+
+    # Non-pool path (Native full-fresh, Within-step0, Sync H2D BF16, or Token-masked)
+    extra_k = [k_base]
+    extra_v = [v_base]
+    ref_slices_in_key = {}
+    pos = txt_len + ctx.n_out
+    for fk in fresh_active_order:
+        flen = ctx.ref_tokens[fk]
+        ref_slices_in_key[fk] = (pos, pos + flen)
+        pos += flen
+
+    for rk in reused_refs:
+        src_kind, src_step = _source_step_for(rk)
+        rot_native = ctx.ref_rotary_native[rk]
+        if src_kind == "within":
+            k_pre, v_raw = ctx.within_kv_by_ref[rk][layer_idx]
+            k_pre = k_pre.to(device=key.device, dtype=key.dtype)
+            v_raw = v_raw.to(device=value.device, dtype=value.dtype)
+        else:
+            rkey = (src_step, layer_idx, rk)
+            if rkey in ctx.resident_gpu_bank:
+                entry = ctx.resident_gpu_bank[rkey]
+                is_host = False
+            else:
+                assert ctx.cross_bank is not None
+                entry = ctx.cross_bank.entries[rkey]
+                is_host = True
+
+            if isinstance(entry, PreRopeInt8KV):
+                if is_host and entry.k_int8.device != key.device:
+                    tw0 = time.perf_counter()
+                    entry = entry.to(key.device, non_blocking=False)
+                    if key.device.type == "cuda":
+                        torch.cuda.synchronize(key.device)
+                    ctx.h2d_sync_wait_s += time.perf_counter() - tw0
+                    ctx.h2d_bytes += entry.compressed_bytes
+                k_pre = dequantize_grouped_int8(entry.k_int8, entry.k_scale, out_dtype=key.dtype)
+                v_raw = dequantize_grouped_int8(entry.v_int8, entry.v_scale, out_dtype=value.dtype)
+            else:
+                k_src, v_src = entry
+                if is_host and k_src.device != key.device:
+                    tw0 = time.perf_counter()
+                    k_pre = k_src.to(device=key.device, dtype=key.dtype, non_blocking=False)
+                    v_raw = v_src.to(device=value.device, dtype=value.dtype, non_blocking=False)
+                    if key.device.type == "cuda":
+                        torch.cuda.synchronize(key.device)
+                    ctx.h2d_sync_wait_s += time.perf_counter() - tw0
+                    ctx.h2d_bytes += int(k_src.numel() * 2 + v_src.numel() * 2)
+                else:
+                    k_pre = k_src.to(device=key.device, dtype=key.dtype)
+                    v_raw = v_src.to(device=value.device, dtype=value.dtype)
+
+        mask = ctx.token_masks.get(rk)
+        if mask is not None:
+            k_pre = k_pre[:, mask]
+            v_raw = v_raw[:, mask]
+            rot_use = (rot_native[0][mask], rot_native[1][mask])
+        else:
+            rot_use = rot_native
+        k_post = apply_rotary_emb(k_pre, rot_use, sequence_dim=1)
+        seg_len = int(k_post.shape[1])
+        ref_slices_in_key[rk] = (pos, pos + seg_len)
+        pos += seg_len
+        extra_k.append(k_post)
+        extra_v.append(v_raw)
+
+    key_cat = torch.cat(extra_k, dim=1) if len(extra_k) > 1 else extra_k[0]
+    val_cat = torch.cat(extra_v, dim=1) if len(extra_v) > 1 else extra_v[0]
+    if need_probe:
+        masses, per_tok = _measure_flux2_noisy_to_ref_attn_mass(
+            noisy_q, key_cat, ref_slices_in_key, return_per_token=ctx.measure_per_token_attn
+        )
+        rec = {"step": ctx.step_idx, "layer": layer_idx, "masses": masses}
+        if per_tok:
+            rec["token_scores"] = per_tok
+        ctx.attn_mass_records.append(rec)
+    return dispatch_attention_fn(
+        query,
+        key_cat,
+        val_cat,
+        attn_mask=attention_mask,
+        backend=backend,
+        parallel_config=parallel_config,
+    )
+
+
+class SCADualAttnProcessor:
+    """Drop-in Flux2 dual-stream attention processor supporting Pre-RoPE capture, drift, and Triton reuse."""
+
+    def __init__(self, layer_idx: int, orig_processor: Any) -> None:
+        self.layer_idx = int(layer_idx)
+        self.orig_processor = orig_processor
+        self.ctx: StepExecutionContext | None = None
+        self._attention_backend = getattr(orig_processor, "_attention_backend", None)
+        self._parallel_config = getattr(orig_processor, "_parallel_config", None)
+
+    def __call__(
+        self,
+        attn: Any,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor = None,
+        attention_mask: torch.Tensor | None = None,
+        image_rotary_emb: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from diffusers.models.transformers.transformer_flux2 import _get_qkv_projections, apply_rotary_emb
+
+        ctx = self.ctx
+        if ctx is None:
+            return self.orig_processor(attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb)
+
+        reused_refs = ctx.reused_refs_by_layer.get(self.layer_idx, [])
+        need_within = bool(ctx.within_capture_refs)
+        need_cross = bool(ctx.capture_refs and ctx.capture_bank is not None)
+        need_drift = bool(ctx.collect_drift and ctx.drift_reference_bank is not None and self.layer_idx in PROBE_FLUX2_DRIFT_LAYERS)
+        need_probe = bool(ctx.measure_noisy_to_ref_attn and self.layer_idx in PROBE_FLUX2_ATTN_LAYERS)
+        if not reused_refs and not ctx.retired_refs and not need_within and not need_cross and not need_drift and not need_probe:
+            return self.orig_processor(attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb)
+
+        query, key, value, encoder_query, encoder_key, encoder_value = _get_qkv_projections(
+            attn, hidden_states, encoder_hidden_states
+        )
+        query = query.unflatten(-1, (attn.heads, -1))
+        key = key.unflatten(-1, (attn.heads, -1))
+        value = value.unflatten(-1, (attn.heads, -1))
+        query = attn.norm_q(query)
+        key = attn.norm_k(key)
+
+        for ref_k in ctx.active_refs:
+            if ref_k not in ctx.active_ref_slices or ref_k in reused_refs:
+                continue
+            s, e = ctx.active_ref_slices[ref_k]
+            kk = key[:, s:e]
+            vv = value[:, s:e]
+            if need_cross and ref_k in ctx.capture_refs and ctx.capture_bank is not None:
+                ctx.capture_bank.put_from_device(
+                    ctx.step_idx, self.layer_idx, ref_k, kk, vv, copy_stream=ctx.capture_stream
+                )
+            if ref_k in ctx.within_capture_refs:
+                ctx.within_kv_by_ref.setdefault(ref_k, {})[self.layer_idx] = (kk.detach().clone(), vv.detach().clone())
+            if need_drift and ctx.drift_reference_bank is not None:
+                ref_ent = ctx.drift_reference_bank.entries.get((ctx.step_idx, self.layer_idx, ref_k))
+                if ref_ent is not None:
+                    ctx.drift_records.append(
+                        {"step": ctx.step_idx, "layer": self.layer_idx, "ref_idx": ref_k, **_compute_flux2_kv_drift(kk, vv, ref_ent)}
+                    )
+
+        txt_len = int(encoder_hidden_states.shape[1]) if encoder_hidden_states is not None else 0
+        if attn.added_kv_proj_dim is not None:
+            encoder_query = attn.norm_added_q(encoder_query.unflatten(-1, (attn.heads, -1)))
+            encoder_key = attn.norm_added_k(encoder_key.unflatten(-1, (attn.heads, -1)))
+            encoder_value = encoder_value.unflatten(-1, (attn.heads, -1))
+            query = torch.cat([encoder_query, query], dim=1)
+            key = torch.cat([encoder_key, key], dim=1)
+            value = torch.cat([encoder_value, value], dim=1)
+
+        if image_rotary_emb is not None:
+            query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
+            key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+
+        noisy_q = query[:, txt_len : txt_len + ctx.n_out]
+        out = _assemble_and_attend_flux2(
+            ctx=ctx,
+            layer_idx=self.layer_idx,
+            query=query,
+            key=key,
+            value=value,
+            txt_len=txt_len,
+            noisy_q=noisy_q,
+            attention_mask=attention_mask,
+            backend=self._attention_backend,
+            parallel_config=self._parallel_config,
+        )
+        out = out.flatten(2, 3).to(query.dtype)
+
+        if encoder_hidden_states is not None:
+            encoder_hidden_states, hidden_states = out.split_with_sizes([txt_len, out.shape[1] - txt_len], dim=1)
+            encoder_hidden_states = attn.to_add_out(encoder_hidden_states)
+        else:
+            hidden_states = out
+        hidden_states = attn.to_out[1](attn.to_out[0](hidden_states))
+        if encoder_hidden_states is not None:
+            return hidden_states, encoder_hidden_states
+        return hidden_states
+
+
+class SCASingleAttnProcessor:
+    """Drop-in Flux2 single-stream attention processor supporting Pre-RoPE capture, drift, and Triton reuse."""
+
+    def __init__(self, layer_idx: int, orig_processor: Any) -> None:
+        self.layer_idx = int(layer_idx)
+        self.orig_processor = orig_processor
+        self.ctx: StepExecutionContext | None = None
+        self._attention_backend = getattr(orig_processor, "_attention_backend", None)
+        self._parallel_config = getattr(orig_processor, "_parallel_config", None)
+
+    def __call__(
+        self,
+        attn: Any,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        image_rotary_emb: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from diffusers.models.transformers.transformer_flux2 import apply_rotary_emb
+
+        ctx = self.ctx
+        if ctx is None:
+            return self.orig_processor(attn, hidden_states, attention_mask, image_rotary_emb)
+
+        reused_refs = ctx.reused_refs_by_layer.get(self.layer_idx, [])
+        need_within = bool(ctx.within_capture_refs)
+        need_cross = bool(ctx.capture_refs and ctx.capture_bank is not None)
+        need_drift = bool(ctx.collect_drift and ctx.drift_reference_bank is not None and self.layer_idx in PROBE_FLUX2_DRIFT_LAYERS)
+        need_probe = bool(ctx.measure_noisy_to_ref_attn and self.layer_idx in PROBE_FLUX2_ATTN_LAYERS)
+        if not reused_refs and not ctx.retired_refs and not need_within and not need_cross and not need_drift and not need_probe:
+            return self.orig_processor(attn, hidden_states, attention_mask, image_rotary_emb)
+
+        proj = attn.to_qkv_mlp_proj(hidden_states)
+        qkv, mlp_hidden_states = torch.split(
+            proj, [3 * attn.inner_dim, attn.mlp_hidden_dim * attn.mlp_mult_factor], dim=-1
+        )
+        query, key, value = qkv.chunk(3, dim=-1)
+        query = attn.norm_q(query.unflatten(-1, (attn.heads, -1)))
+        key = attn.norm_k(key.unflatten(-1, (attn.heads, -1)))
+        value = value.unflatten(-1, (attn.heads, -1))
+
+        for ref_k in ctx.active_refs:
+            if ref_k not in ctx.active_ref_slices or ref_k in reused_refs:
+                continue
+            s, e = ctx.active_ref_slices[ref_k]
+            kk = key[:, ctx.n_txt + s : ctx.n_txt + e]
+            vv = value[:, ctx.n_txt + s : ctx.n_txt + e]
+            if need_cross and ref_k in ctx.capture_refs and ctx.capture_bank is not None:
+                ctx.capture_bank.put_from_device(
+                    ctx.step_idx, self.layer_idx, ref_k, kk, vv, copy_stream=ctx.capture_stream
+                )
+            if ref_k in ctx.within_capture_refs:
+                ctx.within_kv_by_ref.setdefault(ref_k, {})[self.layer_idx] = (kk.detach().clone(), vv.detach().clone())
+            if need_drift and ctx.drift_reference_bank is not None:
+                ref_ent = ctx.drift_reference_bank.entries.get((ctx.step_idx, self.layer_idx, ref_k))
+                if ref_ent is not None:
+                    ctx.drift_records.append(
+                        {"step": ctx.step_idx, "layer": self.layer_idx, "ref_idx": ref_k, **_compute_flux2_kv_drift(kk, vv, ref_ent)}
+                    )
+
+        if image_rotary_emb is not None:
+            query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
+            key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+
+        noisy_q = query[:, ctx.n_txt : ctx.n_txt + ctx.n_out]
+        attn_out = _assemble_and_attend_flux2(
+            ctx=ctx,
+            layer_idx=self.layer_idx,
+            query=query,
+            key=key,
+            value=value,
+            txt_len=ctx.n_txt,
+            noisy_q=noisy_q,
+            attention_mask=attention_mask,
+            backend=self._attention_backend,
+            parallel_config=self._parallel_config,
+        )
+        attn_out = attn_out.flatten(2, 3).to(query.dtype)
+        mlp_hidden_states = attn.mlp_act_fn(mlp_hidden_states)
+        out = torch.cat([attn_out, mlp_hidden_states], dim=-1)
+        return attn.to_out(out)
+
+
+def install_sca_processors(
+    transformer: Any,
+) -> tuple[list[SCADualAttnProcessor], list[SCASingleAttnProcessor], list[Any], list[Any]]:
+    dual_procs: list[SCADualAttnProcessor] = []
+    single_procs: list[SCASingleAttnProcessor] = []
+    orig_dual: list[Any] = []
+    orig_single: list[Any] = []
+    num_dual = len(transformer.transformer_blocks)
+    for idx, block in enumerate(transformer.transformer_blocks):
+        orig = block.attn.processor
+        orig_dual.append(orig)
+        proc = SCADualAttnProcessor(idx, orig)
+        block.attn.processor = proc
+        dual_procs.append(proc)
+    for idx, block in enumerate(transformer.single_transformer_blocks):
+        orig = block.attn.processor
+        orig_single.append(orig)
+        proc = SCASingleAttnProcessor(num_dual + idx, orig)
+        block.attn.processor = proc
+        single_procs.append(proc)
+    return dual_procs, single_procs, orig_dual, orig_single
+
+
+def restore_sca_processors(transformer: Any, orig_dual: list[Any], orig_single: list[Any]) -> None:
+    for block, orig in zip(transformer.transformer_blocks, orig_dual):
+        block.attn.processor = orig
+    for block, orig in zip(transformer.single_transformer_blocks, orig_single):
+        block.attn.processor = orig
+
+
+def _run_transformer_step(
+    transformer: Any,
+    *,
+    noisy_latents: torch.Tensor,
+    latent_ids: torch.Tensor,
+    ref_latents_list: list[torch.Tensor],
+    ref_ids_list: list[torch.Tensor],
+    ref_rotary_native: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    ref_rotary_f32: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    prompt_embeds: torch.Tensor,
+    text_ids: torch.Tensor,
+    timestep: torch.Tensor,
+    step_idx: int,
+    plans: dict[int, SCARefPlan],
+    cross_bank: Flux2PreRopeStepBank | None,
+    within_kv_by_ref: dict[int, dict[int, tuple[torch.Tensor, torch.Tensor]]],
+    capture_refs: set[int],
+    within_capture_refs: set[int],
+    capture_bank: Flux2PreRopeStepBank | None,
+    capture_stream: Any,
+    supply_mode: SupplyMode,
+    resident_gpu_bank: dict[tuple[int, int, int], Any],
+    ring_buf: BoundedPinnedRingBuffer | None,
+    slot_pool: LastReaderSlotPool | None,
+    use_triton: bool,
+    dual_procs: list[SCADualAttnProcessor],
+    single_procs: list[SCASingleAttnProcessor],
+    drift_reference_bank: Flux2PreRopeStepBank | None = None,
+    collect_drift: bool = False,
+    measure_noisy_to_ref_attn: bool = False,
+    measure_per_token_attn: bool = False,
+    noisy_skip_blocks: tuple[int, ...] = (),
+    noisy_reuse_steps: tuple[int, ...] = (),
+    noisy_delta_cache: dict[int, torch.Tensor] | None = None,
+    record_noisy_delta_step: int | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    num_dual = len(transformer.transformer_blocks)
+    num_single = len(transformer.single_transformer_blocks)
+    total_layers = num_dual + num_single
+    n_out = int(noisy_latents.shape[1])
+    n_txt = int(prompt_embeds.shape[1])
+    num_refs = len(ref_latents_list)
+    ref_tokens = [int(r.shape[1]) for r in ref_latents_list]
+
+    retired_refs: set[int] = set()
+    active_refs: list[int] = []
+    reused_refs_by_layer: dict[int, list[int]] = {l: [] for l in range(total_layers)}
+
+    def _has_source(rk: int) -> bool:
+        if rk in within_kv_by_ref:
+            return True
+        if cross_bank is not None:
+            anc = plans[rk].anchor_step if plans[rk].anchor_step is not None else step_idx
+            return (int(anc), 0, rk) in cross_bank.entries
+        return False
+
+    for k in range(num_refs):
+        plan = plans[k]
+        if plan.retire_step is not None and step_idx >= int(plan.retire_step):
+            retired_refs.add(k)
+            continue
+        reuse_layers = [l for l in range(total_layers) if plan.should_reuse(step_idx, l) and _has_source(k)]
+        if len(reuse_layers) == total_layers:
+            for l in range(total_layers):
+                reused_refs_by_layer[l].append(k)
+        else:
+            active_refs.append(k)
+            for l in reuse_layers:
+                reused_refs_by_layer[l].append(k)
+
+    img_parts = [noisy_latents]
+    id_parts = [latent_ids[0] if latent_ids.ndim == 3 else latent_ids]
+    active_ref_slices: dict[int, tuple[int, int]] = {}
+    cur = n_out
+    for k in active_refs:
+        rl = ref_latents_list[k]
+        img_parts.append(rl)
+        rid = ref_ids_list[k]
+        id_parts.append(rid[0] if rid.ndim == 3 else rid)
+        active_ref_slices[k] = (cur, cur + int(rl.shape[1]))
+        cur += int(rl.shape[1])
+
+    hidden_states = torch.cat(img_parts, dim=1).to(transformer.dtype)
+    active_img_ids = torch.cat(id_parts, dim=0)
+    txt_ids_2d = text_ids[0] if text_ids.ndim == 3 else text_ids
+
+    token_masks: dict[int, torch.Tensor | None] = {}
+    for k, plan in plans.items():
+        if plan.token_mask is None:
+            token_masks[k] = None
+        elif isinstance(plan.token_mask, torch.Tensor):
+            token_masks[k] = plan.token_mask.detach().to(dtype=torch.bool, device=hidden_states.device)
+        else:
+            token_masks[k] = torch.tensor(plan.token_mask, dtype=torch.bool, device=hidden_states.device)
+
+    # Kick off async H2D prefetch for layer 0 before block 0 starts if ring_buf active
+    if ring_buf is not None and cross_bank is not None and reused_refs_by_layer.get(0):
+        for rk in reused_refs_by_layer[0]:
+            anc = plans[rk].anchor_step if plans[rk].anchor_step is not None else step_idx
+            pkey = (int(anc), 0, rk)
+            if pkey in cross_bank.entries:
+                ring_buf.prefetch(pkey, cross_bank.entries[pkey])
+
+    ctx = StepExecutionContext(
+        step_idx=step_idx,
+        n_txt=n_txt,
+        n_out=n_out,
+        ref_tokens=ref_tokens,
+        active_refs=active_refs,
+        active_ref_slices=active_ref_slices,
+        capture_refs=capture_refs,
+        retired_refs=retired_refs,
+        reused_refs_by_layer=reused_refs_by_layer,
+        within_capture_refs=within_capture_refs,
+        within_kv_by_ref=within_kv_by_ref,
+        cross_bank=cross_bank,
+        capture_bank=capture_bank,
+        capture_stream=capture_stream,
+        supply_mode=supply_mode,
+        ref_rotary_native=ref_rotary_native,
+        ref_rotary_f32=ref_rotary_f32,
+        token_masks=token_masks,
+        resident_gpu_bank=resident_gpu_bank,
+        ring_buf=ring_buf,
+        slot_pool=slot_pool,
+        use_triton=use_triton,
+        total_layers=total_layers,
+        plans=plans,
+        drift_reference_bank=drift_reference_bank,
+        collect_drift=collect_drift,
+        measure_noisy_to_ref_attn=measure_noisy_to_ref_attn,
+        measure_per_token_attn=measure_per_token_attn,
+    )
+    for p in dual_procs:
+        p.ctx = ctx
+    for p in single_procs:
+        p.ctx = ctx
+
+    try:
+        ts = timestep.to(hidden_states.dtype) * 1000
+        temb = transformer.time_guidance_embed(ts, None)
+        double_stream_mod_img = transformer.double_stream_modulation_img(temb)
+        double_stream_mod_txt = transformer.double_stream_modulation_txt(temb)
+        single_stream_mod = transformer.single_stream_modulation(temb)
+
+        hidden_states = transformer.x_embedder(hidden_states)
+        encoder_hidden_states = transformer.context_embedder(prompt_embeds)
+
+        image_rotary_emb = transformer.pos_embed(active_img_ids)
+        text_rotary_emb = transformer.pos_embed(txt_ids_2d)
+        concat_rotary_emb = (
+            torch.cat([text_rotary_emb[0], image_rotary_emb[0]], dim=0),
+            torch.cat([text_rotary_emb[1], image_rotary_emb[1]], dim=0),
+        )
+
+        for block in transformer.transformer_blocks:
+            encoder_hidden_states, hidden_states = block(
+                hidden_states=hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                temb_mod_img=double_stream_mod_img,
+                temb_mod_txt=double_stream_mod_txt,
+                image_rotary_emb=concat_rotary_emb,
+            )
+
+        hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+        can_noisy_skip = len(active_refs) == 0
+        for idx, block in enumerate(transformer.single_transformer_blocks):
+            if (
+                can_noisy_skip
+                and noisy_delta_cache is not None
+                and step_idx in noisy_reuse_steps
+                and idx in noisy_skip_blocks
+                and idx in noisy_delta_cache
+            ):
+                hidden_states = hidden_states + noisy_delta_cache[idx]
+                continue
+            if (
+                can_noisy_skip
+                and noisy_delta_cache is not None
+                and record_noisy_delta_step == step_idx
+                and idx in noisy_skip_blocks
+            ):
+                prev_hs = hidden_states
+                hidden_states = block(
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=None,
+                    temb_mod=single_stream_mod,
+                    image_rotary_emb=concat_rotary_emb,
+                )
+                noisy_delta_cache[idx] = (hidden_states - prev_hs).detach()
+            else:
+                hidden_states = block(
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=None,
+                    temb_mod=single_stream_mod,
+                    image_rotary_emb=concat_rotary_emb,
+                )
+
+        if len(active_refs) == num_refs:
+            img_out_hs = hidden_states[:, n_txt:, ...]
+            img_out_hs = transformer.norm_out(img_out_hs, temb)
+            output = transformer.proj_out(img_out_hs)[:, :n_out, ...]
+        else:
+            noisy_out_hs = hidden_states[:, n_txt : n_txt + n_out, ...]
+            noisy_out_hs = transformer.norm_out(noisy_out_hs, temb)
+            output = transformer.proj_out(noisy_out_hs)
+
+        return output, {
+            "h2d_bytes": ctx.h2d_bytes,
+            "h2d_sync_wait_s": ctx.h2d_sync_wait_s,
+            "drift_records": ctx.drift_records,
+            "attn_mass_records": ctx.attn_mass_records,
+            "reused_refs_by_layer": reused_refs_by_layer,
+            "active_refs": active_refs,
+            "retired_refs": sorted(retired_refs),
+        }
+    finally:
+        for p in dual_procs:
+            p.ctx = None
+        for p in single_procs:
+            p.ctx = None
+
+
+@torch.no_grad()
+def run_flux2_request(
+    pipe: Any,
+    *,
+    images: list[Image.Image],
+    image_hashes: list[str] | None = None,
+    prompt: str,
+    height: int,
+    width: int,
+    num_inference_steps: int = 4,
+    guidance_scale: float = 1.0,
+    seed: int = 0,
+    use_c1_cache: bool = False,
+    c1_cache: Flux2C1Cache | None = None,
+    plans: dict[int, SCARefPlan] | None = None,
+    supply_mode: SupplyMode = "native",
+    cross_bank: Flux2PreRopeStepBank | None = None,
+    capture_steps: set[int] | tuple[int, ...] | None = None,
+    capture_dtype: Literal["bf16", "int8"] = "int8",
+    capture_target_refs: set[int] | None = None,
+    capture_within_step: int | None = None,
+    noisy_skip_blocks: tuple[int, ...] = (),
+    noisy_reuse_steps: tuple[int, ...] = (),
+    record_noisy_delta_step: int | None = None,
+    drift_reference_bank: Flux2PreRopeStepBank | None = None,
+    drift_probe_steps: tuple[int, ...] = (),
+    measure_noisy_to_ref_attn: bool = False,
+    measure_per_token_attn: bool = False,
+    pre_step_hook: Callable[[int, dict[int, SCARefPlan], Flux2PreRopeStepBank, dict[tuple[int, int, int], Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Execute one zero-offload FLUX.2-klein-4B request with selective capture & 4-tier C3 supply."""
+    from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu, retrieve_timesteps
+
+    dev = pipe._execution_device
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+        torch.cuda.reset_peak_memory_stats(dev)
+
+    hashes = list(image_hashes) if image_hashes is not None else [rgb_sha256(im) for im in images]
+    req_t0 = time.perf_counter()
+
+    # --- Stage 1: Preprocess ---
+    t_pre0 = time.perf_counter()
+    for img in images:
+        pipe.image_processor.check_image_input(img)
+    target_dims: list[tuple[int, int]] = []
+    imgs_to_preprocess: list[tuple[int, Image.Image, int, int]] = []
+    multiple_of = pipe.vae_scale_factor * 2
+    for idx, img in enumerate(images):
+        iw, ih = img.size
+        if iw * ih > 1024 * 1024:
+            img_r = pipe.image_processor._resize_to_target_area(img, 1024 * 1024)
+            iw, ih = img_r.size
+        else:
+            img_r = img
+        iw = (iw // multiple_of) * multiple_of
+        ih = (ih // multiple_of) * multiple_of
+        target_dims.append((ih, iw))
+        imgs_to_preprocess.append((idx, img_r, ih, iw))
+
+    preprocessed_tensors: dict[int, torch.Tensor] = {}
+    c1_hits = 0
+    c1_misses = 0
+    cached_c1: dict[int, C1LatentEntry] = {}
+    for idx, img_r, ih, iw in imgs_to_preprocess:
+        if use_c1_cache and c1_cache is not None:
+            hit = c1_cache.get(hashes[idx], ih, iw)
+            if hit is not None:
+                cached_c1[idx] = hit
+                c1_hits += 1
+                continue
+        c1_misses += 1
+        preprocessed_tensors[idx] = pipe.image_processor.preprocess(img_r, height=ih, width=iw, resize_mode="crop")
+    preprocess_s = time.perf_counter() - t_pre0
+
+    # --- Stage 2: C1 VAE Encode ---
+    gen = torch.Generator(device=dev if dev.type == "cuda" else "cpu").manual_seed(int(seed))
+    ev_vae0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+    t_vae0 = time.perf_counter()
+    if ev_vae0 is not None:
+        ev_vae0.record()
+
+    image_latent_4d_list: list[torch.Tensor] = []
+    packed_ref_latents: list[torch.Tensor] = []
+    for idx in range(len(images)):
+        if idx in cached_c1:
+            ent = cached_c1[idx]
+            packed = ent.packed_latent.to(device=dev, dtype=pipe.vae.dtype, non_blocking=True)
+            dummy_4d = torch.empty((1, 128, ent.latent_h, ent.latent_w), device="meta")
+            image_latent_4d_list.append(dummy_4d)
+            packed_ref_latents.append(packed)
+        else:
+            img_t = preprocessed_tensors[idx].to(device=dev, dtype=pipe.vae.dtype)
+            lat_4d = pipe._encode_vae_image(image=img_t, generator=gen)
+            _, _, h_lat, w_lat = lat_4d.shape
+            packed = pipe._pack_latents(lat_4d).squeeze(0)
+            image_latent_4d_list.append(lat_4d)
+            packed_ref_latents.append(packed)
+            if c1_cache is not None:
+                ih, iw = target_dims[idx]
+                c1_cache.put(
+                    C1LatentEntry(
+                        ref_sha256=hashes[idx],
+                        target_h=ih,
+                        target_w=iw,
+                        packed_latent=packed.detach(),
+                        latent_h=h_lat,
+                        latent_w=w_lat,
+                    )
+                )
+
+    ref_ids_list: list[torch.Tensor] = []
+    scale = 10
+    for k, lat_4d in enumerate(image_latent_4d_list):
+        _, _, h_lat, w_lat = lat_4d.shape
+        t_coord = torch.tensor([scale + scale * k], dtype=torch.long)
+        x_ids = torch.cartesian_prod(t_coord, torch.arange(h_lat), torch.arange(w_lat), torch.arange(1))
+        ref_ids_list.append(x_ids.unsqueeze(0).to(dev))
+
+    vae_encode_cuda_s = 0.0
+    if ev_vae0 is not None:
+        ev_vae1 = torch.cuda.Event(enable_timing=True)
+        ev_vae1.record()
+        torch.cuda.synchronize(dev)
+        vae_encode_cuda_s = float(ev_vae0.elapsed_time(ev_vae1)) / 1000.0
+    vae_encode_s = time.perf_counter() - t_vae0
+
+    # --- Stage 3: Qwen3 Text Encode ---
+    ev_txt0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+    t_txt0 = time.perf_counter()
+    if ev_txt0 is not None:
+        ev_txt0.record()
+    prompt_embeds, text_ids = pipe.encode_prompt(
+        prompt=prompt,
+        device=dev,
+        num_images_per_prompt=1,
+        max_sequence_length=512,
+        text_encoder_out_layers=(9, 18, 27),
+    )
+    qwen3_text_encode_cuda_s = 0.0
+    if ev_txt0 is not None:
+        ev_txt1 = torch.cuda.Event(enable_timing=True)
+        ev_txt1.record()
+        torch.cuda.synchronize(dev)
+        qwen3_text_encode_cuda_s = float(ev_txt0.elapsed_time(ev_txt1)) / 1000.0
+    qwen3_text_encode_s = time.perf_counter() - t_txt0
+
+    # --- Stage 4: Prepare Latents & Scheduler ---
+    t_prep0 = time.perf_counter()
+    num_channels_latents = pipe.transformer.config.in_channels // 4
+    latents, latent_ids = pipe.prepare_latents(
+        batch_size=1,
+        num_latents_channels=num_channels_latents,
+        height=height,
+        width=width,
+        dtype=prompt_embeds.dtype,
+        device=dev,
+        generator=gen,
+        latents=None,
+    )
+    sigmas = np.linspace(1.0, 1.0 / num_inference_steps, num_inference_steps)
+    if hasattr(pipe.scheduler.config, "use_flow_sigmas") and pipe.scheduler.config.use_flow_sigmas:
+        sigmas = None
+    image_seq_len = int(latents.shape[1])
+    mu = compute_empirical_mu(image_seq_len=image_seq_len, num_steps=num_inference_steps)
+    timesteps, num_inference_steps = retrieve_timesteps(pipe.scheduler, num_inference_steps, dev, sigmas=sigmas, mu=mu)
+    pipe.scheduler.set_begin_index(0)
+    prepare_latents_s = time.perf_counter() - t_prep0
+    frontend_s = time.perf_counter() - req_t0
+
+    # Precompute native & FP32-contiguous per-ref RoPE embeddings once per request
+    ref_rotary_native: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    ref_rotary_f32: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    for k, rid in enumerate(ref_ids_list):
+        cos_r, sin_r = pipe.transformer.pos_embed(rid[0])
+        ref_rotary_native[k] = (cos_r, sin_r)
+        ref_rotary_f32[k] = (cos_r.float().contiguous(), sin_r.float().contiguous())
+
+    ref_latents_batched = [p.unsqueeze(0) for p in packed_ref_latents]
+    eff_plans: dict[int, SCARefPlan] = (
+        {k: SCARefPlan.from_obj(plans[k], k) for k in range(len(images))}
+        if plans is not None
+        else {k: SCARefPlan(ref_idx=k, ref_sha256=hashes[k]) for k in range(len(images))}
+    )
+
+    cap_set = {int(s) for s in capture_steps} if capture_steps else set()
+    capture_bank = (
+        Flux2PreRopeStepBank(
+            payload_dtype=capture_dtype,
+            group_size=32,
+            pin_memory=(dev.type == "cuda"),
+            capture_steps=tuple(sorted(cap_set)),
+            ref_sha_by_k={k: hashes[k] for k in range(len(images))},
+            ref_tokens_by_k={k: int(packed_ref_latents[k].shape[0]) for k in range(len(images))},
+        )
+        if cap_set
+        else None
+    )
+    capture_stream = torch.cuda.Stream(device=dev, priority=-1) if (cap_set and dev.type == "cuda") else None
+
+    heads = int(pipe.transformer.config.num_attention_heads)
+    head_dim = int(pipe.transformer.config.attention_head_dim)
+    ref_tok_list = [int(p.shape[0]) for p in packed_ref_latents]
+    total_seq = int(prompt_embeds.shape[1]) + image_seq_len + sum(ref_tok_list)
+
+    resident_gpu_bank: dict[tuple[int, int, int], Any] = {}
+    has_cross_reuse = any(eff_plans[k].reuse_steps for k in range(len(images))) and (
+        cross_bank is not None or pre_step_hook is not None
+    )
+    if supply_mode == "resident" and cross_bank is not None and cross_bank.entries and has_cross_reuse:
+        needed_steps = {s for k in range(len(images)) for s in eff_plans[k].reuse_steps}
+        for (s_idx, l_idx, rk), val in cross_bank.entries.items():
+            anc = eff_plans[rk].anchor_step
+            target_s = int(anc) if anc is not None else int(s_idx)
+            if s_idx == target_s and (s_idx in needed_steps or anc is not None):
+                resident_gpu_bank[(s_idx, l_idx, rk)] = (
+                    val.to(dev) if isinstance(val, PreRopeInt8KV) else (val[0].to(dev), val[1].to(dev))
+                )
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+
+    slot_pool: LastReaderSlotPool | None = None
+    ring_buf: BoundedPinnedRingBuffer | None = None
+    if has_cross_reuse and supply_mode in ("resident", "async_h2d_bf16", "async_h2d_int8"):
+        slot_pool = LastReaderSlotPool((1, total_seq, heads, head_dim), n_slots=2, dtype=torch.bfloat16, device=dev)
+        if supply_mode in ("async_h2d_bf16", "async_h2d_int8") and ref_tok_list:
+            ring_buf = BoundedPinnedRingBuffer(
+                max_tokens=max(ref_tok_list),
+                heads=heads,
+                head_dim=head_dim,
+                mode="int8" if supply_mode == "async_h2d_int8" else "bf16",
+                group_size=32,
+                n_slots=max(8, 2 * len(images) + 2),
+                device=dev,
+            )
+
+    within_kv_by_ref: dict[int, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
+    dual_procs, single_procs, orig_dual, orig_single = install_sca_processors(pipe.transformer)
+    noisy_delta_cache: dict[int, torch.Tensor] = {}
+    step_timings_s: list[float] = []
+    h2d_sync_wait_s = 0.0
+    h2d_unfused_bytes = 0
+    drift_records: list[dict[str, Any]] = []
+    attn_mass_records: list[dict[str, Any]] = []
+    step_active_refs: list[tuple[int, ...]] = []
+    step_kv_refs: list[tuple[int, ...]] = []
+    reused_by_step_layer: dict[tuple[int, int], list[int]] = {}
+    use_triton_flag = triton_available() and dev.type == "cuda"
+
+    ev_den0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+    t_den0 = time.perf_counter()
+    if ev_den0 is not None:
+        ev_den0.record()
+    try:
+        for i, t in enumerate(timesteps):
+            st0 = time.perf_counter()
+            if pre_step_hook is not None and cross_bank is not None:
+                pre_step_hook(i, eff_plans, cross_bank, resident_gpu_bank)
+            timestep = t.expand(latents.shape[0]).to(latents.dtype)
+            if i in cap_set:
+                target_refs = set(range(len(images))) if capture_target_refs is None else set(capture_target_refs)
+            else:
+                target_refs = set()
+            within_cap = set(range(len(images))) if (capture_within_step is not None and i == capture_within_step) else set()
+            noise_pred, step_meta = _run_transformer_step(
+                pipe.transformer,
+                noisy_latents=latents,
+                latent_ids=latent_ids,
+                ref_latents_list=ref_latents_batched,
+                ref_ids_list=ref_ids_list,
+                ref_rotary_native=ref_rotary_native,
+                ref_rotary_f32=ref_rotary_f32,
+                prompt_embeds=prompt_embeds,
+                text_ids=text_ids,
+                timestep=timestep / 1000,
+                step_idx=i,
+                plans=eff_plans,
+                cross_bank=cross_bank,
+                within_kv_by_ref=within_kv_by_ref,
+                capture_refs=target_refs,
+                within_capture_refs=within_cap,
+                capture_bank=capture_bank,
+                capture_stream=capture_stream,
+                supply_mode=supply_mode,
+                resident_gpu_bank=resident_gpu_bank,
+                ring_buf=ring_buf,
+                slot_pool=slot_pool,
+                use_triton=use_triton_flag,
+                dual_procs=dual_procs,
+                single_procs=single_procs,
+                drift_reference_bank=drift_reference_bank,
+                collect_drift=i in drift_probe_steps,
+                measure_noisy_to_ref_attn=measure_noisy_to_ref_attn,
+                measure_per_token_attn=measure_per_token_attn,
+                noisy_skip_blocks=noisy_skip_blocks,
+                noisy_reuse_steps=noisy_reuse_steps,
+                noisy_delta_cache=noisy_delta_cache if noisy_skip_blocks else None,
+                record_noisy_delta_step=record_noisy_delta_step,
+            )
+            h2d_sync_wait_s += float(step_meta["h2d_sync_wait_s"])
+            h2d_unfused_bytes += int(step_meta["h2d_bytes"])
+            drift_records.extend(step_meta["drift_records"])
+            attn_mass_records.extend(step_meta["attn_mass_records"])
+            step_active_refs.append(tuple(step_meta["active_refs"]))
+            retired_set = set(step_meta["retired_refs"])
+            step_kv_refs.append(tuple(k for k in range(len(images)) if k not in retired_set))
+            for l_idx, rlist in step_meta["reused_refs_by_layer"].items():
+                if rlist:
+                    reused_by_step_layer[(i, l_idx)] = rlist
+
+            latents = pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            step_timings_s.append(time.perf_counter() - st0)
+        if capture_bank is not None and capture_stream is not None:
+            capture_bank.finalize_stream(capture_stream)
+    finally:
+        restore_sca_processors(pipe.transformer, orig_dual, orig_single)
+
+    denoise_cuda_s = 0.0
+    if ev_den0 is not None:
+        ev_den1 = torch.cuda.Event(enable_timing=True)
+        ev_den1.record()
+        torch.cuda.synchronize(dev)
+        denoise_cuda_s = float(ev_den0.elapsed_time(ev_den1)) / 1000.0
+    denoise_s = time.perf_counter() - t_den0
+
+    # --- Stage 6: VAE Decode ---
+    ev_dec0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+    t_dec0 = time.perf_counter()
+    if ev_dec0 is not None:
+        ev_dec0.record()
+    unpacked = pipe._unpack_latents_with_ids(latents, latent_ids)
+    latents_bn_mean = pipe.vae.bn.running_mean.view(1, -1, 1, 1).to(unpacked.device, unpacked.dtype)
+    latents_bn_std = torch.sqrt(pipe.vae.bn.running_var.view(1, -1, 1, 1) + pipe.vae.config.batch_norm_eps).to(
+        unpacked.device, unpacked.dtype
+    )
+    unpacked = unpacked * latents_bn_std + latents_bn_mean
+    unpacked = pipe._unpatchify_latents(unpacked)
+    decoded = pipe.vae.decode(unpacked, return_dict=False)[0]
+    out_img = pipe.image_processor.postprocess(decoded, output_type="pil")[0].convert("RGB")
+    vae_decode_cuda_s = 0.0
+    if ev_dec0 is not None:
+        ev_dec1 = torch.cuda.Event(enable_timing=True)
+        ev_dec1.record()
+        torch.cuda.synchronize(dev)
+        vae_decode_cuda_s = float(ev_dec0.elapsed_time(ev_dec1)) / 1000.0
+    vae_decode_s = time.perf_counter() - t_dec0
+
+    total_request_s = time.perf_counter() - req_t0
+    h2d_bytes = ring_buf.h2d_bytes if ring_buf is not None else h2d_unfused_bytes
+    ring_bytes = ring_buf.ring_cpu_bytes if ring_buf is not None else 0
+    pool_stats = slot_pool.stats() if slot_pool is not None else None
+
+    resident_gpu_bank.clear()
+    within_kv_by_ref.clear()
+    ring_buf = None
+    slot_pool = None
+    gc.collect()
+    peak_vram_mib = float(torch.cuda.max_memory_allocated(dev) / (1024.0**2)) if dev.type == "cuda" else 0.0
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    mac_nat, mac_meth = estimate_flux2_macs(
+        pipe.transformer,
+        n_txt=int(prompt_embeds.shape[1]),
+        n_out=image_seq_len,
+        ref_tokens=ref_tok_list,
+        step_active_refs=step_active_refs,
+        step_kv_refs=step_kv_refs,
+        reused_by_step_layer=reused_by_step_layer,
+    )
+    non_denoise_s = frontend_s + vae_decode_s
+    return {
+        "image": out_img,
+        "rgb_sha256": rgb_sha256(out_img),
+        "supply_mode": supply_mode,
+        "timings": {
+            "preprocess_s": preprocess_s,
+            "vae_encode_s": vae_encode_s,
+            "vae_encode_cuda_s": vae_encode_cuda_s,
+            "qwen3_text_encode_s": qwen3_text_encode_s,
+            "qwen3_text_encode_cuda_s": qwen3_text_encode_cuda_s,
+            "prepare_latents_s": prepare_latents_s,
+            "frontend_s": frontend_s,
+            "denoise_s": denoise_s,
+            "denoise_cuda_s": denoise_cuda_s,
+            "step_timings_s": step_timings_s,
+            "vae_decode_s": vae_decode_s,
+            "vae_decode_cuda_s": vae_decode_cuda_s,
+            "non_denoise_s": non_denoise_s,
+            "total_request_s": total_request_s,
+            "h2d_sync_wait_s": h2d_sync_wait_s,
+        },
+        "tokens": {
+            "n_ref_tokens": sum(ref_tok_list),
+            "per_ref_tokens": ref_tok_list,
+            "n_txt_tokens": int(prompt_embeds.shape[1]),
+            "n_out_tokens": image_seq_len,
+        },
+        "theoretical_native_macs": mac_nat,
+        "theoretical_method_macs": mac_meth,
+        "theoretical_macs_speedup": float(mac_nat) / float(mac_meth) if mac_meth else 1.0,
+        "h2d_bytes": int(h2d_bytes),
+        "ring_pinned_bytes": int(ring_bytes),
+        "slot_pool_stats": pool_stats,
+        "capture_bank": capture_bank,
+        "capture_bytes": int(capture_bank.nbytes) if capture_bank is not None else 0,
+        "capture_encode_s": float(capture_bank.encode_seconds) if capture_bank is not None else 0.0,
+        "capture_d2h_s": float(capture_bank.d2h_seconds) if capture_bank is not None else 0.0,
+        "c1_stats": {"hits": c1_hits, "misses": c1_misses},
+        "drift_records": drift_records,
+        "attn_mass_records": attn_mass_records,
+        "peak_vram_mib": peak_vram_mib,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3-Tier Async KV Engine (Supporting PreRopeInt8KV & BF16 Bundles)
+# ---------------------------------------------------------------------------
+
+
+def estimate_payload_nbytes(payload: Any) -> int:
+    if isinstance(payload, PreRopeInt8KV):
+        return int(payload.compressed_bytes)
+    if isinstance(payload, torch.Tensor):
+        return int(payload.numel() * payload.element_size())
+    if isinstance(payload, dict):
+        if "nbytes" in payload and isinstance(payload["nbytes"], (int, float)) and len(payload) <= 3:
+            return int(payload["nbytes"])
+        return sum(estimate_payload_nbytes(v) for k, v in payload.items() if k != "meta")
+    if isinstance(payload, (list, tuple)):
+        return sum(estimate_payload_nbytes(v) for v in payload)
+    return 0
+
+
+def _pin_payload(payload: Any, enable_pin: bool) -> Any:
+    if isinstance(payload, PreRopeInt8KV):
+        if enable_pin and not payload.k_int8.is_pinned():
+            try:
+                return payload.pin_memory()
+            except RuntimeError:
+                return payload
+        return payload
+    if isinstance(payload, torch.Tensor):
+        cpu_t = payload if (payload.device.type == "cpu" and payload.is_contiguous()) else payload.detach().to("cpu").contiguous()
+        if enable_pin and not cpu_t.is_pinned():
+            try:
+                return cpu_t.pin_memory()
+            except RuntimeError:
+                return cpu_t
+        return cpu_t
+    if isinstance(payload, dict):
+        return {k: _pin_payload(v, enable_pin) for k, v in payload.items()}
+    if isinstance(payload, list):
+        return [_pin_payload(v, enable_pin) for v in payload]
+    if isinstance(payload, tuple):
+        return tuple(_pin_payload(v, enable_pin) for v in payload)
+    return payload
+
+
+def _copy_payload_to_device(
+    payload: Any,
+    device: torch.device,
+    *,
+    non_blocking: bool,
+    cancel_flag: threading.Event,
+    chunk_bytes: int | None,
+    pace_bw_gbps: float | None,
+    copy_lock: threading.Lock,
+) -> Any | None:
+    if cancel_flag.is_set():
+        return None
+    if isinstance(payload, PreRopeInt8KV):
+        out_tensors = []
+        for t in (payload.k_int8, payload.k_scale, payload.v_int8, payload.v_scale):
+            c = _copy_payload_to_device(
+                t,
+                device,
+                non_blocking=non_blocking,
+                cancel_flag=cancel_flag,
+                chunk_bytes=chunk_bytes,
+                pace_bw_gbps=pace_bw_gbps,
+                copy_lock=copy_lock,
+            )
+            if c is None:
+                return None
+            out_tensors.append(c)
+        return PreRopeInt8KV(
+            k_int8=out_tensors[0],
+            k_scale=out_tensors[1],
+            v_int8=out_tensors[2],
+            v_scale=out_tensors[3],
+            layout=payload.layout,
+            group_size=payload.group_size,
+            scale_dtype=payload.scale_dtype,
+            shape=payload.shape,
+        )
+    if isinstance(payload, torch.Tensor):
+        if device.type != "cuda":
+            return payload.clone()
+        flat = payload.contiguous()
+        nbytes = flat.numel() * flat.element_size()
+        if chunk_bytes is None or chunk_bytes <= 0 or nbytes <= chunk_bytes:
+            with copy_lock:
+                if cancel_flag.is_set():
+                    return None
+                t0 = time.perf_counter()
+                dst = flat.to(device=device, non_blocking=non_blocking)
+                if pace_bw_gbps is not None and pace_bw_gbps > 0:
+                    torch.cuda.current_stream(device).synchronize()
+                    target_s = nbytes / (pace_bw_gbps * 1e9)
+                    elapsed = time.perf_counter() - t0
+                    if target_s > elapsed:
+                        time.sleep(target_s - elapsed)
+            return None if cancel_flag.is_set() else dst
+
+        dst = torch.empty_like(flat, device=device)
+        flat_1d = flat.view(-1)
+        dst_1d = dst.view(-1)
+        elems_per_chunk = max(1, chunk_bytes // max(1, flat.element_size()))
+        total_elems = flat_1d.numel()
+        for start in range(0, total_elems, elems_per_chunk):
+            if cancel_flag.is_set():
+                return None
+            end = min(total_elems, start + elems_per_chunk)
+            c_bytes = (end - start) * flat.element_size()
+            with copy_lock:
+                if cancel_flag.is_set():
+                    return None
+                t0 = time.perf_counter()
+                dst_1d[start:end].copy_(flat_1d[start:end], non_blocking=non_blocking)
+                if pace_bw_gbps is not None and pace_bw_gbps > 0:
+                    torch.cuda.current_stream(device).synchronize()
+                    target_s = c_bytes / (pace_bw_gbps * 1e9)
+                    elapsed = time.perf_counter() - t0
+                    if target_s > elapsed:
+                        time.sleep(target_s - elapsed)
+        return None if cancel_flag.is_set() else dst
+
+    if isinstance(payload, dict):
+        out = {}
+        for k, v in payload.items():
+            c = _copy_payload_to_device(
+                v,
+                device,
+                non_blocking=non_blocking,
+                cancel_flag=cancel_flag,
+                chunk_bytes=chunk_bytes,
+                pace_bw_gbps=pace_bw_gbps,
+                copy_lock=copy_lock,
+            )
+            if c is None and v is not None:
+                return None
+            out[k] = c
+        return out
+    if isinstance(payload, (list, tuple)):
+        items = []
+        for v in payload:
+            c = _copy_payload_to_device(
+                v,
+                device,
+                non_blocking=non_blocking,
+                cancel_flag=cancel_flag,
+                chunk_bytes=chunk_bytes,
+                pace_bw_gbps=pace_bw_gbps,
+                copy_lock=copy_lock,
+            )
+            if c is None and v is not None:
+                return None
+            items.append(c)
+        return tuple(items) if isinstance(payload, tuple) else items
+    return payload
+
+
+@dataclass(frozen=True)
+class L1CacheKey:
+    tenant_scope: str
+    ref_sha256: str
+    model_ver: str
+    res_policy: str
+    rope_mode: str
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        tenant_id: str,
+        ref_sha256: str,
+        model_ver: str = "flux2-klein-4b",
+        res_policy: str = "512",
+        rope_mode: str = "pre_rope_int8",
+        role: str = "S2_private",
+    ) -> L1CacheKey:
+        scope = "__public_s5__" if role == "S5_public" else str(tenant_id)
+        return cls(
+            tenant_scope=scope,
+            ref_sha256=str(ref_sha256),
+            model_ver=str(model_ver),
+            res_policy=str(res_policy),
+            rope_mode=str(rope_mode),
+        )
+
+
+@dataclass
+class L1Entry:
+    key: L1CacheKey
+    payload: Any
+    nbytes: int
+    role: str
+    expected_remaining_uses: int
+    compute_saved_ms: float
+    created_seq: int
+    last_access_seq: int
+    hit_count: int = 0
+
+
+class L1HostPagedPool:
+    """Value-density bounded L1 host pool with S5 public floor protection."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = int(max_bytes)
+        self._entries: OrderedDict[L1CacheKey, L1Entry] = OrderedDict()
+        self._bytes_used = 0
+        self._seq = 0
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def _select_victim(self) -> L1CacheKey:
+        victim_key = None
+        victim_score = None
+        for k, entry in self._entries.items():
+            density = (max(0, entry.expected_remaining_uses) * entry.compute_saved_ms) / max(1, entry.nbytes)
+            score = (density, entry.last_access_seq)
+            if victim_score is None or score < victim_score:
+                victim_score = score
+                victim_key = k
+        assert victim_key is not None
+        return victim_key
+
+    def put(
+        self,
+        key: L1CacheKey,
+        payload: Any,
+        *,
+        nbytes: int | None = None,
+        role: str = "S2_private",
+        expected_remaining_uses: int = 1,
+        compute_saved_ms: float = 0.0,
+    ) -> bool:
+        size = int(nbytes) if nbytes is not None else estimate_payload_nbytes(payload)
+        if size <= 0 or size > self.max_bytes:
+            return False
+        with self._lock:
+            if key in self._entries:
+                old = self._entries.pop(key)
+                self._bytes_used -= old.nbytes
+            while self._bytes_used + size > self.max_bytes and self._entries:
+                vk = self._select_victim()
+                victim = self._entries.pop(vk)
+                self._bytes_used -= victim.nbytes
+                self.evictions += 1
+            self._seq += 1
+            self._entries[key] = L1Entry(
+                key=key,
+                payload=payload,
+                nbytes=size,
+                role=role,
+                expected_remaining_uses=int(expected_remaining_uses),
+                compute_saved_ms=float(compute_saved_ms),
+                created_seq=self._seq,
+                last_access_seq=self._seq,
+            )
+            self._bytes_used += size
+            return True
+
+    def get(self, key: L1CacheKey, *, decrement_remaining_use: bool = False, incoming_expected_uses: int | None = None) -> Any | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            self.hits += 1
+            self._seq += 1
+            entry.last_access_seq = self._seq
+            entry.hit_count += 1
+            if entry.role == "S5_public":
+                floor_uses = max(1, int(incoming_expected_uses)) if incoming_expected_uses is not None else 1
+                if decrement_remaining_use and entry.expected_remaining_uses > floor_uses:
+                    entry.expected_remaining_uses -= 1
+                else:
+                    entry.expected_remaining_uses = max(entry.expected_remaining_uses, floor_uses)
+            elif decrement_remaining_use and entry.expected_remaining_uses > 0:
+                entry.expected_remaining_uses -= 1
+            self._entries.move_to_end(key, last=True)
+            return entry.payload
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            tot = self.hits + self.misses
+            return {
+                "entries": len(self._entries),
+                "bytes_used": self._bytes_used,
+                "hits": self.hits,
+                "misses": self.misses,
+                "hit_rate": self.hits / tot if tot else 0.0,
+                "evictions": self.evictions,
+            }
+
+
+@dataclass
+class L2StagedBundle:
+    key: L1CacheKey
+    payload: Any
+    nbytes: int
+
+
+class L2PinnedStagingPool:
+    def __init__(self, max_bytes: int, use_cuda_pin: bool = True) -> None:
+        self.max_bytes = int(max_bytes)
+        self.use_cuda_pin = bool(use_cuda_pin and torch.cuda.is_available())
+        self._bundles: OrderedDict[L1CacheKey, L2StagedBundle] = OrderedDict()
+        self._bytes_used = 0
+        self._lock = threading.Lock()
+
+    def stage(self, key: L1CacheKey, payload: Any, *, nbytes: int | None = None) -> L2StagedBundle | None:
+        size = int(nbytes) if nbytes is not None else estimate_payload_nbytes(payload)
+        if size > self.max_bytes or size <= 0:
+            return None
+        pinned_payload = _pin_payload(payload, self.use_cuda_pin)
+        with self._lock:
+            if key in self._bundles:
+                self._bytes_used -= self._bundles.pop(key).nbytes
+            while self._bytes_used + size > self.max_bytes and self._bundles:
+                self._bytes_used -= self._bundles.popitem(last=False)[1].nbytes
+            b = L2StagedBundle(key=key, payload=pinned_payload, nbytes=size)
+            self._bundles[key] = b
+            self._bytes_used += size
+            return b
+
+    def get(self, key: L1CacheKey) -> L2StagedBundle | None:
+        with self._lock:
+            b = self._bundles.get(key)
+            if b is not None:
+                self._bundles.move_to_end(key, last=True)
+            return b
+
+
+@dataclass
+class InFlightTransfer:
+    ref_k: int
+    slot_id: int
+    nbytes: int
+    readers_remaining: int
+    state: str = "TRANSFERRING"
+    cancelled: bool = False
+    ready_event: Any = None
+    reclaim_event: Any = None
+    payload: Any = None
+    done_event: threading.Event = field(default_factory=threading.Event)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    worker_thread: threading.Thread | None = None
+    start_ts: float = 0.0
+    end_ts: float = 0.0
+
+
+class L3GpuBundleStaging:
+    """Bounded L3 GPU double-buffer for asynchronous bundle pre-staging in 2-session contention."""
+
+    def __init__(self, *, device: str | torch.device, max_slots: int = 6, max_bytes: int = 2 * 1024**3, copy_lock: threading.Lock | None = None) -> None:
+        self.device = torch.device(device)
+        self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
+        self.copy_stream = torch.cuda.Stream(device=self.device, priority=-1) if self._is_cuda else None
+        self.max_slots = max(1, int(max_slots))
+        self.max_bytes = int(max_bytes)
+        self._lock = threading.Lock()
+        self._copy_lock = copy_lock or threading.Lock()
+        self._free_slots = list(range(self.max_slots))
+        self._slot_reclaim_events: dict[int, Any] = {}
+        self._active: dict[int, InFlightTransfer] = {}
+        self._bytes_used = 0
+
+    def start_async_transfer(
+        self,
+        *,
+        ref_k: int,
+        payload: Any,
+        nbytes: int,
+        pace_bw_gbps: float | None,
+        chunk_bytes: int = 2 * 1024 * 1024,
+        use_background_thread: bool = True,
+    ) -> InFlightTransfer | None:
+        with self._lock:
+            if not self._free_slots or self._bytes_used + nbytes > self.max_bytes:
+                return None
+            slot_id = self._free_slots.pop(0)
+            reclaim_ev = self._slot_reclaim_events.pop(slot_id, None)
+            self._bytes_used += nbytes
+            xfer = InFlightTransfer(ref_k=int(ref_k), slot_id=slot_id, nbytes=nbytes, readers_remaining=1, reclaim_event=reclaim_ev)
+            self._active[ref_k] = xfer
+
+        def _exec() -> None:
+            xfer.worker_thread = threading.current_thread()
+            try:
+                ready_ev = None
+                if self._is_cuda and self.copy_stream is not None:
+                    ready_ev = torch.cuda.Event()
+                    with torch.cuda.stream(self.copy_stream):
+                        if xfer.reclaim_event is not None:
+                            self.copy_stream.wait_event(xfer.reclaim_event)
+                        xfer.start_ts = time.perf_counter()
+                        copied = _copy_payload_to_device(
+                            payload,
+                            self.device,
+                            non_blocking=True,
+                            cancel_flag=xfer.cancel_event,
+                            chunk_bytes=chunk_bytes,
+                            pace_bw_gbps=pace_bw_gbps,
+                            copy_lock=self._copy_lock,
+                        )
+                        ready_ev.record(self.copy_stream)
+                    if not xfer.cancel_event.is_set() and copied is not None:
+                        ready_ev.synchronize()
+                else:
+                    xfer.start_ts = time.perf_counter()
+                    copied = _copy_payload_to_device(
+                        payload,
+                        self.device,
+                        non_blocking=False,
+                        cancel_flag=xfer.cancel_event,
+                        chunk_bytes=chunk_bytes,
+                        pace_bw_gbps=pace_bw_gbps,
+                        copy_lock=self._copy_lock,
+                    )
+                end_now = time.perf_counter()
+                with self._lock:
+                    if xfer.cancel_event.is_set() or copied is None:
+                        xfer.cancelled = True
+                        xfer.state = "CANCELLED"
+                        xfer.end_ts = end_now
+                        self._release_locked(xfer)
+                    else:
+                        xfer.payload = copied
+                        xfer.ready_event = ready_ev
+                        xfer.state = "READY"
+                        xfer.end_ts = end_now
+            finally:
+                xfer.done_event.set()
+
+        if use_background_thread:
+            threading.Thread(target=_exec, daemon=True).start()
+        else:
+            _exec()
+        return xfer
+
+    def _release_locked(self, xfer: InFlightTransfer, reclaim_ev: Any = None) -> None:
+        if self._active.get(xfer.ref_k) is xfer:
+            self._active.pop(xfer.ref_k, None)
+            self._bytes_used = max(0, self._bytes_used - xfer.nbytes)
+            if xfer.slot_id not in self._free_slots:
+                self._free_slots.append(xfer.slot_id)
+            if reclaim_ev is not None:
+                self._slot_reclaim_events[xfer.slot_id] = reclaim_ev
+
+    def acquire_ready(self, ref_k: int, *, wait_timeout_s: float = 10.0) -> Any | None:
+        with self._lock:
+            xfer = self._active.get(ref_k)
+        if xfer is None or xfer.cancelled:
+            return None
+        if not xfer.done_event.is_set():
+            xfer.done_event.wait(timeout=wait_timeout_s)
+        with self._lock:
+            if xfer.cancelled or xfer.state != "READY":
+                return None
+            return xfer.payload
+
+    def release_reader(self, ref_k: int) -> None:
+        with self._lock:
+            xfer = self._active.get(ref_k)
+            if xfer is None:
+                return
+            reclaim_ev = None
+            if self._is_cuda:
+                stream = torch.cuda.current_stream(self.device)
+                reclaim_ev = torch.cuda.Event()
+                reclaim_ev.record(stream)
+            xfer.payload = None
+            self._release_locked(xfer, reclaim_ev=reclaim_ev)
+
+
+@dataclass
+class KnapsackCandidate:
+    ref_idx: int
+    kv_bytes: int
+    recompute_compute_saved_ms: float
+    quality_risk_score: float = 0.0
+    cache_hit: bool = True
+
+
+class ThreeTierAsyncKVEngine:
+    def __init__(self, *, l1_max_bytes: int, l2_max_bytes: int, l3_max_bytes: int, device: str, initial_bw_gbps: float, copy_lock: threading.Lock) -> None:
+        self.l1 = L1HostPagedPool(max_bytes=l1_max_bytes)
+        self.l2 = L2PinnedStagingPool(max_bytes=l2_max_bytes, use_cuda_pin=(torch.device(device).type == "cuda"))
+        self.l3 = L3GpuBundleStaging(device=device, max_slots=6, max_bytes=l3_max_bytes, copy_lock=copy_lock)
+        self.measured_bw_gbps = float(initial_bw_gbps)
+        self._bw_lock = threading.Lock()
+
+    def observe_bw(self, nbytes: int, elapsed_s: float) -> float:
+        if nbytes <= 0 or elapsed_s <= 0:
+            return self.measured_bw_gbps
+        inst = (nbytes / elapsed_s) / 1e9
+        with self._bw_lock:
+            self.measured_bw_gbps = 0.5 * self.measured_bw_gbps + 0.5 * inst
+            return self.measured_bw_gbps
+
+    def schedule_knapsack(self, candidates: list[KnapsackCandidate], *, step_deadline_ms: float) -> tuple[list[int], list[int]]:
+        eff_bw = max(1e-6, self.measured_bw_gbps * 0.92)
+        eligible: list[tuple[float, KnapsackCandidate, float]] = []
+        fallback: list[int] = []
+        for c in candidates:
+            xfer_ms = (c.kv_bytes / (eff_bw * 1e9)) * 1000.0
+            score = c.recompute_compute_saved_ms / max(1, c.kv_bytes)
+            if not c.cache_hit or c.recompute_compute_saved_ms <= 0:
+                fallback.append(c.ref_idx)
+            else:
+                eligible.append((score, c, xfer_ms))
+        eligible.sort(key=lambda item: (-item[0], item[1].kv_bytes, item[1].ref_idx))
+        admitted: list[int] = []
+        used_ms = 0.0
+        for _, c, xfer_ms in eligible:
+            if used_ms + xfer_ms <= step_deadline_ms:
+                admitted.append(c.ref_idx)
+                used_ms += xfer_ms
+            else:
+                fallback.append(c.ref_idx)
+        admitted.sort()
+        fallback.sort()
+        return admitted, fallback
+
+
+@dataclass
+class SessionRefSpec:
+    ref_sha256: str
+    image: Image.Image
+    role: str
+    expected_remaining_uses: int
+
+
+@dataclass
+class SessionRoundTask:
+    session_id: str
+    tenant_id: str
+    round_idx: int
+    prompt: str
+    refs: list[SessionRefSpec]
+    height: int
+    width: int
+
+
+class _FairLock:
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._waiters: deque[int] = deque()
+        self._next_ticket = 0
+        self._locked = False
+
+    def __enter__(self) -> _FairLock:
+        with self._cond:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._waiters.append(ticket)
+            while self._locked or self._waiters[0] != ticket:
+                self._cond.wait()
+            self._waiters.popleft()
+            self._locked = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        with self._cond:
+            self._locked = False
+            self._cond.notify_all()
+
+
+def _percentile(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    if len(s) == 1:
+        return float(s[0])
+    idx = (len(s) - 1) * p
+    lo, hi = int(math.floor(idx)), int(math.ceil(idx))
+    return float(s[lo] if lo == hi else s[lo] + (s[hi] - s[lo]) * (idx - lo))
+
+
+def _merged_interval_duration(intervals: list[tuple[float, float]]) -> float:
+    valid = sorted((s, e) for s, e in intervals if e > s > 0.0)
+    if not valid:
+        return 0.0
+    total = 0.0
+    cs, ce = valid[0]
+    for s, e in valid[1:]:
+        if s <= ce:
+            ce = max(ce, e)
+        else:
+            total += ce - cs
+            cs, ce = s, e
+    return total + (ce - cs)
+
+
+def build_flux2_two_session_trace(
+    reg_cases: list[dict[str, Any]],
+    *,
+    num_rounds: int = 5,
+    res: int = 512,
+) -> list[list[SessionRoundTask]]:
+    """Build 2-session x R-round trace mixing S1_session_anchor, S2_private, and S5_public at ``res``."""
+    k3 = next((c for c in reg_cases if int(c["reference_count"]) == 3), reg_cases[-1])
+    k2 = next((c for c in reg_cases if int(c["reference_count"]) == 2), reg_cases[0])
+
+    def _load(rec: dict[str, Any]) -> tuple[Image.Image, str]:
+        img = rec["image"]
+        if res != 512:
+            iw, ih = img.size
+            scale = res / 512.0
+            nw = max(32, round(iw * scale / 32) * 32)
+            nh = max(32, round(ih * scale / 32) * 32)
+            img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+        return img, rgb_sha256(img)
+
+    img_a0, sha_a0 = _load(k3["images"][0])
+    img_a1, sha_a1 = _load(k3["images"][1])
+    img_pub, sha_pub = _load(k3["images"][-1])
+    img_b0, sha_b0 = _load(k2["images"][0])
+    img_b1, sha_b1 = _load(k2["images"][1])
+
+    pa = [k3["p1_prompt"], k3["s1_prompt"], k3["s2_prompt"], "Preserve all subject identities with soft studio rim light.", "Place the subjects cleanly under crisp morning sunlight."]
+    pb = [k2["p1_prompt"], k2["s1_prompt"], k2["s2_prompt"], "Shift lighting to cool twilight with balanced contrast.", "Keep subjects unchanged in a warm wood-paneled studio."]
+
+    sessions: list[list[SessionRoundTask]] = [[], []]
+    for r in range(num_rounds):
+        sessions[0].append(
+            SessionRoundTask(
+                session_id="worker_A",
+                tenant_id="tenant_A",
+                round_idx=r,
+                prompt=pa[r % len(pa)],
+                refs=[
+                    SessionRefSpec(sha_a0, img_a0, "S1_session_anchor", max(1, num_rounds - r)),
+                    SessionRefSpec(sha_a1 if r < 4 else sha_b1, img_a1 if r < 4 else img_b1, "S2_private", max(1, 4 - r)),
+                    SessionRefSpec(sha_pub, img_pub, "S5_public", max(1, (num_rounds - r) * 2)),
+                ],
+                height=res,
+                width=res,
+            )
+        )
+        sessions[1].append(
+            SessionRoundTask(
+                session_id="worker_B",
+                tenant_id="tenant_B",
+                round_idx=r,
+                prompt=pb[r % len(pb)],
+                refs=[
+                    SessionRefSpec(sha_b0, img_b0, "S1_session_anchor", max(1, num_rounds - r)),
+                    SessionRefSpec(sha_b1 if r < 4 else sha_a1, img_b1 if r < 4 else img_a1, "S2_private", max(1, 4 - r)),
+                    SessionRefSpec(sha_pub, img_pub, "S5_public", max(1, (num_rounds - r) * 2)),
+                ],
+                height=res,
+                width=res,
+            )
+        )
+    return sessions
+
+
+def run_flux2_two_session_contention(
+    pipe: Any,
+    sessions: list[list[SessionRoundTask]],
+    *,
+    policy_name: str,
+    bw_cap_gbps: float | None,
+    unthrottled_bw_gbps: float,
+    step_deadline_ms: float,
+    payload_dtype: Literal["int8", "bf16"] = "int8",
+    reuse_steps: tuple[int, ...] = (2, 3),
+    per_ref_compute_saved_ms: float = 135.0,
+    device: str = "cuda:0",
+    seed: int = 0,
+    collect_images: bool = False,
+) -> dict[str, Any]:
+    """Run off-lock 2-session PCIe contention with selective Late23 INT8 capture & Triton-ready L2 staging."""
+    assert policy_name in ("Native_NoCache", "Sync_Blocking_H2D", "WholeBundle_Fallback", "SCA_3Tier_Async_Knapsack")
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+    shared_copy_lock = threading.Lock()
+    gpu_compute_lock = _FairLock()
+    c1_cache = Flux2C1Cache()
+    c1_lock = threading.Lock()
+    eff_bw_init = float(bw_cap_gbps) if bw_cap_gbps is not None else float(unthrottled_bw_gbps)
+    engine = ThreeTierAsyncKVEngine(
+        l1_max_bytes=12 * 1024**3,
+        l2_max_bytes=6 * 1024**3,
+        l3_max_bytes=2 * 1024**3,
+        device=device,
+        initial_bw_gbps=eff_bw_init,
+        copy_lock=shared_copy_lock,
+    )
+
+    request_records: list[dict[str, Any]] = []
+    collected_images: dict[int, Image.Image] = {}
+    per_ref_bytes_samples: list[int] = []
+    total_h2d_s = 0.0
+    total_blocking_h2d_s = 0.0
+    eligible_cache_refs = 0
+    admitted_refs_total = 0
+    fallback_refs = 0
+    stats_lock = threading.Lock()
+    records_lock = threading.Lock()
+
+    def _run_worker(tasks: list[SessionRoundTask]) -> None:
+        nonlocal total_h2d_s, total_blocking_h2d_s, eligible_cache_refs, admitted_refs_total, fallback_refs
+        for task in tasks:
+            req_t0 = time.perf_counter()
+            imgs = [r.image for r in task.refs]
+            hashes = [r.ref_sha256 for r in task.refs]
+            K = len(task.refs)
+
+            if policy_name == "Native_NoCache":
+                with gpu_compute_lock:
+                    res = run_flux2_request(
+                        pipe,
+                        images=imgs,
+                        image_hashes=hashes,
+                        prompt=task.prompt,
+                        height=task.height,
+                        width=task.width,
+                        num_inference_steps=4,
+                        seed=seed + task.round_idx,
+                        supply_mode="native",
+                    )
+                if collect_images and task.session_id == "worker_A" and task.round_idx >= 1:
+                    with records_lock:
+                        collected_images[task.round_idx] = res["image"]
+                with records_lock:
+                    request_records.append(
+                        {"session_id": task.session_id, "round_idx": task.round_idx, "latency_s": time.perf_counter() - req_t0}
+                    )
+                continue
+
+            # L1 + L2 lookup OUTSIDE gpu_compute_lock
+            keys = [
+                L1CacheKey.build(
+                    tenant_id=task.tenant_id,
+                    ref_sha256=r.ref_sha256,
+                    res_policy=str(task.height),
+                    rope_mode=f"pre_rope_{payload_dtype}",
+                    role=r.role,
+                )
+                for r in task.refs
+            ]
+            l2_bundles: dict[int, L2StagedBundle] = {}
+            missing_refs: set[int] = set()
+            for k, r in enumerate(task.refs):
+                hit = engine.l1.get(keys[k], decrement_remaining_use=True, incoming_expected_uses=r.expected_remaining_uses)
+                if hit is not None:
+                    staged = engine.l2.get(keys[k]) or engine.l2.stage(keys[k], hit)
+                    if staged is not None:
+                        l2_bundles[k] = staged
+                        with stats_lock:
+                            per_ref_bytes_samples.append(staged.nbytes)
+                        continue
+                missing_refs.add(k)
+
+            hit_indices = sorted(l2_bundles.keys())
+            admitted: list[int] = []
+            fallback: list[int] = []
+            req_h2d_s = 0.0
+            req_blocking_h2d_s = 0.0
+            cap_bank_out: Flux2PreRopeStepBank | None = None
+
+            with gpu_compute_lock:
+                if hit_indices:
+                    with stats_lock:
+                        eligible_cache_refs += len(hit_indices)
+                    if policy_name == "Sync_Blocking_H2D":
+                        admitted = list(hit_indices)
+                    elif policy_name == "WholeBundle_Fallback":
+                        tot_b = sum(l2_bundles[k].nbytes for k in hit_indices)
+                        est_ms = (tot_b / (max(1e-6, engine.measured_bw_gbps) * 1e9)) * 1000.0
+                        if est_ms <= step_deadline_ms:
+                            admitted = list(hit_indices)
+                        else:
+                            fallback = list(hit_indices)
+                    else:
+                        cands = [
+                            KnapsackCandidate(
+                                ref_idx=k,
+                                kv_bytes=l2_bundles[k].nbytes,
+                                recompute_compute_saved_ms=per_ref_compute_saved_ms,
+                            )
+                            for k in hit_indices
+                        ]
+                        admitted, fallback = engine.schedule_knapsack(cands, step_deadline_ms=step_deadline_ms)
+
+                with stats_lock:
+                    admitted_refs_total += len(admitted)
+                    fallback_refs += len(fallback)
+
+                cross_bank_gpu = Flux2PreRopeStepBank(payload_dtype=payload_dtype, keep_on_device=True)
+                plans = {
+                    k: SCARefPlan(
+                        ref_idx=k,
+                        ref_sha256=hashes[k],
+                        reuse_steps=reuse_steps if k in admitted else (),
+                        role=task.refs[k].role,
+                        expected_remaining_uses=task.refs[k].expected_remaining_uses,
+                    )
+                    for k in range(K)
+                }
+
+                if policy_name == "Sync_Blocking_H2D" and admitted:
+                    ht0 = time.perf_counter()
+                    copied_b = 0
+                    for k in admitted:
+                        lid = (0 if task.session_id == "worker_A" else 100) + k
+                        xfer = engine.l3.start_async_transfer(
+                            ref_k=lid,
+                            payload=l2_bundles[k].payload,
+                            nbytes=l2_bundles[k].nbytes,
+                            pace_bw_gbps=bw_cap_gbps,
+                            use_background_thread=False,
+                        )
+                        if xfer is not None:
+                            pl = engine.l3.acquire_ready(lid)
+                            if pl is not None:
+                                cross_bank_gpu.merge_ref_bundle(k, pl)
+                                copied_b += l2_bundles[k].nbytes
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize(device)
+                    req_h2d_s = time.perf_counter() - ht0
+                    req_blocking_h2d_s = req_h2d_s
+                    if copied_b > 0 and req_h2d_s > 0:
+                        engine.observe_bw(copied_b, req_h2d_s)
+                    with c1_lock:
+                        c1_ref = c1_cache
+                    res = run_flux2_request(
+                        pipe,
+                        images=imgs,
+                        image_hashes=hashes,
+                        prompt=task.prompt,
+                        height=task.height,
+                        width=task.width,
+                        num_inference_steps=4,
+                        seed=seed + task.round_idx,
+                        use_c1_cache=True,
+                        c1_cache=c1_ref,
+                        plans=plans,
+                        supply_mode="resident",
+                        cross_bank=cross_bank_gpu,
+                        capture_steps=reuse_steps if missing_refs else None,
+                        capture_dtype=payload_dtype,
+                        capture_target_refs=missing_refs,
+                    )
+                    for k in admitted:
+                        engine.l3.release_reader((0 if task.session_id == "worker_A" else 100) + k)
+                else:
+                    # Start background L3 async H2D right before frontend + Steps 0..1 compute (true overlap!)
+                    xfers: list[tuple[int, int, InFlightTransfer]] = []
+                    for k in admitted:
+                        lid = (0 if task.session_id == "worker_A" else 100) + k
+                        xfer = engine.l3.start_async_transfer(
+                            ref_k=lid,
+                            payload=l2_bundles[k].payload,
+                            nbytes=l2_bundles[k].nbytes,
+                            pace_bw_gbps=bw_cap_gbps,
+                            use_background_thread=True,
+                        )
+                        if xfer is not None:
+                            xfers.append((k, lid, xfer))
+
+                    first_reuse_step = min(reuse_steps) if reuse_steps else 0
+                    wait_box = [0.0]
+                    synced_flag = [False]
+
+                    def _pre_step(step_i: int, step_plans: dict[int, SCARefPlan], bank_ref: Flux2PreRopeStepBank, res_bank: dict[tuple[int, int, int], Any]) -> None:
+                        if step_i == first_reuse_step and xfers and not synced_flag[0]:
+                            synced_flag[0] = True
+                            not_ready = [
+                                x for _, _, x in xfers
+                                if (not x.done_event.is_set()) or (x.ready_event is not None and not x.ready_event.query())
+                            ]
+                            if not_ready:
+                                wt0 = time.perf_counter()
+                                for x in not_ready:
+                                    x.done_event.wait(timeout=10.0)
+                                    if x.ready_event is not None and not x.cancelled:
+                                        x.ready_event.synchronize()
+                                wait_box[0] = time.perf_counter() - wt0
+                            for k, lid, _ in xfers:
+                                pl = engine.l3.acquire_ready(lid, wait_timeout_s=10.0)
+                                if pl is not None:
+                                    bank_ref.merge_ref_bundle(k, pl)
+                                    for s_idx, layer_dict in pl.get("steps", {}).items():
+                                        for l_idx, val in layer_dict.items():
+                                            res_bank[(int(s_idx), int(l_idx), int(k))] = val
+                                else:
+                                    step_plans[k].reuse_steps = ()
+
+                    with c1_lock:
+                        c1_ref = c1_cache
+                    res = run_flux2_request(
+                        pipe,
+                        images=imgs,
+                        image_hashes=hashes,
+                        prompt=task.prompt,
+                        height=task.height,
+                        width=task.width,
+                        num_inference_steps=4,
+                        seed=seed + task.round_idx,
+                        use_c1_cache=True,
+                        c1_cache=c1_ref,
+                        plans=plans,
+                        supply_mode="resident" if admitted else "native",
+                        cross_bank=cross_bank_gpu if admitted else None,
+                        capture_steps=reuse_steps if missing_refs else None,
+                        capture_dtype=payload_dtype,
+                        capture_target_refs=missing_refs,
+                        pre_step_hook=_pre_step if admitted else None,
+                    )
+                    req_blocking_h2d_s = wait_box[0] if xfers else 0.0
+                    done_xfers = [x for _, _, x in xfers if not x.cancelled and x.end_ts > x.start_ts]
+                    req_h2d_s = _merged_interval_duration([(x.start_ts, x.end_ts) for x in done_xfers])
+                    done_b = sum(x.nbytes for x in done_xfers)
+                    if done_b > 0 and req_h2d_s > 0:
+                        engine.observe_bw(done_b, req_h2d_s)
+                    for _, lid, _ in xfers:
+                        engine.l3.release_reader(lid)
+                cap_bank_out = res.pop("capture_bank", None)
+                cross_bank_gpu.clear()
+
+            # OFFLOADED OUTSIDE gpu_compute_lock: commit newly captured Late23 bundles into L1+L2
+            if cap_bank_out is not None:
+                for k in missing_refs:
+                    bundle = cap_bank_out.extract_ref_bundle(k, steps=reuse_steps)
+                    nb = int(bundle["nbytes"])
+                    if nb > 0:
+                        with stats_lock:
+                            per_ref_bytes_samples.append(nb)
+                        engine.l1.put(
+                            keys[k],
+                            bundle,
+                            nbytes=nb,
+                            role=task.refs[k].role,
+                            expected_remaining_uses=task.refs[k].expected_remaining_uses,
+                            compute_saved_ms=per_ref_compute_saved_ms,
+                        )
+                        engine.l2.stage(keys[k], bundle, nbytes=nb)
+                cap_bank_out.clear()
+
+            if collect_images and task.session_id == "worker_A" and task.round_idx >= 1:
+                with records_lock:
+                    collected_images[task.round_idx] = res["image"]
+
+            with stats_lock:
+                total_h2d_s += req_h2d_s
+                total_blocking_h2d_s += req_blocking_h2d_s
+            with records_lock:
+                request_records.append(
+                    {
+                        "session_id": task.session_id,
+                        "round_idx": task.round_idx,
+                        "latency_s": time.perf_counter() - req_t0,
+                        "admitted_refs": len(admitted),
+                        "fallback_refs": len(fallback),
+                        "h2d_s": req_h2d_s,
+                        "blocking_h2d_s": req_blocking_h2d_s,
+                    }
+                )
+
+    t_wall0 = time.perf_counter()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for f in [pool.submit(_run_worker, sess) for sess in sessions]:
+                f.result()
+        total_wall_s = time.perf_counter() - t_wall0
+        lats = [r["latency_s"] for r in request_records]
+        l1_stats = engine.l1.stats()
+        overlap_eff = (
+            0.0
+            if policy_name == "Sync_Blocking_H2D"
+            else (min(1.0, max(0.0, (total_h2d_s - total_blocking_h2d_s) / total_h2d_s)) if total_h2d_s > 0 else 0.0)
+        )
+        peak_vram_mib = float(torch.cuda.max_memory_allocated(device) / (1024.0**2)) if torch.cuda.is_available() else 0.0
+        bytes_per_ref = int(round(statistics.mean(per_ref_bytes_samples))) if per_ref_bytes_samples else 0
+    finally:
+        del engine
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+
+    out: dict[str, Any] = {
+        "policy": policy_name,
+        "payload_dtype": payload_dtype,
+        "bw_cap_gbps": bw_cap_gbps,
+        "effective_bw_label": f"{bw_cap_gbps:.1f} GB/s" if bw_cap_gbps is not None else f"unthrottled ({unthrottled_bw_gbps:.2f} GB/s)",
+        "total_requests": len(request_records),
+        "total_wall_s": total_wall_s,
+        "throughput_req_s": len(request_records) / max(1e-9, total_wall_s),
+        "mean_latency_s": float(statistics.mean(lats)),
+        "p50_latency_s": _percentile(lats, 0.50),
+        "p95_latency_s": _percentile(lats, 0.95),
+        "total_h2d_s": total_h2d_s,
+        "total_blocking_h2d_s": total_blocking_h2d_s,
+        "h2d_overlap_efficiency": overlap_eff,
+        "total_bytes_per_ref": bytes_per_ref,
+        "host_ram_hit_rate": l1_stats["hit_rate"],
+        "eligible_cache_refs": eligible_cache_refs,
+        "admitted_refs_total": admitted_refs_total,
+        "fallback_refs": fallback_refs,
+        "fallback_rate": (fallback_refs / eligible_cache_refs) if eligible_cache_refs > 0 else 0.0,
+        "peak_vram_mib": peak_vram_mib,
+    }
+    if collect_images:
+        out["_collected_images"] = collected_images
+    return out

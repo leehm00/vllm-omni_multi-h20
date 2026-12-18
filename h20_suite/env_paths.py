@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline H20 path discovery, input SHA-256 preflight, GPU UUID lease, and zero-offload verification."""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ASSETS_ROOT = REPO_ROOT / "assets"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _first_existing_dir(candidates: list[str | Path | None], *, marker_files: tuple[str, ...] = ()) -> Path | None:
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(str(item)).expanduser()
+        if not p.is_dir():
+            continue
+        if marker_files and not any((p / m).exists() for m in marker_files):
+            continue
+        return p.resolve()
+    return None
+
+
+def _first_existing_file(candidates: list[str | Path | None]) -> Path | None:
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(str(item)).expanduser()
+        if p.is_file():
+            return p.resolve()
+    return None
+
+
+def find_qwen_model(override: str | Path | None = None) -> Path | None:
+    """Locate multi-reference Qwen-Image-Edit-2509 / 2511 without silently falling back to single-ref."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_QWEN_MODEL"),
+        "/data7/homie/models/Qwen-Image-Edit-2509",
+        "/data7/homie/models/Qwen/Qwen-Image-Edit-2509",
+        "/data7/homie/models/Qwen-Image-Edit-2511",
+        "/data7/homie/models/Qwen/Qwen-Image-Edit-2511",
+        "/data7/homie/models/Qwen--Qwen-Image-Edit-2509",
+        "/data7/homie/models/Qwen--Qwen-Image-Edit-2511",
+        "/mnt/sdb/homie/models/Qwen/Qwen-Image-Edit-2509",
+        "/mnt/sda1/models/Qwen-Image-Edit-2509",
+        "/mnt/sda1/models/Qwen/Qwen-Image-Edit-2509",
+    ]
+    for pattern in (
+        "/data7/homie/models/*Qwen-Image-Edit-25*",
+        "/data7/homie/models/*/*Qwen-Image-Edit-25*",
+        "/data7/homie/.cache/huggingface/hub/models--*Qwen-Image-Edit-25*/snapshots/*",
+        "/data7/homie/.cache/modelscope/hub/*/*Qwen-Image-Edit-25*",
+        "/home/hongmin/.cache/huggingface/hub/models--*Qwen-Image-Edit-25*/snapshots/*",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    return _first_existing_dir(candidates, marker_files=("model_index.json", "config.json"))
+
+
+def find_flux2_model(override: str | Path | None = None) -> Path | None:
+    """Locate FLUX.2-klein-4B if present on the machine."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_FLUX2_MODEL"),
+        "/data7/homie/models/FLUX.2-klein-4B",
+        "/data7/homie/models/black-forest-labs/FLUX.2-klein-4B",
+        "/data7/homie/models/black-forest-labs--FLUX.2-klein-4B",
+        "/mnt/sdb/homie/models/FLUX.2-klein-4B",
+        "/mnt/sda1/models/FLUX.2-klein-4B",
+    ]
+    for pattern in (
+        "/data7/homie/models/*FLUX.2*klein*",
+        "/data7/homie/models/*/*FLUX.2*klein*",
+        "/data7/homie/models/*flux2*klein*",
+        "/data7/homie/models/*/*flux2*klein*",
+        "/data7/homie/.cache/huggingface/hub/models--*FLUX.2*klein*/snapshots/*",
+        "/data7/homie/.cache/modelscope/hub/*/*FLUX.2*klein*",
+        "/home/hongmin/.cache/huggingface/hub/models--*FLUX.2*klein*/snapshots/*",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    return _first_existing_dir(candidates, marker_files=("model_index.json", "config.json"))
+
+
+def find_clip_model(override: str | Path | None = None) -> Path | None:
+    """Locate offline openai/clip-vit-base-patch32 directory."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_CLIP_MODEL"),
+        "/data7/homie/models/clip-vit-base-patch32",
+        "/data7/homie/models/openai/clip-vit-base-patch32",
+        "/data7/homie/models/openai--clip-vit-base-patch32",
+        "/mnt/sdb/homie/models/clip-vit-base-patch32",
+        "/mnt/sda1/lys/metric_cache/clip-vit-base-patch32",
+        "/mnt/sda1/models/clip-vit-base-patch32",
+    ]
+    for pattern in (
+        "/data7/homie/models/*clip*",
+        "/data7/homie/models/*/*clip*",
+        "/data7/homie/.cache/modelscope/hub/*/*clip*",
+        "/data7/homie/.cache/huggingface/hub/models--openai--clip-vit-base-patch32/snapshots/*",
+        "/home/hongmin/.cache/huggingface/hub/models--openai--clip-vit-base-patch32/snapshots/*",
+        str(Path.home() / ".cache/huggingface/hub/models--openai--clip-vit-base-patch32/snapshots/*"),
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    return _first_existing_dir(candidates, marker_files=("config.json",))
+
+
+def find_lpips_alexnet_weights() -> Path | None:
+    """Locate offline AlexNet weights used by LPIPS so torchvision never attempts network access."""
+    candidates: list[str | Path | None] = [
+        os.environ.get("MULTIH20_ALEXNET_PTH"),
+        "/data7/homie/.cache/torch/hub/checkpoints/alexnet-owt-7be5be79.pth",
+        "/data7/homie/models/alexnet-owt-7be5be79.pth",
+        "/home/hongmin/.cache/torch/hub/checkpoints/alexnet-owt-7be5be79.pth",
+        Path.home() / ".cache/torch/hub/checkpoints/alexnet-owt-7be5be79.pth",
+    ]
+    return _first_existing_file(candidates)
+
+
+def default_results_root(override: str | Path | None = None) -> Path:
+    """Choose default output directory (/data7/homie/data/vllm-omni-multi-h20 on H20, else ./results)."""
+    if override:
+        return Path(override).expanduser().resolve()
+    env_root = os.environ.get("MULTIH20_RESULTS_ROOT")
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    h20_base = Path("/data7/homie/data")
+    if h20_base.is_dir() and os.access(h20_base, os.W_OK):
+        return (h20_base / "vllm-omni-multi-h20").resolve()
+    return (REPO_ROOT / "results").resolve()
+
+
+def discover_environment(
+    *,
+    qwen_override: str | Path | None = None,
+    flux2_override: str | Path | None = None,
+    clip_override: str | Path | None = None,
+    out_override: str | Path | None = None,
+) -> dict[str, Any]:
+    qwen = find_qwen_model(qwen_override)
+    flux2 = find_flux2_model(flux2_override)
+    clip = find_clip_model(clip_override)
+    alexnet = find_lpips_alexnet_weights()
+    out_root = default_results_root(out_override)
+    return {
+        "repo_root": str(REPO_ROOT),
+        "assets_root": str(ASSETS_ROOT),
+        "results_root": str(out_root),
+        "qwen_model": str(qwen) if qwen is not None else None,
+        "flux2_model": str(flux2) if flux2 is not None else None,
+        "clip_model": str(clip) if clip is not None else None,
+        "lpips_alexnet_weights": str(alexnet) if alexnet is not None else None,
+    }
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_assets(assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
+    """Verify every PNG registered in multiref_dev6, waterfall_k1_4, and multiref_holdout12 matches SHA-256."""
+    checked = 0
+    details: dict[str, Any] = {}
+
+    for bundle_name in ("multiref_dev6", "multiref_holdout12"):
+        root = assets_root / bundle_name
+        reg = json.loads((root / "REGISTRATION.json").read_text(encoding="utf-8"))
+        n_files = 0
+        for case in reg["cases"]:
+            for rec in case["images"]:
+                img_path = root / rec["path"]
+                if not img_path.is_file():
+                    raise FileNotFoundError(f"Missing {bundle_name} asset: {img_path}")
+                digest = _file_sha256(img_path)
+                if digest != rec["sha256"]:
+                    raise ValueError(f"SHA256 mismatch for {img_path}: {digest} != {rec['sha256']}")
+                checked += 1
+                n_files += 1
+        details[bundle_name] = {"cases": len(reg["cases"]), "files_verified": n_files}
+
+    wf_root = assets_root / "waterfall_k1_4"
+    wf_reg = json.loads((wf_root / "REGISTRATION.json").read_text(encoding="utf-8"))
+    wf_files = 0
+
+    def _verify_variants(node: dict[str, Any]) -> None:
+        nonlocal checked, wf_files
+        for res_key in ("512", "1024"):
+            var = node["variants"][res_key]
+            img_path = wf_root / var["path"]
+            if not img_path.is_file():
+                raise FileNotFoundError(f"Missing waterfall asset: {img_path}")
+            digest = _file_sha256(img_path)
+            if digest != var["sha256"]:
+                raise ValueError(f"SHA256 mismatch for {img_path}: {digest} != {var['sha256']}")
+            checked += 1
+            wf_files += 1
+
+    for case in wf_reg["cases"]:
+        for rec in case["images"]:
+            _verify_variants(rec)
+    for sp in wf_reg.get("swap_pairs", []):
+        for key in ("A", "B", "C", "A_prime", "B_prime", "C_prime"):
+            if key in sp:
+                _verify_variants(sp[key])
+    details["waterfall_k1_4"] = {
+        "cases": len(wf_reg["cases"]),
+        "swap_pairs": len(wf_reg.get("swap_pairs", [])),
+        "files_verified": wf_files,
+    }
+    return {"verified_files": checked, "bundles": details}
+
+
+def nvidia_smi_query(gpu_idx: int) -> dict[str, Any]:
+    out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "-i",
+            str(gpu_idx),
+            "--query-gpu=name,uuid,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+    ).strip()
+    name, uuid_str, used_str, total_str = [x.strip() for x in out.split(",")]
+    return {
+        "gpu_index": int(gpu_idx),
+        "name": name,
+        "uuid": uuid_str,
+        "memory_used_mib": int(used_str),
+        "memory_total_mib": int(total_str),
+    }
+
+
+def list_gpus() -> list[dict[str, Any]]:
+    out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,name,uuid,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+    ).strip()
+    gpus: list[dict[str, Any]] = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        idx_s, name, uuid_s, used_s, tot_s = [x.strip() for x in line.split(",")]
+        gpus.append(
+            {
+                "index": int(idx_s),
+                "name": name,
+                "uuid": uuid_s,
+                "memory_used_mib": int(used_s),
+                "memory_total_mib": int(tot_s),
+            }
+        )
+    return gpus
+
+
+def select_idle_gpus(
+    requested: str | None = None,
+    *,
+    max_used_mib: int = 1024,
+    gpus_inventory: list[dict[str, Any]] | None = None,
+    env: dict[str, str] | None = None,
+) -> list[int]:
+    """Select idle physical GPU indices, honoring explicit indices/UUIDs or CUDA_VISIBLE_DEVICES."""
+    inv = gpus_inventory if gpus_inventory is not None else list_gpus()
+    by_idx = {int(g["index"]): g for g in inv}
+    by_uuid = {str(g["uuid"]): int(g["index"]) for g in inv}
+    environ = env if env is not None else dict(os.environ)
+
+    def _resolve_tokens(raw: str) -> list[int]:
+        out: list[int] = []
+        for tok in raw.replace(",", " ").split():
+            tok = tok.strip()
+            if not tok:
+                continue
+            if tok.isdecimal():
+                idx = int(tok)
+                if idx not in by_idx:
+                    raise ValueError(f"Requested GPU index {idx} not found in inventory {sorted(by_idx)}")
+                if idx not in out:
+                    out.append(idx)
+            elif tok.startswith("GPU-"):
+                matches = [u for u in by_uuid if u.startswith(tok)]
+                if len(matches) != 1:
+                    raise ValueError(f"Ambiguous or missing GPU UUID token {tok!r}")
+                idx = by_uuid[matches[0]]
+                if idx not in out:
+                    out.append(idx)
+            else:
+                raise ValueError(f"Unsupported GPU selector token {tok!r}")
+        return out
+
+    req_str = (requested or "").strip()
+    if req_str and req_str.lower() != "auto":
+        candidates = _resolve_tokens(req_str)
+    else:
+        visible = environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if visible:
+            if visible.lower() in ("none", "nodevfiles", "-1"):
+                return []
+            candidates = _resolve_tokens(visible)
+        else:
+            candidates = sorted(by_idx)
+
+    return [idx for idx in candidates if int(by_idx[idx]["memory_used_mib"]) < int(max_used_mib)]
+
+
+class GpuLease:
+    """Exclusive physical GPU lock + idle VRAM check + DEVICE.json / RESOURCE_RELEASE.json writer."""
+
+    def __init__(
+        self,
+        gpu_idx: int,
+        out_dir: Path,
+        *,
+        max_used_mib: int = 1024,
+        strict_cuda_visible: bool = True,
+    ) -> None:
+        self.gpu_idx = int(gpu_idx)
+        self.out_dir = Path(out_dir)
+        self.max_used_mib = int(max_used_mib)
+        self.strict_cuda_visible = bool(strict_cuda_visible)
+        self.host = os.uname().nodename
+        self.info_before: dict[str, Any] = {}
+        self.fd: int | None = None
+        self.started_at = utc_now()
+        self.torch_device = "cuda:0"
+
+    def __enter__(self) -> GpuLease:
+        info = nvidia_smi_query(self.gpu_idx)
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if self.strict_cuda_visible:
+            if visible not in (str(self.gpu_idx), str(info["uuid"])):
+                raise RuntimeError(
+                    f"CUDA_VISIBLE_DEVICES={visible!r} must equal physical gpu_idx={self.gpu_idx} "
+                    f"or uuid={info['uuid']} before torch load"
+                )
+            self.torch_device = "cuda:0"
+        elif visible:
+            parts = [p.strip() for p in visible.split(",") if p.strip()]
+            if str(self.gpu_idx) in parts:
+                self.torch_device = f"cuda:{parts.index(str(self.gpu_idx))}"
+            elif str(info["uuid"]) in parts:
+                self.torch_device = f"cuda:{parts.index(str(info['uuid']))}"
+            else:
+                self.torch_device = "cuda:0"
+        else:
+            self.torch_device = f"cuda:{self.gpu_idx}"
+
+        if info["memory_used_mib"] >= self.max_used_mib:
+            raise RuntimeError(
+                f"GPU {self.host}:{self.gpu_idx} ({info['name']}) busy: "
+                f"{info['memory_used_mib']} MiB >= {self.max_used_mib} MiB"
+            )
+
+        tmp_dir = Path(os.environ.get("TMPDIR", "/tmp"))
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = str(tmp_dir / f"multiref-h20-{os.getuid()}-gpu{self.gpu_idx}.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise RuntimeError(f"Could not acquire non-blocking GPU lock {lock_path}") from exc
+        self.fd = fd
+        self.info_before = info
+
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        device_payload = {
+            "host": self.host,
+            **info,
+            "cuda_visible_devices": visible,
+            "torch_device": self.torch_device,
+            "started_at": self.started_at,
+        }
+        (self.out_dir / "DEVICE.json").write_text(json.dumps(device_payload, indent=2) + "\n", encoding="utf-8")
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        info_after: dict[str, Any] = {}
+        try:
+            info_after = nvidia_smi_query(self.gpu_idx)
+        except Exception:
+            pass
+        release = {
+            "host": self.host,
+            "gpu_index": self.gpu_idx,
+            "gpu_name": self.info_before.get("name"),
+            "gpu_uuid": self.info_before.get("uuid"),
+            "started_at": self.started_at,
+            "released_at": utc_now(),
+            "memory_used_mib_before": self.info_before.get("memory_used_mib"),
+            "memory_used_mib_after": info_after.get("memory_used_mib"),
+            "status": "error" if exc_type is not None else "released_cleanly",
+            "error": None if exc_type is None else repr(exc_val),
+        }
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        (self.out_dir / "RESOURCE_RELEASE.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+
+
+def verify_zero_offload(pipe: Any, components: tuple[str, ...] = ("vae", "text_encoder", "transformer")) -> dict[str, Any]:
+    """Assert zero Accelerate CPU offload hooks and 100% CUDA-resident weights."""
+    all_hooks = getattr(pipe, "_all_hooks", None)
+    if all_hooks:
+        raise RuntimeError(f"Expected zero Accelerate offload hooks, found pipe._all_hooks={all_hooks}")
+
+    comp_info: dict[str, dict[str, Any]] = {}
+    for name in components:
+        mod = getattr(pipe, name, None)
+        if mod is None:
+            continue
+        hf_hooks = [sub_name or name for sub_name, sub_mod in mod.named_modules() if hasattr(sub_mod, "_hf_hook")]
+        if hf_hooks:
+            raise RuntimeError(f"Component {name} has Accelerate _hf_hook on: {hf_hooks[:5]}")
+        total_params = 0
+        non_cuda = 0
+        for p in mod.parameters():
+            total_params += 1
+            if p.device.type != "cuda":
+                non_cuda += 1
+        if non_cuda > 0:
+            raise RuntimeError(f"Component {name} has {non_cuda}/{total_params} non-CUDA parameters")
+        comp_info[name] = {"param_tensors": total_params, "non_cuda_params": non_cuda, "hf_hooks": 0}
+    return {"zero_offload_verified": True, "components": comp_info}

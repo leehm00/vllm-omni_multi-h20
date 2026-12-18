@@ -1,0 +1,1905 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Zero-offload Qwen-Image-Edit-2509 runtime: C1+C2-ViT zero-drift frontend, Pre-RoPE capture/reuse, 3-tier async INT8 Triton supply."""
+
+from __future__ import annotations
+
+import contextlib
+import gc
+import hashlib
+import math
+import time
+import types
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from diffusers import QwenImageEditPlusPipeline
+from diffusers.models.transformers import transformer_qwenimage as native
+from PIL import Image
+
+from .env_paths import verify_zero_offload
+from .fused_int8_rope import (
+    BoundedPinnedRingBuffer,
+    LastReaderSlotPool,
+    PreRopeInt8KV,
+    apply_rope_pytorch_ref,
+    copy_int8_kv_to_host_async,
+    copy_tensor_to_host_async,
+    encode_pre_rope_grouped_int8,
+    freqs_cis_to_cos_sin,
+    triton_available,
+    triton_bf16_rope_k_and_v_scatter,
+    triton_int8_dequant_rope_k_and_v_scatter,
+)
+from .metrics import rgb_sha256
+
+Action = Literal["fresh", "within", "cross"]
+SupplyMode = Literal["native", "resident", "sync_h2d_bf16", "async_h2d_bf16", "async_h2d_int8"]
+
+TOTAL_STEPS = 28
+BRANCHES = 2
+
+
+# ---------------------------------------------------------------------------
+# Pipeline Loader (Strict Zero-Weight-Offload)
+# ---------------------------------------------------------------------------
+
+
+def load_qwen_pipeline(model_path: str, *, device: str = "cuda:0") -> tuple[QwenImageEditPlusPipeline, dict[str, Any]]:
+    """Load Qwen-Image-Edit-2509/2511 100% resident on CUDA with zero Accelerate offload hooks."""
+    t0 = time.perf_counter()
+    dev = torch.device(device)
+    torch.cuda.init()
+    torch.cuda.set_device(dev)
+    torch.cuda.reset_peak_memory_stats(dev)
+    pipe = QwenImageEditPlusPipeline.from_pretrained(
+        str(model_path),
+        torch_dtype=torch.bfloat16,
+        local_files_only=True,
+    )
+    pipe.to(dev)
+    torch.cuda.synchronize(dev)
+    load_s = time.perf_counter() - t0
+    offload = verify_zero_offload(pipe)
+    static_mib = float(torch.cuda.memory_allocated(dev) / (1024.0**2))
+    return pipe, {
+        "model_path": str(model_path),
+        "device": str(dev),
+        "load_s": load_s,
+        "static_alloc_mib": static_mib,
+        **offload,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Zero-Drift C1 (VAE Latent) + C2-ViT (Per-Image Vision Transformer) Cache
+# ---------------------------------------------------------------------------
+
+
+def _calculate_dimensions(target_area: int, ratio: float) -> tuple[int, int]:
+    width = (target_area * ratio) ** 0.5
+    height = width / ratio
+    width = max(32, round(width / 32) * 32)
+    height = max(32, round(height / 32) * 32)
+    return int(width), int(height)
+
+
+def _tensor_blake2b(t: torch.Tensor) -> str:
+    arr = t.detach().cpu().contiguous().view(torch.uint8).numpy()
+    return hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest()
+
+
+class QwenZeroDriftFrontendCache:
+    """Architecture-aware lossless frontend cache: C1 VAE latents + per-image C2-ViT embeddings (LM stays full BF16)."""
+
+    def __init__(self, *, store_on_device: str | torch.device | None = None) -> None:
+        self.store_on_device = torch.device(store_on_device) if store_on_device is not None else None
+        self._c1: dict[tuple[str, int], torch.Tensor] = {}
+        self._vit: dict[tuple[str, tuple[int, int, int]], torch.Tensor] = {}
+        self.c1_hits = 0
+        self.c1_misses = 0
+        self.vit_hits = 0
+        self.vit_misses = 0
+
+    def reset_stats(self) -> None:
+        self.c1_hits = 0
+        self.c1_misses = 0
+        self.vit_hits = 0
+        self.vit_misses = 0
+
+    def get_c1(self, ref_sha256: str, vae_area: int) -> torch.Tensor | None:
+        val = self._c1.get((str(ref_sha256), int(vae_area)))
+        if val is None:
+            self.c1_misses += 1
+        else:
+            self.c1_hits += 1
+        return val
+
+    def put_c1(self, ref_sha256: str, vae_area: int, packed_latent: torch.Tensor) -> None:
+        t = packed_latent.detach().contiguous()
+        if self.store_on_device is not None:
+            t = t.to(device=self.store_on_device)
+        else:
+            t = t.to(device="cpu")
+        self._c1[(str(ref_sha256), int(vae_area))] = t
+
+    def get_vit(self, image_key: str, thw: tuple[int, int, int]) -> torch.Tensor | None:
+        val = self._vit.get((str(image_key), thw))
+        if val is None:
+            self.vit_misses += 1
+        else:
+            self.vit_hits += 1
+        return val
+
+    def put_vit(self, image_key: str, thw: tuple[int, int, int], embeds: torch.Tensor) -> None:
+        t = embeds.detach().contiguous()
+        if self.store_on_device is not None:
+            t = t.to(device=self.store_on_device)
+        else:
+            t = t.to(device="cpu")
+        self._vit[(str(image_key), thw)] = t
+
+    def stats(self) -> dict[str, Any]:
+        c1_tot = self.c1_hits + self.c1_misses
+        vit_tot = self.vit_hits + self.vit_misses
+        return {
+            "c1_entries": len(self._c1),
+            "c1_hits": self.c1_hits,
+            "c1_misses": self.c1_misses,
+            "c1_hit_rate": self.c1_hits / c1_tot if c1_tot else 0.0,
+            "vit_entries": len(self._vit),
+            "vit_hits": self.vit_hits,
+            "vit_misses": self.vit_misses,
+            "vit_hit_rate": self.vit_hits / vit_tot if vit_tot else 0.0,
+        }
+
+
+@contextlib.contextmanager
+def install_vit_cache_hook(
+    visual_module: Any,
+    cache: QwenZeroDriftFrontendCache | None,
+    *,
+    active_image_hashes: list[str] | None = None,
+    populate: bool = True,
+    timer_callback: Callable[[float, float], None] | None = None,
+):
+    """Wrap Qwen2.5-VL ``visual`` module to cache per-image ViT embeddings without changing LM forward."""
+    if cache is None and timer_callback is None:
+        yield
+        return
+
+    orig_forward = visual_module.forward
+
+    def cached_visual_forward(hidden_states: torch.Tensor, grid_thw: torch.Tensor | None = None, **kwargs: Any):
+        t0 = time.perf_counter()
+        dev = hidden_states.device
+        ev0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+        if ev0 is not None:
+            torch.cuda.synchronize(dev)
+            ev0.record()
+
+        if cache is None or grid_thw is None:
+            out = orig_forward(hidden_states, grid_thw=grid_thw, **kwargs)
+        else:
+            counts = (grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).tolist()
+            n_imgs = len(counts)
+            use_explicit = active_image_hashes is not None and len(active_image_hashes) == n_imgs
+            out_parts: list[torch.Tensor] = []
+            cursor = 0
+            for idx, cnt in enumerate(counts):
+                cnt_int = int(cnt)
+                hs_i = hidden_states[cursor : cursor + cnt_int]
+                cursor += cnt_int
+                thw_i = grid_thw[idx : idx + 1]
+                thw_key = (int(thw_i[0, 0].item()), int(thw_i[0, 1].item()), int(thw_i[0, 2].item()))
+                img_key = active_image_hashes[idx] if use_explicit else _tensor_blake2b(hs_i)  # type: ignore[index]
+                hit = cache.get_vit(img_key, thw_key)
+                if hit is not None:
+                    out_parts.append(hit.to(device=dev, dtype=hidden_states.dtype, non_blocking=True))
+                else:
+                    raw = orig_forward(hs_i, grid_thw=thw_i, **kwargs)
+                    emb = raw if isinstance(raw, torch.Tensor) else (raw[0] if isinstance(raw, (tuple, list)) else raw.last_hidden_state)
+                    if populate:
+                        cache.put_vit(img_key, thw_key, emb)
+                    out_parts.append(emb)
+            out = torch.cat(out_parts, dim=0)
+
+        cuda_s = 0.0
+        if ev0 is not None:
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev1.record()
+            torch.cuda.synchronize(dev)
+            cuda_s = float(ev0.elapsed_time(ev1)) / 1000.0
+        wall_s = time.perf_counter() - t0
+        if timer_callback is not None:
+            timer_callback(wall_s, cuda_s)
+        return out
+
+    visual_module.forward = cached_visual_forward
+    try:
+        yield
+    finally:
+        visual_module.forward = orig_forward
+
+
+# ---------------------------------------------------------------------------
+# Schedules & MAC Accounting
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ArmSchedule:
+    """Explicit per-(step, branch, ref_k) routing table with optional per-layer recompute & retirement."""
+
+    name: str
+    steps: int
+    branches: int
+    n_refs: int
+    actions: tuple[tuple[tuple[Action, ...], ...], ...]
+    origins: tuple[tuple[tuple[int | None, ...], ...], ...]
+    bank_source: str = "same_asset"  # "none" | "same_asset" | "wrong_img"
+    recompute_layers: frozenset[int] = frozenset()
+    retire_steps_by_ref: tuple[tuple[int, int], ...] = ()
+
+    def retired_refs_for_call(self, call: int) -> frozenset[int]:
+        if not self.retire_steps_by_ref:
+            return frozenset()
+        step = call // self.branches
+        return frozenset(k for k, rstep in self.retire_steps_by_ref if step >= int(rstep))
+
+    def active_kv_refs_for_call(self, call: int) -> tuple[int, ...]:
+        retired = self.retired_refs_for_call(call)
+        return tuple(k for k in range(self.n_refs) if k not in retired)
+
+    def fresh_refs_for_call(self, call: int, layer_idx: int | None = None) -> tuple[int, ...]:
+        step = call // self.branches
+        branch = call % self.branches
+        retired = self.retired_refs_for_call(call)
+        if layer_idx is not None and int(layer_idx) in self.recompute_layers:
+            return tuple(k for k in range(self.n_refs) if k not in retired)
+        return tuple(k for k in range(self.n_refs) if k not in retired and self.actions[step][branch][k] == "fresh")
+
+    def cached_refs_for_call(self, call: int, layer_idx: int | None = None) -> tuple[tuple[int, Action, int], ...]:
+        step = call // self.branches
+        branch = call % self.branches
+        retired = self.retired_refs_for_call(call)
+        if layer_idx is not None and int(layer_idx) in self.recompute_layers:
+            return ()
+        out: list[tuple[int, Action, int]] = []
+        for k in range(self.n_refs):
+            if k in retired:
+                continue
+            act = self.actions[step][branch][k]
+            if act != "fresh":
+                orig_step = self.origins[step][branch][k]
+                assert orig_step is not None
+                out.append((k, act, orig_step * self.branches + branch))
+        return tuple(out)
+
+    def within_capture_refs_for_call(self, call: int) -> tuple[int, ...]:
+        step = call // self.branches
+        branch = call % self.branches
+        needed: list[int] = []
+        for k in range(self.n_refs):
+            if self.actions[step][branch][k] != "fresh":
+                continue
+            if any(
+                self.actions[s][branch][k] == "within" and self.origins[s][branch][k] == step
+                for s in range(step + 1, self.steps)
+            ):
+                needed.append(k)
+        return tuple(needed)
+
+    def cross_calls_needed(self) -> tuple[int, ...]:
+        calls: set[int] = set()
+        retired_map = dict(self.retire_steps_by_ref)
+        for s in range(self.steps):
+            for b in range(self.branches):
+                for k in range(self.n_refs):
+                    if k in retired_map and s >= retired_map[k]:
+                        continue
+                    if self.actions[s][b][k] == "cross":
+                        orig = self.origins[s][b][k]
+                        assert orig is not None
+                        calls.add(orig * self.branches + b)
+        return tuple(sorted(calls))
+
+
+def build_qwen_schedule(
+    arm_name: str,
+    n_refs: int,
+    *,
+    steps: int = TOTAL_STEPS,
+    branches: int = BRANCHES,
+    retire_steps_by_ref: dict[int, int] | None = None,
+) -> ArmSchedule:
+    if n_refs < 2:
+        raise ValueError(f"Expected multi-ref n_refs >= 2, got {n_refs}")
+    actions: list[list[list[Action]]] = [
+        [["fresh" for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)
+    ]
+    origins: list[list[list[int | None]]] = [
+        [[None for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)
+    ]
+    bank_source = "same_asset"
+
+    if arm_name == "Native":
+        bank_source = "none"
+    elif arm_name in ("Within-R3", "Within-R1", "Within-Late50"):
+        bank_source = "none"
+        if arm_name == "Within-R3":
+            warmup, refresh = 8, {8, 15, 22}
+        elif arm_name == "Within-R1":
+            warmup, refresh = 8, {8}
+        else:  # Within-Late50: dense 0..13, refresh 14, reuse 15..27
+            warmup, refresh = 14, {14}
+        last_refresh = {b: warmup - 1 for b in range(branches)}
+        for s in range(warmup, steps):
+            for b in range(branches):
+                if s in refresh:
+                    last_refresh[b] = s
+                else:
+                    for k in range(n_refs):
+                        actions[s][b][k] = "within"
+                        origins[s][b][k] = last_refresh[b]
+    elif arm_name in (
+        "Cross-R3",
+        "Cross-R1",
+        "Cross-SameStep-R1",
+        "Cross-SameStep-Late50",
+        "Cross-SameStep-Late25",
+        "Cross-WrongImg-R1",
+    ):
+        if arm_name == "Cross-WrongImg-R1":
+            bank_source = "wrong_img"
+        if arm_name == "Cross-R3":
+            warmup, refresh = 8, {8, 15, 22}
+        elif arm_name == "Cross-SameStep-Late50":
+            warmup, refresh = 14, {14}
+        elif arm_name == "Cross-SameStep-Late25":
+            warmup, refresh = 21, {21}
+        else:
+            warmup, refresh = 8, {8}
+        for s in range(warmup, steps):
+            if s in refresh:
+                continue
+            for b in range(branches):
+                for k in range(n_refs):
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = s
+    elif arm_name == "Cross-StaticStep8-R1":
+        for s in range(9, steps):
+            for b in range(branches):
+                for k in range(n_refs):
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = 8
+    elif arm_name == "Cross-StaticStep8-Late50":
+        for s in range(14, steps):
+            for b in range(branches):
+                for k in range(n_refs):
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = 8
+    elif arm_name == "MixedFresh-Ref0Cross-Ref1Fresh-Paired":
+        for s in range(9, steps):
+            for b in range(branches):
+                actions[s][b][0] = "cross"
+                origins[s][b][0] = s
+    elif arm_name == "MixedFresh-Ref0Cross-Ref1Fresh-Late50":
+        for s in range(14, steps):
+            for b in range(branches):
+                actions[s][b][0] = "cross"
+                origins[s][b][0] = s
+    elif arm_name == "Cross-SameStep-Late50-All":
+        for s in range(14, steps):
+            for b in range(branches):
+                for k in range(n_refs):
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = s
+    else:
+        raise ValueError(f"Unknown arm_name={arm_name!r}")
+
+    ret_tuple = tuple(sorted((int(k), int(v)) for k, v in (retire_steps_by_ref or {}).items()))
+    return ArmSchedule(
+        name=arm_name,
+        steps=steps,
+        branches=branches,
+        n_refs=n_refs,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        bank_source=bank_source,
+        retire_steps_by_ref=ret_tuple,
+    )
+
+
+def build_qwen_swap_schedule(
+    n_refs: int,
+    unchanged_refs: tuple[int, ...] | list[int],
+    recompute_layers: tuple[int, ...] | list[int] | frozenset[int],
+    *,
+    reuse_start: int = 0,
+    steps: int = TOTAL_STEPS,
+    branches: int = BRANCHES,
+    name: str = "Swap-Cross",
+) -> ArmSchedule:
+    """Build Probe C swap schedule where ``unchanged_refs`` read cross-round C3 outside ``recompute_layers``."""
+    unchanged_set = set(int(k) for k in unchanged_refs)
+    actions: list[list[list[Action]]] = [
+        [["fresh" for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)
+    ]
+    origins: list[list[list[int | None]]] = [
+        [[None for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)
+    ]
+    for s in range(reuse_start, steps):
+        for b in range(branches):
+            for k in unchanged_set:
+                if 0 <= k < n_refs:
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = s
+    return ArmSchedule(
+        name=name,
+        steps=steps,
+        branches=branches,
+        n_refs=n_refs,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        bank_source="same_asset",
+        recompute_layers=frozenset(int(x) for x in recompute_layers),
+    )
+
+
+def image_groups(img_shapes: list[list[tuple[int, int, int]]]) -> list[int]:
+    return [int(math.prod(shape)) for shape in img_shapes[0]]
+
+
+def _qwen_root_rows(name: str, n_image: int, n_text: int, time_rows: int) -> int | None:
+    if name in ("img_in", "proj_out"):
+        return n_image
+    if name == "txt_in":
+        return n_text
+    if name.startswith("time_text_embed."):
+        return time_rows
+    if name.startswith("norm_out."):
+        return 1
+    return None
+
+
+def _qwen_block_rows(name: str, n_text: int, active_img: int, time_rows: int) -> int | None:
+    if name.startswith("img_mod."):
+        return time_rows
+    if name.startswith("txt_mod."):
+        return 1
+    if name.startswith("img_mlp."):
+        return active_img
+    if name.startswith("txt_mlp.") or any(tok in name for tok in ("add_q_proj", "add_k_proj", "add_v_proj", "to_add_out")):
+        return n_text
+    if name.startswith("attn."):
+        return active_img
+    return None
+
+
+def per_ref_qwen_call_macs(
+    model: Any,
+    group_sizes: list[int],
+    fresh_refs: tuple[int, ...] | list[int],
+    n_text: int,
+    batch: int = 1,
+    active_kv_refs: tuple[int, ...] | list[int] | None = None,
+) -> dict[str, int]:
+    """Compute exact 60-layer call MACs (or helper base when per-layer breakdown is needed)."""
+    n_out = int(group_sizes[0])
+    kv_refs = tuple(range(len(group_sizes) - 1)) if active_kv_refs is None else tuple(active_kv_refs)
+    n_image_kv = n_out + sum(int(group_sizes[k + 1]) for k in kv_refs)
+    n_image_full = sum(int(x) for x in group_sizes)
+    fresh_set = set(int(k) for k in fresh_refs)
+    active_img = n_out + sum(int(group_sizes[k + 1]) for k in fresh_set)
+    time_rows = 2 if bool(getattr(model, "zero_cond_t", False)) else 1
+
+    root_linear = 0
+    block_linear = 0
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear):
+            continue
+        rows = _qwen_root_rows(name, n_image_full, int(n_text), time_rows)
+        if rows is not None:
+            root_linear += int(batch) * int(rows) * int(module.in_features) * int(module.out_features)
+            continue
+        if name.startswith("transformer_blocks."):
+            _, _, rest = name.partition(".")
+            _, _, tail = rest.partition(".")
+            brows = _qwen_block_rows(tail, int(n_text), active_img, time_rows)
+            if brows is not None:
+                block_linear += int(batch) * int(brows) * int(module.in_features) * int(module.out_features)
+                continue
+        raise ValueError(f"Unaccounted Qwen linear module: {name}")
+
+    n_blocks = len(model.transformer_blocks)
+    head_dim = int(model.config.attention_head_dim)
+    heads = int(model.inner_dim) // head_dim
+    seq_q = int(n_text) + active_img
+    seq_k = int(n_text) + n_image_kv
+    attention = int(2 * batch * n_blocks * seq_q * seq_k * heads * head_dim)
+    per_block_linear = block_linear // max(1, n_blocks)
+    per_block_attn = attention // max(1, n_blocks)
+    return {
+        "linear": int(root_linear + block_linear),
+        "attention": int(attention),
+        "total": int(root_linear + block_linear + attention),
+        "root_linear": int(root_linear),
+        "per_block_total": int(per_block_linear + per_block_attn),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pre-RoPE KV Bank (BF16 or Grouped-INT8) + CFG Velocity Tracker
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PreRopeQwenKVBank:
+    """Host-RAM (or GPU-local within_bank) Pre-RoPE K/V bank keyed by ``(call, layer, ref_k)``."""
+
+    payload_dtype: Literal["bf16", "int8"] = "int8"
+    group_size: int = 32
+    pin_memory: bool = True
+    keep_on_device: bool = False
+    group_sizes: list[int] | None = None
+    n_layers: int = 0
+    sigmas: list[float] = field(default_factory=list)
+    capture_calls: tuple[int, ...] = ()
+    entries: dict[tuple[int, int, int], Any] = field(default_factory=dict)
+    encode_seconds: float = 0.0
+    d2h_seconds: float = 0.0
+    d2h_bytes: int = 0
+
+    def put_from_device(
+        self,
+        call: int,
+        layer: int,
+        ref_k: int,
+        k_pre: torch.Tensor,
+        v_raw: torch.Tensor,
+        *,
+        copy_stream: Any = None,
+    ) -> None:
+        key = (int(call), int(layer), int(ref_k))
+        if self.keep_on_device:
+            self.entries[key] = (
+                k_pre.detach().to(torch.bfloat16).contiguous(),
+                v_raw.detach().to(torch.bfloat16).contiguous(),
+            )
+            return
+        if self.payload_dtype == "int8":
+            t0 = time.perf_counter()
+            packed = encode_pre_rope_grouped_int8(
+                k_pre.detach().to(torch.bfloat16),
+                v_raw.detach().to(torch.bfloat16),
+                layout="qwen",
+                group_size=self.group_size,
+                scale_dtype=torch.float16,
+            )
+            self.encode_seconds += time.perf_counter() - t0
+            t1 = time.perf_counter()
+            cpu_packed = copy_int8_kv_to_host_async(packed, copy_stream=copy_stream, pin_memory=self.pin_memory)
+            self.d2h_seconds += time.perf_counter() - t1
+            self.d2h_bytes += cpu_packed.compressed_bytes
+            self.entries[key] = cpu_packed
+        else:
+            t1 = time.perf_counter()
+            k_b = k_pre.detach().to(torch.bfloat16).contiguous()
+            v_b = v_raw.detach().to(torch.bfloat16).contiguous()
+            pair = (
+                copy_tensor_to_host_async(k_b, copy_stream=copy_stream, pin_memory=self.pin_memory),
+                copy_tensor_to_host_async(v_b, copy_stream=copy_stream, pin_memory=self.pin_memory),
+            )
+            self.d2h_seconds += time.perf_counter() - t1
+            self.d2h_bytes += int(k_b.numel() * 2 + v_b.numel() * 2)
+            self.entries[key] = pair
+
+    def finalize_stream(self, copy_stream: Any) -> None:
+        """Synchronize pending async D2H transfers and add host wait time."""
+        if copy_stream is not None:
+            t0 = time.perf_counter()
+            copy_stream.synchronize()
+            self.d2h_seconds += time.perf_counter() - t0
+
+    def to_int8_copy(self, *, group_size: int = 32) -> PreRopeQwenKVBank:
+        """Convert a BF16 CPU bank to Pre-RoPE Grouped-INT8 CPU bank without rerunning the source round."""
+        if self.payload_dtype == "int8":
+            return self
+        out = PreRopeQwenKVBank(
+            payload_dtype="int8",
+            group_size=group_size,
+            group_sizes=list(self.group_sizes) if self.group_sizes is not None else None,
+            n_layers=self.n_layers,
+            sigmas=list(self.sigmas),
+            capture_calls=self.capture_calls,
+        )
+        t0 = time.perf_counter()
+        for key, (k_cpu, v_cpu) in self.entries.items():
+            packed = encode_pre_rope_grouped_int8(
+                k_cpu, v_cpu, layout="qwen", group_size=group_size, scale_dtype=torch.float16
+            )
+            out.entries[key] = packed
+            out.d2h_bytes += packed.compressed_bytes
+        out.encode_seconds = time.perf_counter() - t0
+        return out
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for val in self.entries.values():
+            if isinstance(val, PreRopeInt8KV):
+                total += val.compressed_bytes
+            else:
+                k, v = val
+                total += int(k.numel() * k.element_size() + v.numel() * v.element_size())
+        return total
+
+    def clear(self) -> None:
+        self.entries.clear()
+
+
+class CFGVelocityTracker:
+    """Non-mutating FP32 CFG velocity & difference-amplification observer."""
+
+    def __init__(self, n_out: int, *, store_diffs: bool = False, native_diffs: list[torch.Tensor] | None = None, warmup_steps: int = 8) -> None:
+        self.n_out = int(n_out)
+        self.store_diffs = bool(store_diffs)
+        self.native_diffs = native_diffs
+        self.warmup_steps = int(warmup_steps)
+        self.records: list[dict[str, float | int | None]] = []
+        self.diffs: list[torch.Tensor] = []
+        self._pending_pos: torch.Tensor | None = None
+        self._call = 0
+
+    def reset(self) -> None:
+        self.records.clear()
+        self.diffs.clear()
+        self._pending_pos = None
+        self._call = 0
+
+    @staticmethod
+    def _extract(output: Any) -> torch.Tensor:
+        if isinstance(output, torch.Tensor):
+            return output
+        if isinstance(output, (tuple, list)):
+            return output[0]
+        if hasattr(output, "sample"):
+            return output.sample
+        raise TypeError(f"Unsupported output: {type(output)}")
+
+    def hook(self, _module: Any, _args: Any, output: Any) -> None:
+        pred = self._extract(output)[:, : self.n_out].detach().to(device="cpu", dtype=torch.float32)
+        branch = self._call % 2
+        self._call += 1
+        if branch == 0:
+            self._pending_pos = pred
+            return
+        if self._pending_pos is None:
+            raise RuntimeError("Negative CFG branch observed without positive branch")
+        e_pos = self._pending_pos
+        self._pending_pos = None
+        e_neg = pred
+        vdiff = e_pos - e_neg
+        ep, en, vd = e_pos.reshape(-1), e_neg.reshape(-1), vdiff.reshape(-1)
+        norm_diff = float(torch.linalg.vector_norm(vd, ord=2).item())
+        step = len(self.records)
+        delta_vdiff_l2 = None
+        cancel_amp = None
+        if self.native_diffs is not None and step < len(self.native_diffs):
+            nat_vd = self.native_diffs[step].reshape(-1)
+            nat_norm = float(torch.linalg.vector_norm(nat_vd, ord=2).item())
+            delta_vdiff_l2 = float(torch.linalg.vector_norm(vd - nat_vd, ord=2).item())
+            cancel_amp = float(norm_diff / (nat_norm + 1e-8))
+        if self.store_diffs:
+            self.diffs.append(vdiff)
+        self.records.append({"step": step, "norm_diff": norm_diff, "delta_vdiff_l2": delta_vdiff_l2, "cancel_amp": cancel_amp})
+
+    def summary(self) -> dict[str, Any]:
+        if not self.records:
+            return {"steps": 0}
+        post = [r for r in self.records if int(r["step"]) > self.warmup_steps]
+        out: dict[str, Any] = {"steps": len(self.records)}
+        if self.native_diffs is not None:
+            out["post_warmup_mean_cancel_amp"] = (
+                sum(float(r["cancel_amp"]) for r in post if r["cancel_amp"] is not None) / max(1, len(post))
+            )
+            out["post_warmup_max_cancel_amp"] = max(
+                (float(r["cancel_amp"]) for r in post if r["cancel_amp"] is not None), default=None
+            )
+            out["post_warmup_mean_delta_vdiff_l2"] = (
+                sum(float(r["delta_vdiff_l2"]) for r in post if r["delta_vdiff_l2"] is not None) / max(1, len(post))
+            )
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Per-Block Pre-RoPE Forward + Full / Fused Supply Runtime
+# ---------------------------------------------------------------------------
+
+
+PROBE_ATTN_LAYERS = frozenset((0, 15, 30, 45, 59))
+PROBE_DRIFT_LAYERS = frozenset((0, 15, 30, 45, 59))
+
+
+def _measure_noisy_to_ref_attn_mass(
+    noisy_q: torch.Tensor,
+    key_full: torch.Tensor,
+    ref_slices_in_key: dict[int, tuple[int, int]],
+) -> dict[int, float]:
+    """Compute exact chunked softmax attention mass from noisy Q tokens onto each ref KV slice."""
+    if not ref_slices_in_key:
+        return {}
+    # noisy_q: [1, n_out, H, D], key_full: [1, S_k, H, D]
+    q = noisy_q[0].transpose(0, 1).float()  # [H, n_out, D]
+    k_t = key_full[0].permute(1, 2, 0).float()  # [H, D, S_k]
+    n_heads, n_out, head_dim = q.shape
+    scale = 1.0 / math.sqrt(float(head_dim))
+    ref_sums: dict[int, float] = {ref_k: 0.0 for ref_k in ref_slices_in_key}
+    chunk = 128
+    for s0 in range(0, n_out, chunk):
+        q_c = q[:, s0 : s0 + chunk, :]
+        logits = torch.bmm(q_c, k_t) * scale  # [H, c, S_k]
+        probs = torch.softmax(logits, dim=-1)
+        for ref_k, (rs, re) in ref_slices_in_key.items():
+            if re > rs:
+                ref_sums[ref_k] += float(probs[:, :, rs:re].sum().item())
+    denom = float(n_heads * max(1, n_out))
+    return {ref_k: val / denom for ref_k, val in ref_sums.items()}
+
+
+def _compute_kv_pair_drift(
+    k_pre: torch.Tensor,
+    v_raw: torch.Tensor,
+    ref_entry: Any,
+) -> dict[str, float]:
+    """Compute relative RMS and cosine similarity against a reference bank entry."""
+    if isinstance(ref_entry, PreRopeInt8KV):
+        from .fused_int8_rope import dequantize_grouped_int8
+
+        k_ref = dequantize_grouped_int8(ref_entry.k_int8, ref_entry.k_scale, out_dtype=torch.float32).cpu()
+        v_ref = dequantize_grouped_int8(ref_entry.v_int8, ref_entry.v_scale, out_dtype=torch.float32).cpu()
+    else:
+        k_ref, v_ref = ref_entry
+        k_ref = k_ref.detach().float().cpu()
+        v_ref = v_ref.detach().float().cpu()
+    k_cur = k_pre.detach().float().cpu()
+    v_cur = v_raw.detach().float().cpu()
+    k_rel = float((k_cur - k_ref).norm() / k_ref.norm().clamp_min(1e-8))
+    v_rel = float((v_cur - v_ref).norm() / v_ref.norm().clamp_min(1e-8))
+    k_cos = float(F.cosine_similarity(k_cur.reshape(1, -1), k_ref.reshape(1, -1), dim=-1).item())
+    v_cos = float(F.cosine_similarity(v_cur.reshape(1, -1), v_ref.reshape(1, -1), dim=-1).item())
+    return {"k_rel_rms": k_rel, "v_rel_rms": v_rel, "k_cos": k_cos, "v_cos": v_cos}
+
+
+def _rotate_qwen(tensor: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    return native.apply_rotary_emb_qwen(tensor, freqs, use_real=False)
+
+
+class _QwenPreRoPECaptureProcessor:
+    """Drop-in processor on full-fresh capture calls: exact native math + Pre-RoPE capture/drift/attn."""
+
+    def __init__(self, layer_idx: int, orig_processor: Any, ctx: _QwenRunCtx) -> None:
+        self.layer_idx = int(layer_idx)
+        self.orig_processor = orig_processor
+        self.ctx = ctx
+
+    def __call__(
+        self,
+        attn: Any,
+        hidden_states: torch.FloatTensor,
+        encoder_hidden_states: torch.FloatTensor = None,
+        encoder_hidden_states_mask: torch.FloatTensor = None,
+        attention_mask: torch.FloatTensor | None = None,
+        image_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.FloatTensor, torch.FloatTensor]:
+        ctx = self.ctx
+        call = ctx.call
+        step = call // ctx.schedule.branches
+        branch = call % ctx.schedule.branches
+        fresh_refs = ctx.schedule.fresh_refs_for_call(call, self.layer_idx)
+        need_cross = ctx.capture_bank is not None and call in ctx.capture_calls
+        within_needed = set(ctx.schedule.within_capture_refs_for_call(call))
+        need_drift = (
+            ctx.drift_reference_bank is not None
+            and branch == 0
+            and step in ctx.drift_probe_steps
+            and self.layer_idx in PROBE_DRIFT_LAYERS
+        )
+        need_attn_probe = ctx.measure_noisy_to_ref_attn and branch == 0 and self.layer_idx in PROBE_ATTN_LAYERS
+        if len(fresh_refs) != ctx.schedule.n_refs or (
+            not need_cross and not within_needed and not need_drift and not need_attn_probe
+        ):
+            return self.orig_processor(
+                attn, hidden_states, encoder_hidden_states, encoder_hidden_states_mask, attention_mask, image_rotary_emb
+            )
+
+        seq_txt = encoder_hidden_states.shape[1]
+        img_query = attn.to_q(hidden_states).unflatten(-1, (attn.heads, -1))
+        img_key = attn.to_k(hidden_states).unflatten(-1, (attn.heads, -1))
+        img_value = attn.to_v(hidden_states).unflatten(-1, (attn.heads, -1))
+
+        txt_query = attn.add_q_proj(encoder_hidden_states).unflatten(-1, (attn.heads, -1))
+        txt_key = attn.add_k_proj(encoder_hidden_states).unflatten(-1, (attn.heads, -1))
+        txt_value = attn.add_v_proj(encoder_hidden_states).unflatten(-1, (attn.heads, -1))
+
+        if attn.norm_q is not None:
+            img_query = attn.norm_q(img_query)
+        if attn.norm_k is not None:
+            img_key = attn.norm_k(img_key)
+        if attn.norm_added_q is not None:
+            txt_query = attn.norm_added_q(txt_query)
+        if attn.norm_added_k is not None:
+            txt_key = attn.norm_added_k(txt_key)
+
+        # Capture Pre-RoPE K and raw V for reference slices right after norm_k
+        assert ctx.group_sizes is not None
+        cursor = int(ctx.group_sizes[0])
+        for ref_k in range(ctx.schedule.n_refs):
+            sz = int(ctx.group_sizes[ref_k + 1])
+            kk = img_key[:, cursor : cursor + sz]
+            vv = img_value[:, cursor : cursor + sz]
+            if need_cross and ctx.capture_bank is not None:
+                ctx.capture_bank.put_from_device(call, self.layer_idx, ref_k, kk, vv, copy_stream=ctx.capture_stream)
+            if ref_k in within_needed:
+                ctx.within_bank.put_from_device(call, self.layer_idx, ref_k, kk, vv, copy_stream=None)
+            if need_drift and ctx.drift_reference_bank is not None:
+                ref_entry = ctx.drift_reference_bank.entries.get((call, self.layer_idx, ref_k))
+                if ref_entry is not None:
+                    ctx.drift_records.append(
+                        {
+                            "step": step,
+                            "layer": self.layer_idx,
+                            "ref_idx": ref_k,
+                            **_compute_kv_pair_drift(kk, vv, ref_entry),
+                        }
+                    )
+            cursor += sz
+
+        if image_rotary_emb is not None:
+            img_freqs, txt_freqs = image_rotary_emb
+            img_query = _rotate_qwen(img_query, img_freqs)
+            img_key = _rotate_qwen(img_key, img_freqs)
+            txt_query = _rotate_qwen(txt_query, txt_freqs)
+            txt_key = _rotate_qwen(txt_key, txt_freqs)
+
+        joint_query = torch.cat([txt_query, img_query], dim=1)
+        joint_key = torch.cat([txt_key, img_key], dim=1)
+        joint_value = torch.cat([txt_value, img_value], dim=1)
+
+        if need_attn_probe:
+            n_out = int(ctx.group_sizes[0])
+            ref_slices: dict[int, tuple[int, int]] = {}
+            pos = seq_txt + n_out
+            for ref_k in range(ctx.schedule.n_refs):
+                sz = int(ctx.group_sizes[ref_k + 1])
+                ref_slices[ref_k] = (pos, pos + sz)
+                pos += sz
+            masses = _measure_noisy_to_ref_attn_mass(img_query[:, :n_out], joint_key, ref_slices)
+            ctx.attn_mass_records.append({"step": step, "layer": self.layer_idx, "masses": masses})
+
+        joint_hidden_states = native.dispatch_attention_fn(
+            joint_query,
+            joint_key,
+            joint_value,
+            attn_mask=attention_mask,
+            dropout_p=0.0,
+            is_causal=False,
+            backend=getattr(self.orig_processor, "_attention_backend", None),
+            parallel_config=getattr(self.orig_processor, "_parallel_config", None),
+        )
+        joint_hidden_states = joint_hidden_states.flatten(2, 3).to(joint_query.dtype)
+        txt_attn_output = attn.to_add_out(joint_hidden_states[:, :seq_txt, :])
+        img_attn_output = attn.to_out[0](joint_hidden_states[:, seq_txt:, :])
+        if len(attn.to_out) > 1:
+            img_attn_output = attn.to_out[1](img_attn_output)
+        return img_attn_output, txt_attn_output
+
+
+class _QwenRunCtx:
+    def __init__(
+        self,
+        schedule: ArmSchedule,
+        *,
+        supply_mode: SupplyMode,
+        cross_bank: PreRopeQwenKVBank | None,
+        capture_bank: PreRopeQwenKVBank | None,
+        capture_calls: frozenset[int],
+        resident_gpu_bank: dict[tuple[int, int, int], Any] | None = None,
+        resident_mode: str = "none",
+        full_resident_required_bytes: int = 0,
+        full_resident_fits_hbm: bool = True,
+        ring_buf: BoundedPinnedRingBuffer | None = None,
+        slot_pool: LastReaderSlotPool | None = None,
+        capture_stream: Any = None,
+        use_triton: bool = True,
+        drift_reference_bank: PreRopeQwenKVBank | None = None,
+        drift_probe_steps: tuple[int, ...] = (),
+        measure_noisy_to_ref_attn: bool = False,
+    ) -> None:
+        self.schedule = schedule
+        self.supply_mode = supply_mode
+        self.cross_bank = cross_bank
+        self.capture_bank = capture_bank
+        self.capture_calls = capture_calls
+        self.within_bank = PreRopeQwenKVBank(payload_dtype="bf16", keep_on_device=True)
+        self.resident_gpu_bank = resident_gpu_bank if resident_gpu_bank is not None else {}
+        self.resident_mode = resident_mode
+        self.full_resident_required_bytes = int(full_resident_required_bytes)
+        self.full_resident_fits_hbm = bool(full_resident_fits_hbm)
+        self.resident_staging_excluded_s = 0.0
+        self.ring_buf = ring_buf
+        self.slot_pool = slot_pool
+        self.capture_stream = capture_stream
+        self.use_triton = use_triton
+        self.drift_reference_bank = drift_reference_bank
+        self.drift_probe_steps = frozenset(int(s) for s in drift_probe_steps)
+        self.measure_noisy_to_ref_attn = bool(measure_noisy_to_ref_attn)
+        self.drift_records: list[dict[str, Any]] = []
+        self.attn_mass_records: list[dict[str, Any]] = []
+
+        self.call = -1
+        self.group_sizes: list[int] | None = None
+        self.n_text = 0
+        self.sigmas: list[float] = []
+        self.mac_cache: dict[tuple[int, tuple[int, ...], tuple[int, ...]], dict[str, int]] = {}
+        self.theoretical_native = 0
+        self.theoretical_method = 0
+        self.h2d_bytes = 0
+        self.h2d_sync_wait_s = 0.0
+        self.cos_img: torch.Tensor | None = None
+        self.sin_img: torch.Tensor | None = None
+        self.rot_cache_key: tuple[int, int, str] | None = None
+
+
+def _per_ref_block_forward_sca(
+    block: Any,
+    layer_idx: int,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor,
+    temb: torch.Tensor,
+    image_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
+    ctx: _QwenRunCtx,
+    *,
+    attention_mask: torch.Tensor | None = None,
+    modulate_index: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Execute one Qwen block computing ``[noisy, fresh_refs...]`` and splicing cached Pre-RoPE refs."""
+    call = ctx.call
+    step = call // ctx.schedule.branches
+    branch = call % ctx.schedule.branches
+    assert ctx.group_sizes is not None
+    group_sizes = ctx.group_sizes
+    retired = ctx.schedule.retired_refs_for_call(call)
+    fresh_refs = ctx.schedule.fresh_refs_for_call(call, layer_idx)
+    attn = block.attn
+    heads = attn.heads
+    n_text = int(encoder_hidden_states.shape[1])
+    n_out = int(group_sizes[0])
+    n_refs = len(group_sizes) - 1
+    fresh_set = set(int(k) for k in fresh_refs)
+    sorted_fresh = tuple(sorted(fresh_set))
+
+    offsets: list[tuple[int, int]] = []
+    pos = 0
+    for sz in group_sizes:
+        offsets.append((pos, pos + int(sz)))
+        pos += int(sz)
+
+    active_slices = [offsets[0]] + [offsets[k + 1] for k in sorted_fresh]
+    if len(active_slices) == 1:
+        s0, e0 = active_slices[0]
+        active = hidden_states[:, s0:e0]
+        image_index = None if modulate_index is None else modulate_index[:, s0:e0]
+    else:
+        active = torch.cat([hidden_states[:, s:e] for s, e in active_slices], dim=1)
+        image_index = (
+            None if modulate_index is None else torch.cat([modulate_index[:, s:e] for s, e in active_slices], dim=1)
+        )
+
+    img_mod_params = block.img_mod(temb)
+    txt_temb = torch.chunk(temb, 2, dim=0)[0] if block.zero_cond_t else temb
+    txt_mod_params = block.txt_mod(txt_temb)
+    img_mod1, img_mod2 = img_mod_params.chunk(2, dim=-1)
+    txt_mod1, txt_mod2 = txt_mod_params.chunk(2, dim=-1)
+
+    image_norm, image_gate1 = block._modulate(block.img_norm1(active), img_mod1, image_index)
+    text_norm, text_gate1 = block._modulate(block.txt_norm1(encoder_hidden_states), txt_mod1)
+
+    image_q = attn.to_q(image_norm).unflatten(-1, (heads, -1))
+    image_k = attn.to_k(image_norm).unflatten(-1, (heads, -1))
+    image_v = attn.to_v(image_norm).unflatten(-1, (heads, -1))
+    text_q = attn.add_q_proj(text_norm).unflatten(-1, (heads, -1))
+    text_k = attn.add_k_proj(text_norm).unflatten(-1, (heads, -1))
+    text_v = attn.add_v_proj(text_norm).unflatten(-1, (heads, -1))
+
+    if attn.norm_q is not None:
+        image_q = attn.norm_q(image_q)
+    if attn.norm_k is not None:
+        image_k = attn.norm_k(image_k)
+    if attn.norm_added_q is not None:
+        text_q = attn.norm_added_q(text_q)
+    if attn.norm_added_k is not None:
+        text_k = attn.norm_added_k(text_k)
+
+    # Capture Pre-RoPE for any fresh ref when needed (drift/within/capture) before rotating
+    pre_cursor = n_out
+    need_drift = (
+        ctx.drift_reference_bank is not None
+        and branch == 0
+        and step in ctx.drift_probe_steps
+        and layer_idx in PROBE_DRIFT_LAYERS
+    )
+    need_cross = ctx.capture_bank is not None and call in ctx.capture_calls
+    within_needed = set(ctx.schedule.within_capture_refs_for_call(call))
+    for k in sorted_fresh:
+        sz = int(group_sizes[k + 1])
+        kk_pre = image_k[:, pre_cursor : pre_cursor + sz]
+        vv_raw = image_v[:, pre_cursor : pre_cursor + sz]
+        if need_cross and ctx.capture_bank is not None:
+            ctx.capture_bank.put_from_device(call, layer_idx, k, kk_pre, vv_raw, copy_stream=ctx.capture_stream)
+        if k in within_needed:
+            ctx.within_bank.put_from_device(call, layer_idx, k, kk_pre, vv_raw, copy_stream=None)
+        if need_drift and ctx.drift_reference_bank is not None:
+            ref_entry = ctx.drift_reference_bank.entries.get((call, layer_idx, k))
+            if ref_entry is not None:
+                ctx.drift_records.append(
+                    {"step": step, "layer": layer_idx, "ref_idx": k, **_compute_kv_pair_drift(kk_pre, vv_raw, ref_entry)}
+                )
+        pre_cursor += sz
+
+    assert image_rotary_emb is not None
+    image_freqs, text_freqs = image_rotary_emb
+    if ctx.cos_img is None or ctx.sin_img is None:
+        ctx.cos_img, ctx.sin_img = freqs_cis_to_cos_sin(image_freqs)
+
+    if len(active_slices) == 1:
+        s0, e0 = active_slices[0]
+        active_freqs = image_freqs[s0:e0]
+    else:
+        active_freqs = torch.cat([image_freqs[s:e] for s, e in active_slices], dim=0)
+
+    image_q = _rotate_qwen(image_q, active_freqs)
+    image_k = _rotate_qwen(image_k, active_freqs)
+    text_q = _rotate_qwen(text_q, text_freqs)
+    text_k = _rotate_qwen(text_k, text_freqs)
+
+    noisy_k = image_k[:, :n_out]
+    noisy_v = image_v[:, :n_out]
+    fresh_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    cursor = n_out
+    for k in sorted_fresh:
+        sz = int(group_sizes[k + 1])
+        fresh_kv[k] = (image_k[:, cursor : cursor + sz], image_v[:, cursor : cursor + sz])
+        cursor += sz
+
+    cached_specs = ctx.schedule.cached_refs_for_call(call, layer_idx)
+    use_pool_triton = (
+        not retired
+        and cached_specs
+        and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16", "resident")
+        and ctx.slot_pool is not None
+        and all(kind == "cross" for _, kind, _ in cached_specs)
+    )
+    need_attn_probe = ctx.measure_noisy_to_ref_attn and branch == 0 and layer_idx in PROBE_ATTN_LAYERS
+
+    if use_pool_triton:
+        assert ctx.slot_pool is not None
+        assert ctx.cos_img is not None and ctx.sin_img is not None
+
+        # Prefetch next layer (l + 1) asynchronously into BoundedPinnedRingBuffer while assembling layer l
+        next_l = layer_idx + 1
+        if ctx.ring_buf is not None and ctx.cross_bank is not None and next_l < ctx.cross_bank.n_layers:
+            next_cached = ctx.schedule.cached_refs_for_call(call, next_l)
+            for ref_k, kind, src_call in next_cached:
+                if kind == "cross":
+                    pkey = (src_call, next_l, ref_k)
+                    if pkey in ctx.cross_bank.entries:
+                        ctx.ring_buf.prefetch(pkey, ctx.cross_bank.entries[pkey])
+
+        slot_id = ctx.slot_pool.acquire((call, layer_idx), reader_count=1)
+        try:
+            k_buf, v_buf = ctx.slot_pool.get_buffers(slot_id)
+            k_buf[:, :n_text].copy_(text_k)
+            v_buf[:, :n_text].copy_(text_v)
+            k_buf[:, n_text : n_text + n_out].copy_(noisy_k)
+            v_buf[:, n_text : n_text + n_out].copy_(noisy_v)
+
+            for k in sorted_fresh:
+                sk, ek = offsets[k + 1]
+                fk, fv = fresh_kv[k]
+                k_buf[:, n_text + sk : n_text + ek].copy_(fk)
+                v_buf[:, n_text + sk : n_text + ek].copy_(fv)
+
+            for ref_k, kind, src_call in cached_specs:
+                sk, ek = offsets[ref_k + 1]
+                if ctx.supply_mode == "resident":
+                    rkey = (src_call, layer_idx, ref_k)
+                    dev_payload = ctx.resident_gpu_bank[rkey]
+                    if isinstance(dev_payload, PreRopeInt8KV):
+                        triton_int8_dequant_rope_k_and_v_scatter(
+                            dev_payload.k_int8,
+                            dev_payload.k_scale,
+                            dev_payload.v_int8,
+                            dev_payload.v_scale,
+                            ctx.cos_img,
+                            ctx.sin_img,
+                            k_buf,
+                            v_buf,
+                            layout="qwen",
+                            group_size=dev_payload.group_size,
+                            dst_offset=n_text + sk,
+                            rope_offset=sk,
+                            use_triton=ctx.use_triton,
+                        )
+                    else:
+                        dk, dv = dev_payload
+                        triton_bf16_rope_k_and_v_scatter(
+                            dk,
+                            dv,
+                            ctx.cos_img,
+                            ctx.sin_img,
+                            k_buf,
+                            v_buf,
+                            layout="qwen",
+                            dst_offset=n_text + sk,
+                            rope_offset=sk,
+                            use_triton=ctx.use_triton,
+                        )
+                else:
+                    assert ctx.ring_buf is not None and ctx.cross_bank is not None
+                    pkey = (src_call, layer_idx, ref_k)
+                    wt0 = time.perf_counter()
+                    _, dev_payload = ctx.ring_buf.wait_ready(pkey, fallback_payload=ctx.cross_bank.entries[pkey])
+                    ctx.h2d_sync_wait_s += time.perf_counter() - wt0
+                    if isinstance(dev_payload, PreRopeInt8KV):
+                        triton_int8_dequant_rope_k_and_v_scatter(
+                            dev_payload.k_int8,
+                            dev_payload.k_scale,
+                            dev_payload.v_int8,
+                            dev_payload.v_scale,
+                            ctx.cos_img,
+                            ctx.sin_img,
+                            k_buf,
+                            v_buf,
+                            layout="qwen",
+                            group_size=dev_payload.group_size,
+                            dst_offset=n_text + sk,
+                            rope_offset=sk,
+                            use_triton=ctx.use_triton,
+                        )
+                    else:
+                        dk, dv = dev_payload
+                        triton_bf16_rope_k_and_v_scatter(
+                            dk,
+                            dv,
+                            ctx.cos_img,
+                            ctx.sin_img,
+                            k_buf,
+                            v_buf,
+                            layout="qwen",
+                            dst_offset=n_text + sk,
+                            rope_offset=sk,
+                            use_triton=ctx.use_triton,
+                        )
+                    ctx.ring_buf.release(pkey)
+
+            if need_attn_probe:
+                ref_slices = {k: (n_text + offsets[k + 1][0], n_text + offsets[k + 1][1]) for k in range(n_refs)}
+                masses = _measure_noisy_to_ref_attn_mass(image_q[:, :n_out], k_buf, ref_slices)
+                ctx.attn_mass_records.append({"step": step, "layer": layer_idx, "masses": masses})
+
+            query = torch.cat([text_q, image_q], dim=1)
+            out = native.dispatch_attention_fn(
+                query,
+                k_buf,
+                v_buf,
+                attn_mask=attention_mask,
+                dropout_p=0.0,
+                is_causal=False,
+                backend=attn.processor._attention_backend,
+                parallel_config=attn.processor._parallel_config,
+            )
+        finally:
+            ctx.slot_pool.release_reader(slot_id)
+    else:
+        # Unfused PyTorch sync H2D (or within_bank BF16 or retired-ref path)
+        k_parts = [text_k, noisy_k]
+        v_parts = [text_v, noisy_v]
+        key_slices: dict[int, tuple[int, int]] = {}
+        key_pos = n_text + n_out
+        cached_map = {ref_k: (kind, src_call) for ref_k, kind, src_call in cached_specs}
+        for k in range(n_refs):
+            if k in retired:
+                continue
+            if k in fresh_kv:
+                rk, rv = fresh_kv[k]
+            else:
+                kind, src_call = cached_map[k]
+                bank = ctx.cross_bank if kind == "cross" else ctx.within_bank
+                assert bank is not None
+                entry = bank.entries[(src_call, layer_idx, k)]
+                sk, ek = offsets[k + 1]
+                if kind == "within":
+                    k_pre, rv = entry
+                    rk = _rotate_qwen(k_pre.to(device=hidden_states.device, dtype=hidden_states.dtype), image_freqs[sk:ek])
+                else:
+                    t_w0 = time.perf_counter()
+                    if isinstance(entry, PreRopeInt8KV):
+                        dev_p = entry.to(hidden_states.device, non_blocking=False)
+                        ctx.h2d_bytes += entry.compressed_bytes
+                        from .fused_int8_rope import dequantize_grouped_int8
+
+                        k_pre = dequantize_grouped_int8(dev_p.k_int8, dev_p.k_scale, out_dtype=hidden_states.dtype)
+                        rv = dequantize_grouped_int8(dev_p.v_int8, dev_p.v_scale, out_dtype=hidden_states.dtype)
+                    else:
+                        k_cpu, v_cpu = entry
+                        k_pre = k_cpu.to(device=hidden_states.device, dtype=hidden_states.dtype, non_blocking=False)
+                        rv = v_cpu.to(device=hidden_states.device, dtype=hidden_states.dtype, non_blocking=False)
+                        ctx.h2d_bytes += int(k_cpu.numel() * 2 + v_cpu.numel() * 2)
+                    if hidden_states.device.type == "cuda":
+                        torch.cuda.synchronize(hidden_states.device)
+                    ctx.h2d_sync_wait_s += time.perf_counter() - t_w0
+                    rk = _rotate_qwen(k_pre, image_freqs[sk:ek])
+            seg_len = int(rk.shape[1])
+            key_slices[k] = (key_pos, key_pos + seg_len)
+            key_pos += seg_len
+            k_parts.append(rk)
+            v_parts.append(rv)
+
+        query = torch.cat([text_q, image_q], dim=1)
+        key = torch.cat(k_parts, dim=1)
+        value = torch.cat(v_parts, dim=1)
+        if need_attn_probe:
+            masses = _measure_noisy_to_ref_attn_mass(image_q[:, :n_out], key, key_slices)
+            ctx.attn_mass_records.append({"step": step, "layer": layer_idx, "masses": masses})
+        out = native.dispatch_attention_fn(
+            query,
+            key,
+            value,
+            attn_mask=attention_mask,
+            dropout_p=0.0,
+            is_causal=False,
+            backend=attn.processor._attention_backend,
+            parallel_config=attn.processor._parallel_config,
+        )
+
+    out = out.flatten(2, 3).to(image_q.dtype)
+    text_out, image_out = out[:, :n_text], out[:, n_text:]
+    text_out = attn.to_add_out(text_out.contiguous())
+    image_out = attn.to_out[0](image_out.contiguous())
+    if len(attn.to_out) > 1:
+        image_out = attn.to_out[1](image_out)
+
+    active = active + image_gate1 * image_out
+    encoder = encoder_hidden_states + text_gate1 * text_out
+
+    image_norm2, image_gate2 = block._modulate(block.img_norm2(active), img_mod2, image_index)
+    active = active + image_gate2 * block.img_mlp(image_norm2)
+    text_norm2, text_gate2 = block._modulate(block.txt_norm2(encoder), txt_mod2)
+    encoder = encoder + text_gate2 * block.txt_mlp(text_norm2)
+
+    if active.dtype == torch.float16:
+        active = active.clip(-65504, 65504)
+    if encoder.dtype == torch.float16:
+        encoder = encoder.clip(-65504, 65504)
+
+    result = hidden_states.clone()
+    if len(active_slices) == 1:
+        s0, e0 = active_slices[0]
+        result[:, s0:e0] = active
+    else:
+        cursor = 0
+        for s, e in active_slices:
+            sz = e - s
+            result[:, s:e] = active[:, cursor : cursor + sz]
+            cursor += sz
+    return encoder, result
+
+
+class PerRefQwenSCARuntime:
+    """Zero-offload Qwen-Image-Edit-2509 runtime supporting C1+C2-ViT and Pre-RoPE 4-tier C3 supply."""
+
+    def __init__(self, pipe: QwenImageEditPlusPipeline, *, height: int = 512, width: int = 512, cfg: float = 4.0) -> None:
+        self.pipe = pipe
+        self.model = pipe.transformer
+        self.blocks = list(self.model.transformer_blocks)
+        self.n_layers = len(self.blocks)
+        self.height = int(height)
+        self.width = int(width)
+        self.cfg = float(cfg)
+
+    def _prepare_gpu_resident_bank(
+        self,
+        cross_bank: PreRopeQwenKVBank | None,
+        schedule: ArmSchedule,
+        device: torch.device,
+    ) -> tuple[dict[tuple[int, int, int], Any], str, int, bool]:
+        if cross_bank is None or not cross_bank.entries:
+            return {}, "none", 0, True
+        needed_calls = set(schedule.cross_calls_needed())
+        if not needed_calls:
+            return {}, "none", 0, True
+
+        needed_items = [(k, v) for k, v in cross_bank.entries.items() if k[0] in needed_calls]
+        total_bytes = sum(
+            v.compressed_bytes if isinstance(v, PreRopeInt8KV) else (v[0].numel() * 2 + v[1].numel() * 2)
+            for _, v in needed_items
+        )
+        free_bytes = 0
+        if device.type == "cuda":
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+        # Require >= 6 GiB activation/SDPA headroom
+        if device.type == "cpu" or free_bytes >= total_bytes + 6 * (1024**3):
+            gpu_bank = {
+                k: (v.to(device) if isinstance(v, PreRopeInt8KV) else (v[0].to(device), v[1].to(device)))
+                for k, v in needed_items
+            }
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            return gpu_bank, "full_gpu_resident", int(total_bytes), True
+
+        # Exact single-step staging when full multi-step bank > free VRAM - 6 GiB headroom;
+        # staging happens per call in on_pre_forward and is excluded from resident_compute_s.
+        return {}, "step_staged_compute_bound", int(total_bytes), False
+
+    @contextlib.contextmanager
+    def _installed(self, ctx: _QwenRunCtx):
+        saved_blocks = []
+        saved_procs = []
+
+        def on_pre_forward(_m, _args, kwargs):
+            groups = image_groups(kwargs["img_shapes"])
+            if ctx.group_sizes is None:
+                ctx.group_sizes = groups
+                if ctx.capture_bank is not None:
+                    ctx.capture_bank.group_sizes = list(groups)
+                    ctx.capture_bank.n_layers = self.n_layers
+                    ctx.capture_bank.capture_calls = tuple(sorted(ctx.capture_calls))
+                ctx.within_bank.group_sizes = list(groups)
+                ctx.within_bank.n_layers = self.n_layers
+            ctx.call += 1
+            call = ctx.call
+            ctx.n_text = int(kwargs["encoder_hidden_states"].shape[1])
+            sigma = float(kwargs["timestep"].flatten()[0])
+            ctx.sigmas.append(sigma)
+            if ctx.capture_bank is not None:
+                ctx.capture_bank.sigmas.append(sigma)
+
+            # Exact MAC accounting across per-layer recompute and per-step retirement
+            kv_refs = ctx.schedule.active_kv_refs_for_call(call)
+            all_refs = tuple(range(ctx.schedule.n_refs))
+            key_n = (ctx.n_text, all_refs, all_refs)
+            if key_n not in ctx.mac_cache:
+                ctx.mac_cache[key_n] = per_ref_qwen_call_macs(self.model, groups, all_refs, ctx.n_text)
+            ctx.theoretical_native += int(ctx.mac_cache[key_n]["total"])
+
+            if not ctx.schedule.recompute_layers and not ctx.schedule.retire_steps_by_ref:
+                fresh_refs = ctx.schedule.fresh_refs_for_call(call)
+                key_m = (ctx.n_text, fresh_refs, kv_refs)
+                if key_m not in ctx.mac_cache:
+                    ctx.mac_cache[key_m] = per_ref_qwen_call_macs(self.model, groups, fresh_refs, ctx.n_text)
+                ctx.theoretical_method += int(ctx.mac_cache[key_m]["total"])
+            else:
+                call_macs = 0
+                for layer_i in range(self.n_layers):
+                    layer_fresh = ctx.schedule.fresh_refs_for_call(call, layer_i)
+                    key_l = (ctx.n_text, layer_fresh, kv_refs)
+                    if key_l not in ctx.mac_cache:
+                        ctx.mac_cache[key_l] = per_ref_qwen_call_macs(
+                            self.model, groups, layer_fresh, ctx.n_text, active_kv_refs=kv_refs
+                        )
+                    info_l = ctx.mac_cache[key_l]
+                    if layer_i == 0:
+                        call_macs += int(info_l["root_linear"])
+                    call_macs += int(info_l["per_block_total"])
+                ctx.theoretical_method += call_macs
+
+            cached_specs = ctx.schedule.cached_refs_for_call(call)
+            dev = kwargs["hidden_states"].device
+
+            # Step-staged resident compute-bound fallback when full bank > free VRAM
+            if (
+                cached_specs
+                and ctx.supply_mode == "resident"
+                and ctx.resident_mode == "step_staged_compute_bound"
+                and ctx.cross_bank is not None
+            ):
+                t_st0 = time.perf_counter()
+                ctx.resident_gpu_bank.clear()
+                for ref_k, kind, src_call in cached_specs:
+                    if kind != "cross":
+                        continue
+                    for layer_i in range(self.n_layers):
+                        rkey = (src_call, layer_i, ref_k)
+                        if rkey in ctx.cross_bank.entries:
+                            val = ctx.cross_bank.entries[rkey]
+                            ctx.resident_gpu_bank[rkey] = (
+                                val.to(dev) if isinstance(val, PreRopeInt8KV) else (val[0].to(dev), val[1].to(dev))
+                            )
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                ctx.resident_staging_excluded_s += time.perf_counter() - t_st0
+
+            # Lazy-init LastReaderSlotPool + BoundedPinnedRingBuffer on first reuse call
+            if cached_specs and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16", "resident"):
+                total_seq = ctx.n_text + sum(groups)
+                heads = int(self.model.inner_dim) // int(self.model.config.attention_head_dim)
+                head_dim = int(self.model.config.attention_head_dim)
+                if ctx.slot_pool is None:
+                    ctx.slot_pool = LastReaderSlotPool(
+                        (1, total_seq, heads, head_dim), n_slots=2, dtype=torch.bfloat16, device=dev
+                    )
+                if ctx.ring_buf is None and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16"):
+                    max_ref_tok = max(groups[1:])
+                    ctx.ring_buf = BoundedPinnedRingBuffer(
+                        max_tokens=max_ref_tok,
+                        heads=heads,
+                        head_dim=head_dim,
+                        mode="int8" if ctx.supply_mode == "async_h2d_int8" else "bf16",
+                        group_size=32,
+                        n_slots=max(8, 2 * len(cached_specs) + 2),
+                        device=dev,
+                    )
+                if ctx.ring_buf is not None and ctx.cross_bank is not None:
+                    first_cached = ctx.schedule.cached_refs_for_call(call, 0)
+                    for ref_k, kind, src_call in first_cached:
+                        if kind == "cross":
+                            pkey = (src_call, 0, ref_k)
+                            if pkey in ctx.cross_bank.entries:
+                                ctx.ring_buf.prefetch(pkey, ctx.cross_bank.entries[pkey])
+
+        def make_block_forward(layer_idx: int, orig_fn: Any):
+            def forward(
+                module,
+                hidden_states,
+                encoder_hidden_states,
+                encoder_hidden_states_mask,
+                temb,
+                image_rotary_emb=None,
+                joint_attention_kwargs=None,
+                modulate_index=None,
+            ):
+                call = ctx.call
+                retired = ctx.schedule.retired_refs_for_call(call)
+                fresh_refs = ctx.schedule.fresh_refs_for_call(call, layer_idx)
+                if not retired and len(fresh_refs) == ctx.schedule.n_refs:
+                    return orig_fn(
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        encoder_hidden_states_mask=encoder_hidden_states_mask,
+                        temb=temb,
+                        image_rotary_emb=image_rotary_emb,
+                        joint_attention_kwargs=joint_attention_kwargs,
+                        modulate_index=modulate_index,
+                    )
+                mask = (joint_attention_kwargs or {}).get("attention_mask")
+                return _per_ref_block_forward_sca(
+                    module,
+                    layer_idx,
+                    hidden_states,
+                    encoder_hidden_states,
+                    temb,
+                    image_rotary_emb,
+                    ctx,
+                    attention_mask=mask,
+                    modulate_index=modulate_index,
+                )
+
+            return forward
+
+        for idx, block in enumerate(self.blocks):
+            saved_blocks.append((block, block.forward))
+            block.forward = types.MethodType(make_block_forward(idx, block.forward), block)
+            orig_proc = block.attn.processor
+            saved_procs.append((block, orig_proc))
+            block.attn.processor = _QwenPreRoPECaptureProcessor(idx, orig_proc, ctx)
+
+        pre_h = self.model.register_forward_pre_hook(on_pre_forward, with_kwargs=True)
+        try:
+            yield
+        finally:
+            pre_h.remove()
+            for block, orig_fn in saved_blocks:
+                block.forward = orig_fn
+            for block, orig_proc in saved_procs:
+                block.attn.processor = orig_proc
+
+    @torch.no_grad()
+    def generate(
+        self,
+        images: list[Image.Image],
+        prompt: str,
+        *,
+        image_hashes: list[str] | None = None,
+        schedule: ArmSchedule,
+        supply_mode: SupplyMode = "native",
+        seed: int = 0,
+        negative_prompt: str = "",
+        cross_bank: PreRopeQwenKVBank | None = None,
+        capture_cross_calls: set[int] | tuple[int, ...] | None = None,
+        capture_dtype: Literal["bf16", "int8"] = "int8",
+        frontend_cache: QwenZeroDriftFrontendCache | None = None,
+        use_c1_cache: bool = False,
+        use_c2_vit_cache: bool = False,
+        populate_frontend_cache: bool = False,
+        velocity_tracker: CFGVelocityTracker | None = None,
+        skip_denoise: bool = False,
+        drift_reference_bank: PreRopeQwenKVBank | None = None,
+        drift_probe_steps: tuple[int, ...] = (),
+        measure_noisy_to_ref_attn: bool = False,
+    ) -> tuple[Image.Image | None, PreRopeQwenKVBank | None, dict[str, Any]]:
+        """Execute one full zero-offload Qwen request with stage timing, C1+C2-ViT, and C3 Pre-RoPE supply."""
+        from diffusers.pipelines.qwenimage import pipeline_qwenimage_edit_plus as qwen_mod
+        from diffusers.utils.torch_utils import randn_tensor
+
+        dev = self.pipe._execution_device
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+            torch.cuda.reset_peak_memory_stats(dev)
+
+        hashes = list(image_hashes) if image_hashes is not None else [rgb_sha256(im) for im in images]
+        vae_area = self.height * self.width
+        multiple_of = self.pipe.vae_scale_factor * 2
+        width = self.width // multiple_of * multiple_of
+        height = self.height // multiple_of * multiple_of
+
+        req_t0 = time.perf_counter()
+
+        # --- Stage 1: Preprocess ---
+        t_pre0 = time.perf_counter()
+        condition_images: list[Image.Image] = []
+        vae_image_sizes: list[tuple[int, int]] = []
+        vae_tensors_to_encode: list[tuple[int, torch.Tensor]] = []
+        for idx, img in enumerate(images):
+            iw, ih = img.size
+            cw, ch = _calculate_dimensions(qwen_mod.CONDITION_IMAGE_SIZE, iw / ih)
+            vw, vh = _calculate_dimensions(vae_area, iw / ih)
+            condition_images.append(self.pipe.image_processor.resize(img, ch, cw))
+            vae_image_sizes.append((vw, vh))
+            if not (use_c1_cache and frontend_cache is not None and frontend_cache.get_c1(hashes[idx], vae_area) is not None):
+                vae_tensors_to_encode.append((idx, self.pipe.image_processor.preprocess(img, vh, vw).unsqueeze(2)))
+        preprocess_s = time.perf_counter() - t_pre0
+
+        # --- Stage 2: VLM Prompt Encoding (Zero-Drift C2-ViT + Full Native BF16 LM) ---
+        vit_times: list[tuple[float, float]] = []
+        llm_times: list[tuple[float, float]] = []
+
+        def _llm_pre(_m, _args):
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            _m._h20_t0 = time.perf_counter()
+            if dev.type == "cuda":
+                ev = torch.cuda.Event(enable_timing=True)
+                ev.record()
+                _m._h20_ev0 = ev
+
+        def _llm_post(_m, _args, _out):
+            cuda_s = 0.0
+            if dev.type == "cuda" and hasattr(_m, "_h20_ev0"):
+                ev1 = torch.cuda.Event(enable_timing=True)
+                ev1.record()
+                torch.cuda.synchronize(dev)
+                cuda_s = float(_m._h20_ev0.elapsed_time(ev1)) / 1000.0
+            llm_times.append((time.perf_counter() - _m._h20_t0, cuda_s))
+
+        lm = self.pipe.text_encoder.model.language_model
+        h_lm_pre = lm.register_forward_pre_hook(_llm_pre)
+        h_lm_post = lm.register_forward_hook(_llm_post)
+
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        t_enc0 = time.perf_counter()
+        do_true_cfg = self.cfg > 1.0 and negative_prompt is not None
+        try:
+            with install_vit_cache_hook(
+                self.pipe.text_encoder.model.visual,
+                frontend_cache if use_c2_vit_cache else None,
+                active_image_hashes=hashes,
+                populate=populate_frontend_cache,
+                timer_callback=lambda w, c: vit_times.append((w, c)),
+            ):
+                prompt_embeds, prompt_embeds_mask = self.pipe.encode_prompt(
+                    image=condition_images,
+                    prompt=prompt,
+                    device=dev,
+                    num_images_per_prompt=1,
+                    max_sequence_length=1024,
+                )
+                pos_llm_count = len(llm_times)
+                if do_true_cfg:
+                    negative_prompt_embeds, negative_prompt_embeds_mask = self.pipe.encode_prompt(
+                        image=condition_images,
+                        prompt=negative_prompt,
+                        device=dev,
+                        num_images_per_prompt=1,
+                        max_sequence_length=1024,
+                    )
+                else:
+                    negative_prompt_embeds, negative_prompt_embeds_mask = None, None
+        finally:
+            h_lm_pre.remove()
+            h_lm_post.remove()
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        encode_prompt_s = time.perf_counter() - t_enc0
+
+        # --- Stage 3: C1 VAE Encode + Noise Latents ---
+        t_vae0 = time.perf_counter()
+        ev_vae0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+        if ev_vae0 is not None:
+            ev_vae0.record()
+        num_channels_latents = self.model.config.in_channels // 4
+        generator = torch.Generator("cpu").manual_seed(int(seed))
+        dtype = prompt_embeds.dtype
+        batch_size = 1
+
+        if use_c1_cache and frontend_cache is not None:
+            encoded_map: dict[int, torch.Tensor] = {}
+            for idx, vae_t in vae_tensors_to_encode:
+                img_t = vae_t.to(device=dev, dtype=dtype)
+                lat = self.pipe._encode_vae_image(image=img_t, generator=generator)
+                ih, iw = lat.shape[3:]
+                packed = self.pipe._pack_latents(lat, batch_size, num_channels_latents, ih, iw)
+                if populate_frontend_cache:
+                    frontend_cache.put_c1(hashes[idx], vae_area, packed)
+                encoded_map[idx] = packed
+            all_packed: list[torch.Tensor] = []
+            for idx in range(len(images)):
+                if idx in encoded_map:
+                    all_packed.append(encoded_map[idx])
+                else:
+                    cached_lat = frontend_cache._c1[(hashes[idx], int(vae_area))]
+                    all_packed.append(cached_lat.to(device=dev, dtype=dtype, non_blocking=True))
+            image_latents = torch.cat(all_packed, dim=1)
+            lat_h = 2 * (int(height) // (self.pipe.vae_scale_factor * 2))
+            lat_w = 2 * (int(width) // (self.pipe.vae_scale_factor * 2))
+            latents = randn_tensor(
+                (batch_size, 1, num_channels_latents, lat_h, lat_w), generator=generator, device=dev, dtype=dtype
+            )
+            latents = self.pipe._pack_latents(latents, batch_size, num_channels_latents, lat_h, lat_w)
+        else:
+            vae_tensors = [t for _, t in vae_tensors_to_encode]
+            latents, image_latents = self.pipe.prepare_latents(
+                vae_tensors, batch_size, num_channels_latents, height, width, dtype, dev, generator, None
+            )
+            if populate_frontend_cache and frontend_cache is not None:
+                offset = 0
+                for idx, (vw, vh) in enumerate(vae_image_sizes):
+                    ntok = (vw // 16) * (vh // 16)
+                    frontend_cache.put_c1(hashes[idx], vae_area, image_latents[:, offset : offset + ntok, :])
+                    offset += ntok
+
+        vae_encode_cuda_s = 0.0
+        if ev_vae0 is not None:
+            ev_vae1 = torch.cuda.Event(enable_timing=True)
+            ev_vae1.record()
+            torch.cuda.synchronize(dev)
+            vae_encode_cuda_s = float(ev_vae0.elapsed_time(ev_vae1)) / 1000.0
+        vae_encode_s = time.perf_counter() - t_vae0
+
+        # --- Stage 4: Scheduler Prep ---
+        img_shapes = [
+            [
+                (1, height // self.pipe.vae_scale_factor // 2, width // self.pipe.vae_scale_factor // 2),
+                *[(1, vh // self.pipe.vae_scale_factor // 2, vw // self.pipe.vae_scale_factor // 2) for vw, vh in vae_image_sizes],
+            ]
+        ]
+        sigmas = np.linspace(1.0, 1.0 / schedule.steps, schedule.steps)
+        mu = qwen_mod.calculate_shift(
+            latents.shape[1],
+            self.pipe.scheduler.config.get("base_image_seq_len", 256),
+            self.pipe.scheduler.config.get("max_image_seq_len", 4096),
+            self.pipe.scheduler.config.get("base_shift", 0.5),
+            self.pipe.scheduler.config.get("max_shift", 1.15),
+        )
+        timesteps, _ = qwen_mod.retrieve_timesteps(self.pipe.scheduler, schedule.steps, dev, sigmas=sigmas, mu=mu)
+        self.pipe._num_timesteps = len(timesteps)
+
+        frontend_s = time.perf_counter() - req_t0
+
+        if skip_denoise:
+            total_s = time.perf_counter() - req_t0
+            return None, None, {
+                "prompt_embeds": prompt_embeds.detach().cpu(),
+                "negative_prompt_embeds": negative_prompt_embeds.detach().cpu() if negative_prompt_embeds is not None else None,
+                "image_latents": image_latents.detach().cpu(),
+                "timings": {
+                    "preprocess_s": preprocess_s,
+                    "vit_s": sum(w for w, _ in vit_times),
+                    "vit_cuda_s": sum(c for _, c in vit_times),
+                    "vlm_llm_s": sum(w for w, _ in llm_times),
+                    "vlm_llm_pos_s": sum(w for w, _ in llm_times[:pos_llm_count]),
+                    "vlm_llm_neg_s": sum(w for w, _ in llm_times[pos_llm_count:]),
+                    "encode_prompt_s": encode_prompt_s,
+                    "vae_encode_s": vae_encode_s,
+                    "vae_encode_cuda_s": vae_encode_cuda_s,
+                    "frontend_s": frontend_s,
+                    "denoise_s": 0.0,
+                    "vae_decode_s": 0.0,
+                    "total_request_s": total_s,
+                },
+                "frontend_cache": frontend_cache.stats() if frontend_cache is not None else {},
+            }
+
+        # --- Stage 5: Denoising Loop ---
+        capture_calls = frozenset(capture_cross_calls) if capture_cross_calls is not None else frozenset()
+        capture_bank = (
+            PreRopeQwenKVBank(payload_dtype=capture_dtype, group_size=32, pin_memory=(dev.type == "cuda"))
+            if capture_calls
+            else None
+        )
+        capture_stream = torch.cuda.Stream(device=dev, priority=-1) if (capture_calls and dev.type == "cuda") else None
+
+        resident_gpu_bank: dict[tuple[int, int, int], Any] = {}
+        resident_mode = "none"
+        full_resident_required_bytes = 0
+        full_resident_fits_hbm = True
+        if supply_mode == "resident":
+            resident_gpu_bank, resident_mode, full_resident_required_bytes, full_resident_fits_hbm = (
+                self._prepare_gpu_resident_bank(cross_bank, schedule, dev)
+            )
+
+        ctx = _QwenRunCtx(
+            schedule,
+            supply_mode=supply_mode,
+            cross_bank=cross_bank,
+            capture_bank=capture_bank,
+            capture_calls=capture_calls,
+            resident_gpu_bank=resident_gpu_bank,
+            resident_mode=resident_mode,
+            full_resident_required_bytes=full_resident_required_bytes,
+            full_resident_fits_hbm=full_resident_fits_hbm,
+            capture_stream=capture_stream,
+            use_triton=triton_available() and dev.type == "cuda",
+            drift_reference_bank=drift_reference_bank,
+            drift_probe_steps=drift_probe_steps,
+            measure_noisy_to_ref_attn=measure_noisy_to_ref_attn,
+        )
+
+        vel_hook = None
+        if velocity_tracker is not None:
+            velocity_tracker.reset()
+            vel_hook = self.model.register_forward_hook(velocity_tracker.hook)
+
+        self.pipe.scheduler.set_begin_index(0)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        ev_den0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+        if ev_den0 is not None:
+            ev_den0.record()
+        t_den0 = time.perf_counter()
+
+        try:
+            with self._installed(ctx):
+                for t in timesteps:
+                    latent_model_input = torch.cat([latents, image_latents], dim=1)
+                    timestep = t.expand(latents.shape[0]).to(latents.dtype)
+                    with self.model.cache_context("cond"):
+                        noise_pred = self.model(
+                            hidden_states=latent_model_input,
+                            timestep=timestep / 1000,
+                            guidance=None,
+                            encoder_hidden_states_mask=prompt_embeds_mask,
+                            encoder_hidden_states=prompt_embeds,
+                            img_shapes=img_shapes,
+                            return_dict=False,
+                        )[0]
+                        noise_pred = noise_pred[:, : latents.size(1)]
+
+                    if do_true_cfg:
+                        with self.model.cache_context("uncond"):
+                            neg_noise_pred = self.model(
+                                hidden_states=latent_model_input,
+                                timestep=timestep / 1000,
+                                guidance=None,
+                                encoder_hidden_states_mask=negative_prompt_embeds_mask,
+                                encoder_hidden_states=negative_prompt_embeds,
+                                img_shapes=img_shapes,
+                                return_dict=False,
+                            )[0]
+                        neg_noise_pred = neg_noise_pred[:, : latents.size(1)]
+                        comb_pred = neg_noise_pred + self.cfg * (noise_pred - neg_noise_pred)
+                        cond_norm = torch.norm(noise_pred, dim=-1, keepdim=True)
+                        noise_norm = torch.norm(comb_pred, dim=-1, keepdim=True)
+                        noise_pred = comb_pred * (cond_norm / noise_norm)
+
+                    latents = self.pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+                if capture_bank is not None and capture_stream is not None:
+                    capture_bank.finalize_stream(capture_stream)
+        finally:
+            if vel_hook is not None:
+                vel_hook.remove()
+
+        denoise_cuda_s = 0.0
+        if ev_den0 is not None:
+            ev_den1 = torch.cuda.Event(enable_timing=True)
+            ev_den1.record()
+            torch.cuda.synchronize(dev)
+            denoise_cuda_s = float(ev_den0.elapsed_time(ev_den1)) / 1000.0
+        denoise_s = time.perf_counter() - t_den0
+        resident_compute_s = max(0.0, denoise_s - ctx.resident_staging_excluded_s)
+
+        # --- Stage 6: VAE Decode ---
+        t_dec0 = time.perf_counter()
+        unpacked = self.pipe._unpack_latents(latents, height, width, self.pipe.vae_scale_factor).to(self.pipe.vae.dtype)
+        latents_mean = (
+            torch.tensor(self.pipe.vae.config.latents_mean).view(1, self.pipe.vae.config.z_dim, 1, 1, 1).to(unpacked.device, unpacked.dtype)
+        )
+        latents_std = 1.0 / torch.tensor(self.pipe.vae.config.latents_std).view(1, self.pipe.vae.config.z_dim, 1, 1, 1).to(
+            unpacked.device, unpacked.dtype
+        )
+        unpacked = unpacked / latents_std + latents_mean
+        decoded = self.pipe.vae.decode(unpacked, return_dict=False)[0][:, :, 0]
+        out_image = self.pipe.image_processor.postprocess(decoded, output_type="pil")[0].convert("RGB")
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        vae_decode_s = time.perf_counter() - t_dec0
+
+        total_request_s = time.perf_counter() - req_t0
+        h2d_bytes = ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else ctx.h2d_bytes
+        pool_stats = ctx.slot_pool.stats() if ctx.slot_pool is not None else None
+        ring_bytes = ctx.ring_buf.ring_cpu_bytes if ctx.ring_buf is not None else 0
+
+        # Release temporary GPU ring/pool buffers immediately
+        resident_gpu_bank.clear()
+        ctx.within_bank.clear()
+        ctx.ring_buf = None
+        ctx.slot_pool = None
+        gc.collect()
+        if dev.type == "cuda":
+            peak_vram_mib = float(torch.cuda.max_memory_allocated(dev) / (1024.0**2))
+            torch.cuda.empty_cache()
+        else:
+            peak_vram_mib = 0.0
+
+        mac_speedup = float(ctx.theoretical_native) / float(ctx.theoretical_method) if ctx.theoretical_method else 1.0
+        stats: dict[str, Any] = {
+            "arm": schedule.name,
+            "supply_mode": supply_mode,
+            "resident_mode": resident_mode,
+            "full_resident_required_gib": float(full_resident_required_bytes) / (1024.0**3),
+            "full_resident_fits_hbm": bool(full_resident_fits_hbm),
+            "resident_staging_excluded_s": float(ctx.resident_staging_excluded_s),
+            "resident_compute_s": float(resident_compute_s),
+            "group_sizes": list(ctx.group_sizes or []),
+            "n_text": ctx.n_text,
+            "theoretical_native_macs": ctx.theoretical_native,
+            "theoretical_method_macs": ctx.theoretical_method,
+            "theoretical_macs_speedup": mac_speedup,
+            "timings": {
+                "preprocess_s": preprocess_s,
+                "vit_s": sum(w for w, _ in vit_times),
+                "vit_cuda_s": sum(c for _, c in vit_times),
+                "vlm_llm_s": sum(w for w, _ in llm_times),
+                "vlm_llm_pos_s": sum(w for w, _ in llm_times[:pos_llm_count]),
+                "vlm_llm_neg_s": sum(w for w, _ in llm_times[pos_llm_count:]),
+                "encode_prompt_s": encode_prompt_s,
+                "vae_encode_s": vae_encode_s,
+                "vae_encode_cuda_s": vae_encode_cuda_s,
+                "frontend_s": frontend_s,
+                "denoise_s": denoise_s,
+                "denoise_cuda_s": denoise_cuda_s,
+                "resident_compute_s": float(resident_compute_s),
+                "vae_decode_s": vae_decode_s,
+                "total_request_s": total_request_s,
+                "h2d_sync_wait_s": ctx.h2d_sync_wait_s,
+            },
+            "h2d_bytes": int(h2d_bytes),
+            "ring_pinned_bytes": int(ring_bytes),
+            "slot_pool_stats": pool_stats,
+            "capture_bytes": int(capture_bank.nbytes) if capture_bank is not None else 0,
+            "capture_encode_s": float(capture_bank.encode_seconds) if capture_bank is not None else 0.0,
+            "capture_d2h_s": float(capture_bank.d2h_seconds) if capture_bank is not None else 0.0,
+            "peak_vram_mib": peak_vram_mib,
+            "frontend_cache": frontend_cache.stats() if frontend_cache is not None else {},
+            "cfg_velocity": velocity_tracker.summary() if velocity_tracker is not None else None,
+            "drift_records": ctx.drift_records,
+            "attn_mass_records": ctx.attn_mass_records,
+            "prompt_embeds_cpu": prompt_embeds.detach().cpu(),
+            "negative_prompt_embeds_cpu": negative_prompt_embeds.detach().cpu() if negative_prompt_embeds is not None else None,
+            "image_latents_cpu": image_latents.detach().cpu(),
+        }
+        return out_image, capture_bank, stats

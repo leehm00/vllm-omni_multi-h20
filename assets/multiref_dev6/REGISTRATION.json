@@ -1,0 +1,364 @@
+{
+  "schema": "multiref_probe_ad_20261216_v1",
+  "split": "dev_only",
+  "dataset": "OmniContext",
+  "excluded_sources": [
+    "research_runs/longcat_role_split_v2_20261202/QWEN_REGISTRATION_12.json",
+    "research_runs/longcat_role_split_v2_20261202/REGISTRATION_25.json",
+    "research_runs/noisy_candidate_transfer_20261108_v1/protocol.json",
+    "research_runs/noisy_candidate_transfer_20261108_v1/REGISTRATION.json",
+    "research_runs/ffn_budget_multiref_20261118_v1/REGISTRATION.json"
+  ],
+  "excluded_key_count": 112,
+  "excluded_hash_count": 342,
+  "settings": {
+    "model": "Qwen/Qwen-Image-Edit-2509",
+    "steps": 28,
+    "true_cfg_scale": 4.0,
+    "seed": 0,
+    "output_size": [
+      512,
+      512
+    ],
+    "reference_area": 262144,
+    "dtype": "bfloat16",
+    "warmup_steps": 8,
+    "reference_order_fixed": true
+  },
+  "cases": [
+    {
+      "id": "dev_mo1",
+      "split": "dev_only",
+      "key": "ba932d76-964c-4c10-be66-a3fe9cf022ae",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 153,
+      "p1_prompt": "A vintage-style globe rests on a sleek black marble countertop, while a striking red and white flower is placed in a small vase beside it, adding a touch of color to the modern kitchen. In the background, the soft lighting from pendant lights casts long shadows, creating a sense of depth and highlighting the geometric lines of the kitchen's minimalist design.",
+      "s1_prompt": "A vintage-style globe rests on a sleek black marble countertop, while a striking red and white flower is placed in a small clear glass vase beside it, with subtle water reflections on the marble surface and soft pendant lighting.",
+      "s2_prompt": "Move the vintage-style globe and the striking red and white flower onto a sunlit wooden library desk beside an open window overlooking a lush green garden.",
+      "p0_prompt": "Keep the provided reference images unchanged, preserving their identities and appearance.",
+      "wrong_img_partner": "dev_mo2",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/dev_mo1_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "5b95a236347f5e0f3cc9d92ae4f0945bcdacebc9c079da9c354ab06d1092a6c2",
+          "rgb_sha256": "e0cb95c695f464e63ea4707635a85a69434df736f782167f81d7fc64982a38a7",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "62b44318329e270c4b5706a206ad8c443a4e42c1fd0c7a8e03ce4afe7c9588ea",
+          "original_rgb_sha256": "b00d33b3926d530ded8be75481b468aecbea154db642ee7ca2ff8bae23b2f381"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/dev_mo1_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "cd17f5f6d52412cbe895032a51ca7e2e889ad5fe09022d0f674ae407ebd9c52f",
+          "rgb_sha256": "bc6435e503fa0ad029642de6830c15528c2d48335f5a974a52d6d7ffb25e9a2b",
+          "original_size": [
+            1024,
+            680
+          ],
+          "original_sha256": "6e7edf528f89797fdc9f4b557b42eeaae4314440017d152b618e81102f291ae8",
+          "original_rgb_sha256": "ded0192e172990163eb7d2ddba6abed5a2d224d2fe9a1605018e6aef3a371357"
+        }
+      ]
+    },
+    {
+      "id": "dev_mo2",
+      "split": "dev_only",
+      "key": "e78aba7d-1d5d-4bad-afd2-1dda015c0ccf",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 155,
+      "p1_prompt": "Position the bird on the edge of the vintage white table, perched alertly as if observing the floral arrangement in the vase, and place the wristwatch beside it on the table, contrasting its minimalist design against the rustic charm of the wooden surface.",
+      "s1_prompt": "Position the bird on the edge of the vintage white table, perched alertly as if observing the floral arrangement in the vase, and place the wristwatch beside it on the table, adding a soft warm rim light on the bird's feathers and the watch dial.",
+      "s2_prompt": "Move the bird and the wristwatch into a bright greenhouse studio on a stone bench beside terracotta pots, illuminated by crisp morning sunlight.",
+      "p0_prompt": "Keep the provided reference images unchanged, preserving their identities and appearance.",
+      "wrong_img_partner": "dev_mo1",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/dev_mo2_ref0.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "3237901d4ac35e935b19bdf5eb3e699dd2467752bab201a8a97c079f7192d4dd",
+          "rgb_sha256": "45d96b9f896c9beeb8b68f494238aa9cede4123e461ed81dbc04c29e18ee29d7",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "43f341467ec508f54c60c7fc3d947ceaa04129a978ccc0a3514a53593d2d3d83",
+          "original_rgb_sha256": "188267325999382ed05f12e59d2891892f79e5c59a199f62c15ae8d155033925"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/dev_mo2_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "4fe7af2dde741ab7d80a1b04e9dad49c0833c6bbe19f2a79d2af317183954376",
+          "rgb_sha256": "9fbb67f8f7a1a473fd3ffeff01fcbbf800f862461a8482bb6403df042b22af0b",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "d58b9b96ede69308555d0d457149f0ea6f4aa3fcf31545e40cbfa3236503d0ef",
+          "original_rgb_sha256": "60fa150276350923ed46a2fd035a5664b08b3275de5ffd117bba30fe2ee70172"
+        }
+      ]
+    },
+    {
+      "id": "dev_sc1",
+      "split": "dev_only",
+      "key": "d0e9ac8c-39dd-4baa-94f8-180ffdf664b8",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 52,
+      "p1_prompt": "He takes photos in the room.",
+      "s1_prompt": "He takes photos in the room, smiling slightly while holding the camera steady near eye level with soft indoor window light.",
+      "s2_prompt": "Instead of taking photos inside the room, have him stand near the doorway looking out toward a snowy courtyard in cool evening light, keeping his appearance and outfit consistent.",
+      "p0_prompt": null,
+      "wrong_img_partner": "dev_sc2",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/dev_sc1_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "555191ae9c0c1d4104403843d90dffcb27655b0dd03791445bd544f6d2821605",
+          "rgb_sha256": "bf7c1335bcec576e0f8b5da6091a8699c3621244e103ce89248e988c451f00bf",
+          "original_size": [
+            400,
+            600
+          ],
+          "original_sha256": "bad751a7e7561b02d7966a246fd184ad006eb029580bba068db4cc61f112b864",
+          "original_rgb_sha256": "984c52ba5b2b3004cb79fdc2743eebf80cf8305a79a9141f0f693d7e20991247"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/dev_sc1_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "1c5c67c60a62c877048aa26925e1df536c4826a4563e6380b527fa49693dbc23",
+          "rgb_sha256": "7b385b8d0b499f6c545bae8fc8acba27f043326bed498819c0f9dd6fd8352a45",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "715ff89cadd4bb5fb28503425397c5cd100b9cfd5e04a04120ecaa8cab4f8b76",
+          "original_rgb_sha256": "3ffb88e47ca1d0c21c265cf5b8bba903512058b43752ca78bf794fa86161f8f6"
+        }
+      ]
+    },
+    {
+      "id": "dev_sc2",
+      "split": "dev_only",
+      "key": "17458c37-830f-4cbb-981b-30796c07019e",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 69,
+      "p1_prompt": "Please have the man from the first photo play chess in the context in the second figure.",
+      "s1_prompt": "Please have the man from the first photo play chess in the context in the second figure, leaning forward thoughtfully with a wooden knight piece in his right hand.",
+      "s2_prompt": "Instead of playing chess, have the man from the first photo stand by the glass wall of the room in the second figure holding a warm mug of coffee under golden sunset light.",
+      "p0_prompt": null,
+      "wrong_img_partner": "dev_sc1",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/dev_sc2_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "d43fd7418eb8df3a44ed4a5e530eb78e0ca5d23e9a44c27ac715f0fad299c405",
+          "rgb_sha256": "d61c5c6af7b1da5e200d0d81655f90947730197ce5461f349e8fa2d09e07cf01",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "5cb316032900d514101f8299a9162050a266007ce03f2a6ca364c1f28a13465b",
+          "original_rgb_sha256": "fefc367cb31a78df219b7ab6ce2434b62b1df9dab5f53eb9550ae35ae612ee82"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/dev_sc2_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "597e0aa2e5652288ae18c636549f1638a2e8c48da3cbffca633a5130c05a10fe",
+          "rgb_sha256": "bfd3d82ebe489a4e7a102dd0441c8870d4b4fa8e4665c670e32beaff3437a86c",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "34c78fbe7af5596f3a55ac0fa4e7c22d77450a3b54c209922fd30249f9ca6ce6",
+          "original_rgb_sha256": "fc593366d63ff09866c666b69bc2ce7e5d3bbfbac636559784b066b457d62636"
+        }
+      ]
+    },
+    {
+      "id": "dev_mc1",
+      "split": "dev_only",
+      "key": "17ec89f6-c432-424e-b897-e79d531ecc73",
+      "task_type": "multi_character",
+      "reference_count": 3,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 147,
+      "p1_prompt": "Have the human from the first picture, the person in image 2, and the person in the third picture stand together, holding a large, ancient map, with the man from the first picture pointing to a spot on the map, all of them leaning in with curiosity and excitement.",
+      "s1_prompt": "Have the human from the first picture, the person in image 2, and the person in the third picture stand together holding the large ancient map under warm lantern light, with crisp parchment details.",
+      "s2_prompt": "Place the human from the first picture, the person in image 2, and the person in the third picture sitting around a wooden café table outdoors, smiling and talking over cups of coffee.",
+      "p0_prompt": null,
+      "wrong_img_partner": null,
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/dev_mc1_ref0.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "162b8bea57e13a3164f8135d44f401b23ba4a405dd12faaebe7457676a915c91",
+          "rgb_sha256": "d94884603bca5d142300396c7618e7d63fcfbbf9e0acd234f7f50a1383687f8e",
+          "original_size": [
+            683,
+            1024
+          ],
+          "original_sha256": "aec911c7d8b11ac4fbdf570713a6da03968caa2cc085f11cbe819d3648b9ded6",
+          "original_rgb_sha256": "e334b5fbd1cdbb0e13865e3caee8e3a1eb47aaaf374ca8db32e4ed305a77decf"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/dev_mc1_ref1.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "aa14cb38290fa3213631a7157a9d9e636b4316c4826d956f4e8b258c3b674c07",
+          "rgb_sha256": "ad18d4e979ef68b84bd2fe4b2cb833ebdff29b3c22dcc2b6513433897d14d87b",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "330397ac4f654bef97fdbec1536be49d5296fcfb1da33dbf6edd6ea339285b5e",
+          "original_rgb_sha256": "67edd88279b44e9232ca99a9b3a7801bfcca40b2e89052eeceffbed14332c81e"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/dev_mc1_ref2.png",
+          "size": [
+            416,
+            640
+          ],
+          "expected_tokens": 1040,
+          "sha256": "ecda3c5d722c2cb59a63b3cc98d306a128e8de00ac9c8c6fbb4d408fbf732425",
+          "rgb_sha256": "2cc4541d9d3ed3a485b8f539e720f27ad8881f83a3f0094bbce2b1553dfe2708",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "f59ed7d463e3d999ae8df3e34539a8e5666b96bf5493d6256241d420a9c46141",
+          "original_rgb_sha256": "e9f26aa74f55fc930ab7054348d31399cd7e26d3cfdd4e295a9affc76216d20f"
+        }
+      ]
+    },
+    {
+      "id": "dev_sco1",
+      "split": "dev_only",
+      "key": "c384a8ed-a661-453b-ae74-6905b385b4f1",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 152,
+      "p1_prompt": "She sits on the gray sofa in the stylish interior, cosplaying as a character with white hair and holding a sunflower.",
+      "s1_prompt": "She sits on the gray sofa in the stylish interior, cosplaying as a character with white hair and holding the bright yellow sunflower gently near her shoulder with soft window highlights.",
+      "s2_prompt": "Have her stand near the tall window in the stylish interior while holding the sunflower in a woven basket under warm late-afternoon sunlight.",
+      "p0_prompt": null,
+      "wrong_img_partner": null,
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/dev_sco1_ref0.png",
+          "size": [
+            544,
+            480
+          ],
+          "expected_tokens": 1020,
+          "sha256": "483ccedfc898526736ffbc81f7c1d451d183e810069f3075b96f13b5e2eaa1a1",
+          "rgb_sha256": "38efcb09a70fb3b5f46b98f38825753250b003063c0b685cecfd56cf4f00dd19",
+          "original_size": [
+            1024,
+            860
+          ],
+          "original_sha256": "047f72be256ff35c80901f574e8662e09bcb9503e34fa2c6e20c404a5b4685d2",
+          "original_rgb_sha256": "73397e2413ccbcea6679c3cf5cc59d5d6f4afdfc6fd5815836841bfca37ebb05"
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/dev_sco1_ref1.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "07404805a20f71aad0d13508abfe460abae3fe9d23eb2d3be81853cfd3ea7ab5",
+          "rgb_sha256": "07bb36a43b8bf5d59a434e3d95aa37d9cc1a0bd742456ccdcb8826ce363d0dab",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "821cec8cfd992008c23e5c80cf699e39e396f906e11e6fb0f1400468027c01f2",
+          "original_rgb_sha256": "a9a3fff3afee8a2e4088174e1497915c3180076a966cd9d34aebc79cde1d78f9"
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/dev_sco1_ref2.png",
+          "size": [
+            640,
+            416
+          ],
+          "expected_tokens": 1040,
+          "sha256": "aa316e33ee41e680c415437eae7092510cf91e8006a18cd815303b52f7ee4efe",
+          "rgb_sha256": "2a2735f8279cd4f69dab946a63942039c14ccbbfb43259a059a62e86001bfce4",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "2e8ca32f9656fa065069f6d7a25a724910a7355f89641851cddb12d9000cc8f7",
+          "original_rgb_sha256": "df8c74207250e19586ae8b1f7eecef43c3474a39698fb2bc39a774b610536b00"
+        }
+      ]
+    }
+  ]
+}

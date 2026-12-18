@@ -1,0 +1,696 @@
+{
+  "schema": "multiref_frontend_c1c2_registration_v1",
+  "split": "dev_only",
+  "selection_seed": "multiref-frontend-c1c2-20261216-v1",
+  "excluded_sources": [
+    "research_runs/longcat_role_split_v2_20261202/QWEN_REGISTRATION_12.json",
+    "research_runs/noisy_candidate_transfer_20261108_v1/protocol.json",
+    "research_runs/noisy_candidate_transfer_20261108_v1/REGISTRATION.json",
+    "research_runs/ffn_budget_multiref_20261118_v1/REGISTRATION.json"
+  ],
+  "excluded_key_count": 52,
+  "excluded_sha_count": 125,
+  "model": {
+    "name": "Qwen-Image-Edit-2509",
+    "path": "/mnt/sdb/homie/models/Qwen/Qwen-Image-Edit-2509",
+    "clip_path": "/mnt/sdb/homie/models/clip-vit-base-patch32",
+    "steps": 28,
+    "true_cfg_scale": 4.0,
+    "negative_prompt": "",
+    "dtype": "bfloat16",
+    "seed": 0
+  },
+  "cases": [
+    {
+      "id": "dev_k1",
+      "split": "dev_only",
+      "reference_count": 1,
+      "images": [
+        {
+          "original_sha256": "b44a0368b89da2ac56ca2578f9cd6960e74e94ea5988fa7a16fcd0ee6f6c6fcf",
+          "original_rgb_sha256": "ae085bc83eb7c1850538137ef31dffba5d843a3604245f518e74a640fccb4289",
+          "original_size": [
+            768,
+            1024
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k1_ref0.png",
+              "sha256": "1e1bb93463d9ebd08d9cb83ea7658dc0eca9f1844ab48bbe09cdeacf6b7d4b52",
+              "rgb_sha256": "5fe9e741ec0e51e0605f7b77d885a96115464fb706f42a4314c14da935b29543",
+              "size": [
+                448,
+                576
+              ],
+              "expected_vae_tokens": 1008
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k1_ref0.png",
+              "sha256": "9e12f329d461b43d1b523d18c78877f0bc3ae6810e8aa43bc7b91c6dbe5284e3",
+              "rgb_sha256": "93a5d6e9c74dc4b3c8393de935021ed25cb6f2952b6d4b57eda66dca6e8b3be2",
+              "size": [
+                896,
+                1184
+              ],
+              "expected_vae_tokens": 4144
+            }
+          }
+        }
+      ],
+      "prompts": {
+        "P1": "Several eggs are scattered across the steps of a narrow wooden staircase, with yolk dripping down the edges and pooling unevenly on lower steps. Shards of shell cling to the risers, and the morning light from a nearby window creates long shadows and glistening highlights on the slick surfaces. A crumpled grocery bag lies at the top of the stairs, hinting at a recent accident, while the polished banister reflects the chaotic scene.",
+        "P2_local": "Keep Picture 1's main subject unchanged and add a small red ribbon beside it.",
+        "P2_global": "Place Picture 1 in a warm golden-hour sunset scene with soft atmospheric lighting."
+      },
+      "metadata": {
+        "source_keys": [
+          "4d218038-bd71-4c9f-90f8-fe17b00e65ce"
+        ],
+        "task_type": "single_object"
+      }
+    },
+    {
+      "id": "dev_k2",
+      "split": "dev_only",
+      "reference_count": 2,
+      "images": [
+        {
+          "original_sha256": "66ac1baf299c36c5b6d191f60deb3ce16d69aaf7cc04132bb8f747663cdce6ad",
+          "original_rgb_sha256": "b7bd6a72dc76899c7996fe72bc07108deb9b646cff40f8bd8d24faf893bea489",
+          "original_size": [
+            1024,
+            682
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k2_ref0.png",
+              "sha256": "a4ed94bc33fcf33921a371dae8e1665b76b630ef18b87cd8d086aeb21a3a8e2d",
+              "rgb_sha256": "af304a2162af45cc97d45a08141ee5f96db2d35420d32d130cde5d48b48be665",
+              "size": [
+                640,
+                416
+              ],
+              "expected_vae_tokens": 1040
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k2_ref0.png",
+              "sha256": "ebf76f45c05217e815b72b3426eedde3df8aa1af1977d07864ea94cbba7fd176",
+              "rgb_sha256": "14d2b1d75170a7c291e82304057423d93f85c1891155f425cc5f7c21d66eaebb",
+              "size": [
+                1248,
+                832
+              ],
+              "expected_vae_tokens": 4056
+            }
+          }
+        },
+        {
+          "original_sha256": "f90e331f9ede579d5dbae04740ba7e4d30059706680de5124a2ae211ac6327b2",
+          "original_rgb_sha256": "573bac362911c14ceb689d8dee784e08d9481e2e19f186f44af435e9aa89a2fe",
+          "original_size": [
+            1024,
+            682
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k2_ref1.png",
+              "sha256": "82b8b399bd17f7c2bb8b1daa4b1f8bbe5852aef93aa371ca29bd46fc78ee8294",
+              "rgb_sha256": "a5c50b725fd79f1aabd744a5128730f289d1e2ba6272955dadb9ff2b0498524b",
+              "size": [
+                640,
+                416
+              ],
+              "expected_vae_tokens": 1040
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k2_ref1.png",
+              "sha256": "1b5b9e83b3426f1b370e95799ba2f9a97acc5ff5eee2f30b471465fef5d8c10b",
+              "rgb_sha256": "6656e916b8695cee6c65cba270c0423208a29523bb55205e86eeeb8852f3de92",
+              "size": [
+                1248,
+                832
+              ],
+              "expected_vae_tokens": 4056
+            }
+          }
+        }
+      ],
+      "prompts": {
+        "P1": "The bouquet of red roses is placed on the altar in the modern church scene, while the lion rests peacefully in one of the pews.",
+        "P2_local": "Keep Picture 1 and Picture 2 as arranged, and add a small ceramic mug next to Picture 1.",
+        "P2_global": "Render the combined scene from Picture 1 and Picture 2 under warm evening indoor lighting."
+      },
+      "metadata": {
+        "source_keys": [
+          "d57a3948-7f21-48ac-abba-f0dab869a9ea"
+        ],
+        "task_type": "multi_object"
+      }
+    },
+    {
+      "id": "dev_k3",
+      "split": "dev_only",
+      "reference_count": 3,
+      "images": [
+        {
+          "original_sha256": "3a94bd35a7e691c64bec2b6f2fff3a1246ed528fac417abc618f8fa9cb00f08f",
+          "original_rgb_sha256": "99f595fc61e411dc5d071b943d501a22a4258e0ce5bbe7f3f74f1029bd993e66",
+          "original_size": [
+            1023,
+            682
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k3_ref0.png",
+              "sha256": "62b32da2f06d829fc6503e39058cfa359adb837b57f27d1b4e057d55cf6b367a",
+              "rgb_sha256": "bd2286ddc950c648a405c30d1563a50657815ef434b52b46a9fe4640f45c8ceb",
+              "size": [
+                640,
+                416
+              ],
+              "expected_vae_tokens": 1040
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k3_ref0.png",
+              "sha256": "f00023e828241daf45f95de1eb3def48bb9eefed5afcc89365afaf8854401558",
+              "rgb_sha256": "76fac5aec7cb010320a8d147a413a21d5e953442cf267fc0dd7126e979aaf95b",
+              "size": [
+                1248,
+                832
+              ],
+              "expected_vae_tokens": 4056
+            }
+          }
+        },
+        {
+          "original_sha256": "88216b6dce4f8de1841a3f617f3e2f5d9d1ffcdbf2a4e92c495e7a96936f4e04",
+          "original_rgb_sha256": "97c5fe0cdc8b0c684ae3f7b1e21acb34642de48ab7f0a300887d01cc90518ad0",
+          "original_size": [
+            800,
+            533
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k3_ref1.png",
+              "sha256": "1c091f3b173c8743a1dd016eeaa9b8aa2e6ba0517abddf313be4d97ae5fbb760",
+              "rgb_sha256": "33e71c9973e39f2e0fb4b9938680e128d5298c93a365d1eb93e93e9ed32d89a4",
+              "size": [
+                640,
+                416
+              ],
+              "expected_vae_tokens": 1040
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k3_ref1.png",
+              "sha256": "c6e03468faef34cbc4ffd54c17064a99fe60f577a29137b298dfc559d305925e",
+              "rgb_sha256": "eafb3d2ff9ac92c6fcf89f605e3d89c59af1034ae1d5ffddd59c289b77341355",
+              "size": [
+                1248,
+                832
+              ],
+              "expected_vae_tokens": 4056
+            }
+          }
+        },
+        {
+          "original_sha256": "76941b8ccef3b56b5f743541f6b13dbde2b075674af73c29133405fd5848cb04",
+          "original_rgb_sha256": "96b1cfbbd00ef648b57d5d04f298533f9376b83345d70120f490234c8952bf7e",
+          "original_size": [
+            1024,
+            682
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k3_ref2.png",
+              "sha256": "1fc1ae6ab0dbb8f4931671e5df76db9452e08989fac56f3e6cc00ee474b26afc",
+              "rgb_sha256": "7c9efcf36bd450facfe52da5d5e873bf6b13a314e63f741cf9596819393df559",
+              "size": [
+                640,
+                416
+              ],
+              "expected_vae_tokens": 1040
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k3_ref2.png",
+              "sha256": "7a7df71aad13eb2af74e4e5a856354007a7fc0eac3509d60042bc23c6d25d850",
+              "rgb_sha256": "a0fd57894ace14675a36417d2a83a1f174dfa35ad278ba7f08b90046bb6816a6",
+              "size": [
+                1248,
+                832
+              ],
+              "expected_vae_tokens": 4056
+            }
+          }
+        }
+      ],
+      "prompts": {
+        "P1": "A person in a plaid shirt sits comfortably in a vintage-style room, with a Steller's sea eagle perched gracefully on a nearby table, both taking in the cozy atmosphere.",
+        "P2_local": "Keep the composition of Picture 1, Picture 2, and Picture 3, and add a small potted plant near the corner.",
+        "P2_global": "Transform the combined scene of Picture 1, Picture 2, and Picture 3 to a crisp snowy winter morning mood."
+      },
+      "metadata": {
+        "source_keys": [
+          "fb034e92-ac94-40f6-80a6-4e93814deec0"
+        ],
+        "task_type": "scene_character_object"
+      }
+    },
+    {
+      "id": "dev_k4",
+      "split": "dev_only",
+      "reference_count": 4,
+      "images": [
+        {
+          "original_sha256": "bcb1ec6178f7ac38ee3b5e9be4465f08d0592da78a84ec9750465c0a8cbee64c",
+          "original_rgb_sha256": "b0d0b6e22a967926024bb3bd79f66ba393bd475926abcc90ea0ec5bdf751b0e3",
+          "original_size": [
+            1024,
+            682
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k4_ref0.png",
+              "sha256": "6b34102eda188443ede12f63830a54dfce938c81ba3344bf7e462b8abbdb9b01",
+              "rgb_sha256": "513d685a9265b72458852fa95f6feb293eff11e8f3b6e1c1bfbc2b264302afc7",
+              "size": [
+                640,
+                416
+              ],
+              "expected_vae_tokens": 1040
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k4_ref0.png",
+              "sha256": "7cf2b3be601ff5976d83af29065149e2915565a1a2e9d5988bcd3acc42f1832e",
+              "rgb_sha256": "bd0721508f540f1a5d6d0ce70d4797ac8806bf50538c823b4deae324bdd9d9ef",
+              "size": [
+                1248,
+                832
+              ],
+              "expected_vae_tokens": 4056
+            }
+          }
+        },
+        {
+          "original_sha256": "77137afdfaadc2f4e99ef009e7a118d2e8a9a3b8eb4c4ae53e0c483836d720cd",
+          "original_rgb_sha256": "af5f692e0b554a6a1470fd778b27c5e891c53c8c944b3e78ad2817eeceb1a9a9",
+          "original_size": [
+            1024,
+            682
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k4_ref1.png",
+              "sha256": "45fa8add551e8423374d4ff87330008c7985e139a42da45eb317675c7a6d3279",
+              "rgb_sha256": "b73c51236db18585c1bffcba5693e6be900d0898abc642a6e680335f565236ac",
+              "size": [
+                640,
+                416
+              ],
+              "expected_vae_tokens": 1040
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k4_ref1.png",
+              "sha256": "73f6d0dd821c6ae1d76a0937352739c84de968f379b90c28d7a851caaa2d9608",
+              "rgb_sha256": "5dd407a1d0adef99fe057b9d4f7e83deb5de18f0d6f1d53746e3a47bec63a88a",
+              "size": [
+                1248,
+                832
+              ],
+              "expected_vae_tokens": 4056
+            }
+          }
+        },
+        {
+          "original_sha256": "5100ec45af00e803d3fb69c7278bbb62f7a6d3dbd4fbf9a8f510bc5ce8c6aa09",
+          "original_rgb_sha256": "7e02ec0a7b6ba90f528672169a7342d150baa4adf28a523786d912991a6b31db",
+          "original_size": [
+            1024,
+            768
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k4_ref2.png",
+              "sha256": "e508e88e28e834cf2c502ad47f6de67d91fbc168d3fc6863e34ef2f63c174267",
+              "rgb_sha256": "4289fe542ba7d2e48157c70c4031739f12e75bea7ad863bfcebdf7bb773d1585",
+              "size": [
+                576,
+                448
+              ],
+              "expected_vae_tokens": 1008
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k4_ref2.png",
+              "sha256": "04c03903bb02c2a4a11db336a106e59239893cd453607affca1456eb14a6d56f",
+              "rgb_sha256": "c81c53e73d0e5e5a8d188d45672b44c72760dda92d1ae701870c3313ce7b779c",
+              "size": [
+                1184,
+                896
+              ],
+              "expected_vae_tokens": 4144
+            }
+          }
+        },
+        {
+          "original_sha256": "e08256c6fb304710d93a57a7b7edb3ca46f8f281a302bbbc8b16566465c6d5f3",
+          "original_rgb_sha256": "666b6127c38a12e0e61f1b5f1f0b72a0dad22939ca6963b64915bac768ecdd45",
+          "original_size": [
+            1023,
+            825
+          ],
+          "variants": {
+            "512": {
+              "path": "inputs/512/dev_k4_ref3.png",
+              "sha256": "94bf899f544d1c2a259afef1e84750526278e5dacfe78e1248cea1c46c68901c",
+              "rgb_sha256": "36bbe22b6b11f5912b054a03ca787be7a2a37961e69c55b280057cde9da5522b",
+              "size": [
+                576,
+                448
+              ],
+              "expected_vae_tokens": 1008
+            },
+            "1024": {
+              "path": "inputs/1024/dev_k4_ref3.png",
+              "sha256": "f971f29076e4a42d994aaf0238cdcd66a0d7fbbf18f66394aca9dd18d5c6ff10",
+              "rgb_sha256": "f1c170bade3cdd1bbdf36df2419d91cc45ee81a65fe525e380bd6cd0a1c81c08",
+              "size": [
+                1152,
+                928
+              ],
+              "expected_vae_tokens": 4176
+            }
+          }
+        }
+      ],
+      "prompts": {
+        "P1": "In the scene from Picture 2, place the person from Picture 1 standing beside the object from Picture 3 and the object from Picture 4 in a natural composition.",
+        "P2_local": "Keep Picture 1, Picture 2, Picture 3, and Picture 4 in place, and brighten the foreground shadows slightly.",
+        "P2_global": "Re-light the full four-reference scene of Picture 1, Picture 2, Picture 3, and Picture 4 in soft cinematic twilight."
+      },
+      "metadata": {
+        "source_keys": [
+          "91a2f9a4-d918-400e-b1c4-b16f9886bc20",
+          "fe1b8668-e918-40b9-9c64-3dfa4d21e6c9"
+        ],
+        "task_type": "composed_4ref_dev"
+      }
+    }
+  ],
+  "swap_pairs": [
+    {
+      "id": "swap2",
+      "split": "dev_only",
+      "reference_count": 2,
+      "base_case_id": "dev_k2",
+      "A": {
+        "original_sha256": "66ac1baf299c36c5b6d191f60deb3ce16d69aaf7cc04132bb8f747663cdce6ad",
+        "original_rgb_sha256": "b7bd6a72dc76899c7996fe72bc07108deb9b646cff40f8bd8d24faf893bea489",
+        "original_size": [
+          1024,
+          682
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/dev_k2_ref0.png",
+            "sha256": "a4ed94bc33fcf33921a371dae8e1665b76b630ef18b87cd8d086aeb21a3a8e2d",
+            "rgb_sha256": "af304a2162af45cc97d45a08141ee5f96db2d35420d32d130cde5d48b48be665",
+            "size": [
+              640,
+              416
+            ],
+            "expected_vae_tokens": 1040
+          },
+          "1024": {
+            "path": "inputs/1024/dev_k2_ref0.png",
+            "sha256": "ebf76f45c05217e815b72b3426eedde3df8aa1af1977d07864ea94cbba7fd176",
+            "rgb_sha256": "14d2b1d75170a7c291e82304057423d93f85c1891155f425cc5f7c21d66eaebb",
+            "size": [
+              1248,
+              832
+            ],
+            "expected_vae_tokens": 4056
+          }
+        }
+      },
+      "B": {
+        "original_sha256": "f90e331f9ede579d5dbae04740ba7e4d30059706680de5124a2ae211ac6327b2",
+        "original_rgb_sha256": "573bac362911c14ceb689d8dee784e08d9481e2e19f186f44af435e9aa89a2fe",
+        "original_size": [
+          1024,
+          682
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/dev_k2_ref1.png",
+            "sha256": "82b8b399bd17f7c2bb8b1daa4b1f8bbe5852aef93aa371ca29bd46fc78ee8294",
+            "rgb_sha256": "a5c50b725fd79f1aabd744a5128730f289d1e2ba6272955dadb9ff2b0498524b",
+            "size": [
+              640,
+              416
+            ],
+            "expected_vae_tokens": 1040
+          },
+          "1024": {
+            "path": "inputs/1024/dev_k2_ref1.png",
+            "sha256": "1b5b9e83b3426f1b370e95799ba2f9a97acc5ff5eee2f30b471465fef5d8c10b",
+            "rgb_sha256": "6656e916b8695cee6c65cba270c0423208a29523bb55205e86eeeb8852f3de92",
+            "size": [
+              1248,
+              832
+            ],
+            "expected_vae_tokens": 4056
+          }
+        }
+      },
+      "A_prime": {
+        "original_sha256": "5435747e2376232adaf973325aa4add414f56e98455df607f450ffbc1dc7171a",
+        "original_rgb_sha256": "79dcfd80a8c7a274a697d1e54c6aa21109383d24554d6d40de339d062ba82589",
+        "original_size": [
+          1024,
+          680
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/swap2_a_prime.png",
+            "sha256": "68a2cf9ceef1b1164dfd15c56f49ee6dc2782e5b9d854143f68467dfa488b307",
+            "rgb_sha256": "5a6f07bfc5c8f764bd529bef189e2561621614fd120f06ca16908db52ec5f722",
+            "size": [
+              640,
+              416
+            ],
+            "expected_vae_tokens": 1040
+          },
+          "1024": {
+            "path": "inputs/1024/swap2_a_prime.png",
+            "sha256": "f030de9d29c7d1af9e739dd76f75c17c420c2802bee682b071363e0bf08d48a9",
+            "rgb_sha256": "fd1a8e38f03182726cf6b9f60e0ee7937d4386da06f8ee74cf3b9589c07de215",
+            "size": [
+              1248,
+              832
+            ],
+            "expected_vae_tokens": 4056
+          }
+        }
+      },
+      "B_prime": {
+        "original_sha256": "5404d20b8b40366c6a991081469693fc3388002a8c5b1519fc3fea5ee6af47d3",
+        "original_rgb_sha256": "3af0bdbefed85dae65bbf2c32d8821fe28b9ee4763686377b1748d46404a94c1",
+        "original_size": [
+          1024,
+          725
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/swap2_b_prime.png",
+            "sha256": "4e354650ee40836184a0e1c05dbf9df57c2e58b5c3626e421ee1bf58ea6a01ad",
+            "rgb_sha256": "7a200b69cf19899214734df97a481ca8c9073f76a474131a8eddeedb22496392",
+            "size": [
+              608,
+              416
+            ],
+            "expected_vae_tokens": 988
+          },
+          "1024": {
+            "path": "inputs/1024/swap2_b_prime.png",
+            "sha256": "a50de06df53b279be1c62b841f92226cc3f9c698aa3f0cd074350b05af6ac889",
+            "rgb_sha256": "e5805b264de7aff8c3577e674d89710cb51500b8436d2377d44b869df4b6f98e",
+            "size": [
+              1216,
+              864
+            ],
+            "expected_vae_tokens": 4104
+          }
+        }
+      },
+      "head_swap_prompt": "Place the subject from Picture 1 together with the subject from Picture 2 on a clean wooden tabletop in soft daylight.",
+      "tail_swap_prompt": "Place the subject from Picture 1 together with the object from Picture 2 on a clean wooden tabletop in soft daylight.",
+      "metadata": {
+        "base_key": "d57a3948-7f21-48ac-abba-f0dab869a9ea",
+        "a_prime_key": "8dbb6ee5-e326-4239-a5ab-59f2e101b02e",
+        "b_prime_key": "862dc7f1-5f5d-4361-bc2d-c6e6e0392a76"
+      }
+    },
+    {
+      "id": "swap3",
+      "split": "dev_only",
+      "reference_count": 3,
+      "base_case_id": "dev_k3",
+      "A": {
+        "original_sha256": "3a94bd35a7e691c64bec2b6f2fff3a1246ed528fac417abc618f8fa9cb00f08f",
+        "original_rgb_sha256": "99f595fc61e411dc5d071b943d501a22a4258e0ce5bbe7f3f74f1029bd993e66",
+        "original_size": [
+          1023,
+          682
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/dev_k3_ref0.png",
+            "sha256": "62b32da2f06d829fc6503e39058cfa359adb837b57f27d1b4e057d55cf6b367a",
+            "rgb_sha256": "bd2286ddc950c648a405c30d1563a50657815ef434b52b46a9fe4640f45c8ceb",
+            "size": [
+              640,
+              416
+            ],
+            "expected_vae_tokens": 1040
+          },
+          "1024": {
+            "path": "inputs/1024/dev_k3_ref0.png",
+            "sha256": "f00023e828241daf45f95de1eb3def48bb9eefed5afcc89365afaf8854401558",
+            "rgb_sha256": "76fac5aec7cb010320a8d147a413a21d5e953442cf267fc0dd7126e979aaf95b",
+            "size": [
+              1248,
+              832
+            ],
+            "expected_vae_tokens": 4056
+          }
+        }
+      },
+      "B": {
+        "original_sha256": "88216b6dce4f8de1841a3f617f3e2f5d9d1ffcdbf2a4e92c495e7a96936f4e04",
+        "original_rgb_sha256": "97c5fe0cdc8b0c684ae3f7b1e21acb34642de48ab7f0a300887d01cc90518ad0",
+        "original_size": [
+          800,
+          533
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/dev_k3_ref1.png",
+            "sha256": "1c091f3b173c8743a1dd016eeaa9b8aa2e6ba0517abddf313be4d97ae5fbb760",
+            "rgb_sha256": "33e71c9973e39f2e0fb4b9938680e128d5298c93a365d1eb93e93e9ed32d89a4",
+            "size": [
+              640,
+              416
+            ],
+            "expected_vae_tokens": 1040
+          },
+          "1024": {
+            "path": "inputs/1024/dev_k3_ref1.png",
+            "sha256": "c6e03468faef34cbc4ffd54c17064a99fe60f577a29137b298dfc559d305925e",
+            "rgb_sha256": "eafb3d2ff9ac92c6fcf89f605e3d89c59af1034ae1d5ffddd59c289b77341355",
+            "size": [
+              1248,
+              832
+            ],
+            "expected_vae_tokens": 4056
+          }
+        }
+      },
+      "C": {
+        "original_sha256": "76941b8ccef3b56b5f743541f6b13dbde2b075674af73c29133405fd5848cb04",
+        "original_rgb_sha256": "96b1cfbbd00ef648b57d5d04f298533f9376b83345d70120f490234c8952bf7e",
+        "original_size": [
+          1024,
+          682
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/dev_k3_ref2.png",
+            "sha256": "1fc1ae6ab0dbb8f4931671e5df76db9452e08989fac56f3e6cc00ee474b26afc",
+            "rgb_sha256": "7c9efcf36bd450facfe52da5d5e873bf6b13a314e63f741cf9596819393df559",
+            "size": [
+              640,
+              416
+            ],
+            "expected_vae_tokens": 1040
+          },
+          "1024": {
+            "path": "inputs/1024/dev_k3_ref2.png",
+            "sha256": "7a7df71aad13eb2af74e4e5a856354007a7fc0eac3509d60042bc23c6d25d850",
+            "rgb_sha256": "a0fd57894ace14675a36417d2a83a1f174dfa35ad278ba7f08b90046bb6816a6",
+            "size": [
+              1248,
+              832
+            ],
+            "expected_vae_tokens": 4056
+          }
+        }
+      },
+      "A_prime": {
+        "original_sha256": "241897796f36dcbc5fe80172dfd592b62c2280d616d5740a3241dd479b71f910",
+        "original_rgb_sha256": "39ad87488015f78d9fb667870cf8332edc20817708e75acb59de0a229c1226ce",
+        "original_size": [
+          682,
+          1024
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/swap3_a_prime.png",
+            "sha256": "e631d480320512deadf310d690ce3373183f0b34c75d6e612de9ddbd5b4242b6",
+            "rgb_sha256": "551164eff97b0042acfd04e6c0149858d20919a25854dba92ef85e927e57e7aa",
+            "size": [
+              416,
+              640
+            ],
+            "expected_vae_tokens": 1040
+          },
+          "1024": {
+            "path": "inputs/1024/swap3_a_prime.png",
+            "sha256": "b78b287545b8446ddd0c700be4825854e86eea70c7e594c2c8e1e15fd0c672e6",
+            "rgb_sha256": "ae333876cdf0d03b41f1a1f5040b1e8109e644ca2524e6b10338a035c7d09b52",
+            "size": [
+              832,
+              1248
+            ],
+            "expected_vae_tokens": 4056
+          }
+        }
+      },
+      "C_prime": {
+        "original_sha256": "9ee2a87ba7d2d5f6782a00320d18e6ad712e6277e350a61538dace1425e58870",
+        "original_rgb_sha256": "5bc0a189c2f690064dfa2b62fb80745a251bf8a74721049ff6bef85f9b7799b5",
+        "original_size": [
+          1024,
+          768
+        ],
+        "variants": {
+          "512": {
+            "path": "inputs/512/swap3_c_prime.png",
+            "sha256": "f09e83890666deba17b463923c5d12065f8c0a65efbaab28dc3dd0a97a0c732d",
+            "rgb_sha256": "b1fad0b55c9498a0a7def02c48cef7aa98b89124f93419ab31f47695825cf051",
+            "size": [
+              576,
+              448
+            ],
+            "expected_vae_tokens": 1008
+          },
+          "1024": {
+            "path": "inputs/1024/swap3_c_prime.png",
+            "sha256": "eaf5e303816b8b5498816f935fa4795f37e97f3021400a01eb75a00e3b1bc65b",
+            "rgb_sha256": "573f24ef6429ad51f0450a9662c61817c246c29a36af836a120fd5d0fe6aeca7",
+            "size": [
+              1184,
+              896
+            ],
+            "expected_vae_tokens": 4144
+          }
+        }
+      },
+      "head_swap_prompt": "Have the person from Picture 1 stand inside the scene from Picture 2 while holding the item from Picture 3.",
+      "tail_swap_prompt": "Have the person from Picture 1 stand inside the scene from Picture 2 while holding the item from Picture 3.",
+      "metadata": {
+        "base_key": "fb034e92-ac94-40f6-80a6-4e93814deec0",
+        "a_prime_key": "d9fe622a-3991-48b0-8fe8-f5d5c0df2ef1",
+        "c_prime_key": "375b39b1-f1eb-4cf0-9366-0c70dc866e14"
+      }
+    }
+  ]
+}
