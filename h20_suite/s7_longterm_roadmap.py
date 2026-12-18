@@ -394,7 +394,7 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
             )
             add_q, _, add_st = rt_q.generate(
                 imgs_abc, swap3["prompt_round2"], image_hashes=shas_abc,
-                schedule=build_qwen_swap_schedule(3, unchanged_refs=(0, 1), recompute_layers=(), reuse_start=14, name="S4-AddRef"),
+                schedule=build_qwen_swap_schedule(3, unchanged_refs=(0, 1), recompute_layers=(), reuse_start=15, name="S4-AddRef"),
                 supply_mode="async_h2d_int8", cross_bank=bank_ab_q, frontend_cache=fe_q, use_c1_cache=True, use_c2_vit_cache=True, seed=0,
             )
             assert nat_abc_q is not None and add_q is not None

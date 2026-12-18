@@ -470,7 +470,7 @@ def build_qwen_schedule(
                 actions[s][b][0] = "cross"
                 origins[s][b][0] = s
     elif arm_name == "MixedFresh-Ref0Cross-Ref1Fresh-Late50":
-        for s in range(14, steps):
+        for s in range(15, steps):
             for b in range(branches):
                 actions[s][b][0] = "cross"
                 origins[s][b][0] = s
@@ -868,6 +868,8 @@ class _QwenPreRoPECaptureProcessor:
         self.layer_idx = int(layer_idx)
         self.orig_processor = orig_processor
         self.ctx = ctx
+        self._attention_backend = getattr(orig_processor, "_attention_backend", None)
+        self._parallel_config = getattr(orig_processor, "_parallel_config", None)
 
     def __call__(
         self,
@@ -1001,6 +1003,7 @@ class _QwenRunCtx:
         drift_reference_bank: PreRopeQwenKVBank | None = None,
         drift_probe_steps: tuple[int, ...] = (),
         measure_noisy_to_ref_attn: bool = False,
+        max_n_text: int = 0,
     ) -> None:
         self.schedule = schedule
         self.supply_mode = supply_mode
@@ -1022,6 +1025,7 @@ class _QwenRunCtx:
         self.measure_noisy_to_ref_attn = bool(measure_noisy_to_ref_attn)
         self.drift_records: list[dict[str, Any]] = []
         self.attn_mass_records: list[dict[str, Any]] = []
+        self.max_n_text = int(max_n_text)
 
         self.call = -1
         self.group_sizes: list[int] | None = None
@@ -1184,7 +1188,10 @@ def _per_ref_block_forward_sca(
 
         slot_id = ctx.slot_pool.acquire((call, layer_idx), reader_count=1)
         try:
-            k_buf, v_buf = ctx.slot_pool.get_buffers(slot_id)
+            total_seq = n_text + sum(int(g) for g in group_sizes)
+            k_buf_full, v_buf_full = ctx.slot_pool.get_buffers(slot_id)
+            k_buf = k_buf_full[:, :total_seq]
+            v_buf = v_buf_full[:, :total_seq]
             k_buf[:, :n_text].copy_(text_k)
             v_buf[:, :n_text].copy_(text_v)
             k_buf[:, n_text : n_text + n_out].copy_(noisy_k)
@@ -1282,8 +1289,8 @@ def _per_ref_block_forward_sca(
                 attn_mask=attention_mask,
                 dropout_p=0.0,
                 is_causal=False,
-                backend=attn.processor._attention_backend,
-                parallel_config=attn.processor._parallel_config,
+                backend=getattr(attn.processor, "_attention_backend", None),
+                parallel_config=getattr(attn.processor, "_parallel_config", None),
             )
         finally:
             ctx.slot_pool.release_reader(slot_id)
@@ -1345,8 +1352,8 @@ def _per_ref_block_forward_sca(
             attn_mask=attention_mask,
             dropout_p=0.0,
             is_causal=False,
-            backend=attn.processor._attention_backend,
-            parallel_config=attn.processor._parallel_config,
+            backend=getattr(attn.processor, "_attention_backend", None),
+            parallel_config=getattr(attn.processor, "_parallel_config", None),
         )
 
     out = out.flatten(2, 3).to(image_q.dtype)
@@ -1508,12 +1515,13 @@ class PerRefQwenSCARuntime:
 
             # Lazy-init LastReaderSlotPool + BoundedPinnedRingBuffer on first reuse call
             if cached_specs and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16", "resident"):
-                total_seq = ctx.n_text + sum(groups)
+                cur_total_seq = ctx.n_text + sum(groups)
+                pool_seq = max(ctx.n_text, ctx.max_n_text) + sum(groups)
                 heads = int(self.model.inner_dim) // int(self.model.config.attention_head_dim)
                 head_dim = int(self.model.config.attention_head_dim)
-                if ctx.slot_pool is None:
+                if ctx.slot_pool is None or int(ctx.slot_pool.slot_shape[1]) < cur_total_seq:
                     ctx.slot_pool = LastReaderSlotPool(
-                        (1, total_seq, heads, head_dim), n_slots=2, dtype=torch.bfloat16, device=dev
+                        (1, pool_seq, heads, head_dim), n_slots=2, dtype=torch.bfloat16, device=dev
                     )
                 if ctx.ring_buf is None and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16"):
                     max_ref_tok = max(groups[1:])
@@ -1840,6 +1848,10 @@ class PerRefQwenSCARuntime:
             drift_reference_bank=drift_reference_bank,
             drift_probe_steps=drift_probe_steps,
             measure_noisy_to_ref_attn=measure_noisy_to_ref_attn,
+            max_n_text=max(
+                int(prompt_embeds.shape[1]),
+                int(negative_prompt_embeds.shape[1]) if negative_prompt_embeds is not None else 0,
+            ),
         )
 
         vel_hook = None

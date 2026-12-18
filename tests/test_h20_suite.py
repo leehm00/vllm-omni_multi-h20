@@ -27,7 +27,9 @@ from h20_suite.fused_int8_rope import (
 from h20_suite.metrics import tensor_parity
 from h20_suite.s7_longterm_roadmap import remap_prerope_bank_refs, run_calibrated_multitenant_sim
 from h20_suite.qwen_runtime import (
+    PreRopeQwenKVBank,
     QwenZeroDriftFrontendCache,
+    _QwenPreRoPECaptureProcessor,
     _QwenRunCtx,
     _per_ref_block_forward_sca,
     build_qwen_schedule,
@@ -408,3 +410,92 @@ def test_qwen_vit_hook_transformers_v5_model_output() -> None:
     assert vis.calls == 0
     assert isinstance(out_tup_hit, tuple)
     assert tensor_parity(ref_tup[1], out_tup_hit[1])["max_abs_diff"] == 0.0
+
+
+def test_qwen_sca_block_forward_capture_processor_and_cfg_text_len() -> None:
+    from diffusers.models.transformers.transformer_qwenimage import QwenDoubleStreamAttnProcessor2_0
+
+    torch.manual_seed(17)
+    s_mixed = build_qwen_schedule("MixedFresh-Ref0Cross-Ref1Fresh-Late50", 2)
+    assert s_mixed.cross_calls_needed() == tuple(range(30, 56))
+    s_add = build_qwen_swap_schedule(3, unchanged_refs=(0, 1), recompute_layers=(), reuse_start=15)
+    assert s_add.cross_calls_needed() == tuple(range(30, 56))
+
+    d, h, hd = 32, 2, 16
+
+    class _DummyQwenAttn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.heads = h
+            self.to_q = nn.Linear(d, d, bias=False)
+            self.to_k = nn.Linear(d, d, bias=False)
+            self.to_v = nn.Linear(d, d, bias=False)
+            self.add_q_proj = nn.Linear(d, d, bias=False)
+            self.add_k_proj = nn.Linear(d, d, bias=False)
+            self.add_v_proj = nn.Linear(d, d, bias=False)
+            self.norm_q = nn.LayerNorm(hd)
+            self.norm_k = nn.LayerNorm(hd)
+            self.norm_added_q = nn.LayerNorm(hd)
+            self.norm_added_k = nn.LayerNorm(hd)
+            self.to_add_out = nn.Linear(d, d, bias=False)
+            self.to_out = nn.ModuleList([nn.Linear(d, d, bias=False), nn.Identity()])
+            self.processor = QwenDoubleStreamAttnProcessor2_0()
+
+    class _DummyQwenBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.zero_cond_t = False
+            self.attn = _DummyQwenAttn()
+            self.img_mod = nn.Linear(d, 6 * d, bias=False)
+            self.txt_mod = nn.Linear(d, 6 * d, bias=False)
+            self.img_norm1 = nn.LayerNorm(d)
+            self.txt_norm1 = nn.LayerNorm(d)
+            self.img_norm2 = nn.LayerNorm(d)
+            self.txt_norm2 = nn.LayerNorm(d)
+            self.img_mlp = nn.Linear(d, d, bias=False)
+            self.txt_mlp = nn.Linear(d, d, bias=False)
+
+        def _modulate(self, x: torch.Tensor, mod_params: torch.Tensor, index: torch.Tensor | None = None):
+            shift, scale, gate = mod_params.chunk(3, dim=-1)
+            return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1), gate.unsqueeze(1)
+
+    blk = _DummyQwenBlock()
+    orig_proc = blk.attn.processor
+    sched = build_qwen_schedule("Cross-SameStep-Late50", 2)
+    bank = PreRopeQwenKVBank(payload_dtype="bf16", pin_memory=False)
+    for call_id in (30, 31):
+        bank.entries[(call_id, 0, 0)] = (torch.randn(1, 4, h, hd), torch.randn(1, 4, h, hd))
+        bank.entries[(call_id, 0, 1)] = (torch.randn(1, 4, h, hd), torch.randn(1, 4, h, hd))
+
+    # 1. Resident pool path with differing cond (n_text=6) and uncond (n_text=3) lengths + _QwenPreRoPECaptureProcessor
+    pool = LastReaderSlotPool((1, 18, h, hd), n_slots=2, dtype=torch.float32, device="cpu")
+    ctx_res = _QwenRunCtx(sched, supply_mode="resident", cross_bank=bank, capture_bank=None, capture_calls=frozenset(), resident_gpu_bank=dict(bank.entries), slot_pool=pool, use_triton=False, max_n_text=6)
+    ctx_res.group_sizes = [4, 4, 4]
+    blk.attn.processor = _QwenPreRoPECaptureProcessor(0, orig_proc, ctx_res)
+    assert getattr(blk.attn.processor, "_attention_backend", "missing") is None
+
+    hs = torch.randn(1, 12, d)
+    temb = torch.randn(1, d)
+    ang_img = torch.linspace(0.0, 1.0, 12).unsqueeze(-1).repeat(1, hd // 2)
+    freqs_img = torch.polar(torch.ones_like(ang_img), ang_img)
+    for call_id, n_txt in ((30, 6), (31, 3)):
+        ctx_res.call = call_id
+        enc = torch.randn(1, n_txt, d)
+        ang_txt = torch.linspace(0.0, 1.0, n_txt).unsqueeze(-1).repeat(1, hd // 2)
+        freqs_txt = torch.polar(torch.ones_like(ang_txt), ang_txt)
+        out_enc, out_hs = _per_ref_block_forward_sca(blk, 0, hs, enc, temb, (freqs_img, freqs_txt), ctx_res)
+        assert out_enc.shape == (1, n_txt, d) and out_hs.shape == (1, 12, d)
+        assert torch.isfinite(out_enc).all() and torch.isfinite(out_hs).all()
+
+    # 2. Sync H2D & Retired-ref fallback path with _QwenPreRoPECaptureProcessor attached
+    sched_ret = build_qwen_schedule("Native", 2, retire_steps_by_ref={1: 21})
+    ctx_ret = _QwenRunCtx(sched_ret, supply_mode="sync_h2d_bf16", cross_bank=bank, capture_bank=None, capture_calls=frozenset(), use_triton=False)
+    ctx_ret.group_sizes = [4, 4, 4]
+    ctx_ret.call = 21 * 2
+    blk.attn.processor = _QwenPreRoPECaptureProcessor(0, orig_proc, ctx_ret)
+    enc4 = torch.randn(1, 4, d)
+    ang_txt4 = torch.linspace(0.0, 1.0, 4).unsqueeze(-1).repeat(1, hd // 2)
+    freqs_txt4 = torch.polar(torch.ones_like(ang_txt4), ang_txt4)
+    out_enc_r, out_hs_r = _per_ref_block_forward_sca(blk, 0, hs, enc4, temb, (freqs_img, freqs_txt4), ctx_ret)
+    assert out_enc_r.shape == (1, 4, d) and out_hs_r.shape == (1, 12, d)
+    assert torch.isfinite(out_enc_r).all() and torch.isfinite(out_hs_r).all()
