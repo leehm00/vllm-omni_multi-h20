@@ -314,3 +314,97 @@ def test_s7_remapping_and_multitenant_simulator() -> None:
     assert len(sim) == 10
     by_pol = {(r["bw_gbps"], r["policy"]): r for r in sim}
     assert by_pol[(4.0, "SCA_Knapsack_ValueDensity")]["throughput_req_s"] > by_pol[(4.0, "Native")]["throughput_req_s"]
+
+
+def test_qwen_vit_hook_transformers_v5_model_output() -> None:
+    from transformers.modeling_outputs import BaseModelOutputWithPooling
+
+    torch.manual_seed(11)
+
+    class _DummyVisualV5(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.raw_proj = nn.Linear(8, 8, bias=False)
+            self.merger = nn.Linear(32, 16, bias=False)
+            self.calls = 0
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            grid_thw: torch.Tensor | None = None,
+            return_dict: bool = True,
+            output_hidden_states: bool = False,
+        ):
+            self.calls += 1
+            raw_out = self.raw_proj(hidden_states)
+            assert grid_thw is not None
+            counts = (grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).tolist()
+            merged_parts = []
+            cur = 0
+            for c in counts:
+                seg = raw_out[cur : cur + int(c)].reshape(-1, 4 * 8)
+                merged_parts.append(self.merger(seg))
+                cur += int(c)
+            pooler = torch.cat(merged_parts, dim=0)
+            hs_tuple = (raw_out, raw_out * 0.5) if output_hidden_states else None
+            if not return_dict:
+                return (raw_out, pooler, hs_tuple) if output_hidden_states else (raw_out, pooler)
+            return BaseModelOutputWithPooling(
+                last_hidden_state=raw_out,
+                pooler_output=pooler,
+                hidden_states=hs_tuple,
+            )
+
+    vis = _DummyVisualV5()
+    fe = QwenZeroDriftFrontendCache()
+    thw = torch.tensor([[1, 2, 4], [1, 2, 6]], dtype=torch.long)  # raw: 8 + 12 = 20; merged(//4): 2 + 3 = 5
+    hs = torch.randn(20, 8)
+    split_sizes = (thw.prod(-1) // 4).tolist()
+
+    ref_out = vis(hs, grid_thw=thw, return_dict=True)
+    assert isinstance(ref_out, BaseModelOutputWithPooling)
+    ref_splits = torch.split(ref_out.pooler_output, split_sizes)
+
+    # 1. Populate pass (2 misses)
+    vis.calls = 0
+    with install_vit_cache_hook(vis, fe, active_image_hashes=["imgA", "imgB"], populate=True):
+        out_pop = vis(hs, grid_thw=thw, return_dict=True)
+    assert vis.calls == 2
+    assert isinstance(out_pop, BaseModelOutputWithPooling)
+    assert tensor_parity(ref_out.last_hidden_state, out_pop.last_hidden_state)["max_abs_diff"] == 0.0
+    assert tensor_parity(ref_out.pooler_output, out_pop.pooler_output)["max_abs_diff"] == 0.0
+    pop_splits = torch.split(out_pop.pooler_output, split_sizes)
+    assert all(tensor_parity(a, b)["max_abs_diff"] == 0.0 for a, b in zip(ref_splits, pop_splits))
+
+    # 2. Partial hit pass (imgA hit, imgB_new miss -> only 1 underlying visual call)
+    vis.calls = 0
+    with install_vit_cache_hook(vis, fe, active_image_hashes=["imgA", "imgB_new"], populate=False):
+        out_partial = vis(hs, grid_thw=thw, return_dict=True)
+    assert vis.calls == 1
+    assert isinstance(out_partial, BaseModelOutputWithPooling)
+    assert tensor_parity(ref_out.pooler_output, out_partial.pooler_output)["max_abs_diff"] == 0.0
+
+    # 3. Full hit pass (both imgA and imgB cached -> 0 visual calls!)
+    vis.calls = 0
+    with install_vit_cache_hook(vis, fe, active_image_hashes=["imgA", "imgB"], populate=False):
+        out_full_hit = vis(hs, grid_thw=thw, return_dict=True)
+    assert vis.calls == 0
+    assert isinstance(out_full_hit, BaseModelOutputWithPooling)
+    assert tensor_parity(ref_out.last_hidden_state, out_full_hit.last_hidden_state)["max_abs_diff"] == 0.0
+    assert tensor_parity(ref_out.pooler_output, out_full_hit.pooler_output)["max_abs_diff"] == 0.0
+
+    # 4. Separate variant cache for return_dict=False + output_hidden_states=True tuple output
+    ref_tup = vis(hs, grid_thw=thw, return_dict=False, output_hidden_states=True)
+    vis.calls = 0
+    with install_vit_cache_hook(vis, fe, active_image_hashes=["imgA", "imgB"], populate=True):
+        out_tup_pop = vis(hs, grid_thw=thw, return_dict=False, output_hidden_states=True)
+    assert vis.calls == 2
+    assert isinstance(out_tup_pop, tuple)
+    assert tensor_parity(ref_tup[1], out_tup_pop[1])["max_abs_diff"] == 0.0
+    assert tensor_parity(ref_tup[2][1], out_tup_pop[2][1])["max_abs_diff"] == 0.0
+    vis.calls = 0
+    with install_vit_cache_hook(vis, fe, active_image_hashes=["imgA", "imgB"], populate=False):
+        out_tup_hit = vis(hs, grid_thw=thw, return_dict=False, output_hidden_states=True)
+    assert vis.calls == 0
+    assert isinstance(out_tup_hit, tuple)
+    assert tensor_parity(ref_tup[1], out_tup_hit[1])["max_abs_diff"] == 0.0

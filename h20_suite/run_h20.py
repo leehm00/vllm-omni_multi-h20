@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.resume is not None and res_file.is_file():
             try:
                 existing = json.loads(res_file.read_text(encoding="utf-8"))
-                if existing.get("status") in ("ok", "skipped_missing_model"):
+                if existing.get("status") == "ok":
                     skipped_resume.append(sid)
                     continue
             except Exception:

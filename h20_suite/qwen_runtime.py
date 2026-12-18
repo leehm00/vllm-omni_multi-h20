@@ -91,13 +91,85 @@ def _tensor_blake2b(t: torch.Tensor) -> str:
     return hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest()
 
 
+@dataclass(frozen=True)
+class _CachedViTModelOutput:
+    """Preserves transformers >= 5.x ModelOutput class (e.g. BaseModelOutputWithPooling) and fields."""
+
+    cls: type
+    fields: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _CachedViTSeqOutput:
+    """Preserves tuple/list outputs from visual backbones when return_dict=False."""
+
+    is_list: bool
+    items: tuple[Any, ...]
+
+
+def _move_vit_value(val: Any, device: torch.device | str) -> Any:
+    dev = torch.device(device)
+    nb = dev.type == "cuda"
+    if isinstance(val, torch.Tensor):
+        t = val.detach().contiguous()
+        return t if t.device == dev else t.to(device=dev, non_blocking=nb)
+    if isinstance(val, _CachedViTModelOutput):
+        return _CachedViTModelOutput(cls=val.cls, fields={k: _move_vit_value(v, dev) for k, v in val.fields.items()})
+    if isinstance(val, _CachedViTSeqOutput):
+        return _CachedViTSeqOutput(is_list=val.is_list, items=tuple(_move_vit_value(x, dev) for x in val.items))
+    if isinstance(val, tuple):
+        return tuple(_move_vit_value(x, dev) for x in val)
+    if isinstance(val, list):
+        return [_move_vit_value(x, dev) for x in val]
+    return val
+
+
+def _pack_vit_raw(raw: Any) -> Any:
+    if isinstance(raw, torch.Tensor):
+        return raw
+    if isinstance(raw, dict):
+        # Hugging Face ModelOutput subclasses OrderedDict; dict(raw.items()) keeps populated fields.
+        return _CachedViTModelOutput(cls=type(raw), fields=dict(raw.items()))
+    if isinstance(raw, (tuple, list)):
+        return _CachedViTSeqOutput(is_list=isinstance(raw, list), items=tuple(raw))
+    return raw
+
+
+def _cat_vit_values(vals: list[Any]) -> Any:
+    if len(vals) == 1:
+        return vals[0]
+    first = vals[0]
+    if first is None or all(v is None for v in vals):
+        return None
+    if isinstance(first, torch.Tensor):
+        return torch.cat(vals, dim=0)
+    if isinstance(first, tuple):
+        return tuple(_cat_vit_values([v[idx] for v in vals]) for idx in range(len(first)))
+    if isinstance(first, list):
+        return [_cat_vit_values([v[idx] for v in vals]) for idx in range(len(first))]
+    return first
+
+
+def _reassemble_vit_parts(parts: list[Any]) -> Any:
+    first = parts[0]
+    if isinstance(first, torch.Tensor):
+        return first if len(parts) == 1 else torch.cat(parts, dim=0)
+    if isinstance(first, _CachedViTModelOutput):
+        rebuilt = {k: _cat_vit_values([p.fields.get(k) for p in parts]) for k in first.fields}
+        return first.cls(**rebuilt)
+    if isinstance(first, _CachedViTSeqOutput):
+        rebuilt_items = [_cat_vit_values([p.items[idx] for p in parts]) for idx in range(len(first.items))]
+        return rebuilt_items if first.is_list else tuple(rebuilt_items)
+    return first
+
+
 class QwenZeroDriftFrontendCache:
     """Architecture-aware lossless frontend cache: C1 VAE latents + per-image C2-ViT embeddings (LM stays full BF16)."""
 
     def __init__(self, *, store_on_device: str | torch.device | None = None) -> None:
         self.store_on_device = torch.device(store_on_device) if store_on_device is not None else None
         self._c1: dict[tuple[str, int], torch.Tensor] = {}
-        self._vit: dict[tuple[str, tuple[int, int, int]], torch.Tensor] = {}
+        self._vit: dict[tuple[Any, ...], Any] = {}
         self.c1_hits = 0
         self.c1_misses = 0
         self.vit_hits = 0
@@ -125,21 +197,26 @@ class QwenZeroDriftFrontendCache:
             t = t.to(device="cpu")
         self._c1[(str(ref_sha256), int(vae_area))] = t
 
-    def get_vit(self, image_key: str, thw: tuple[int, int, int]) -> torch.Tensor | None:
-        val = self._vit.get((str(image_key), thw))
+    def get_vit(self, image_key: str, thw: tuple[int, int, int], *, variant: tuple[Any, ...] | None = None) -> Any:
+        key: tuple[Any, ...] = (str(image_key), thw) if variant is None else (str(image_key), thw, variant)
+        val = self._vit.get(key)
         if val is None:
             self.vit_misses += 1
         else:
             self.vit_hits += 1
         return val
 
-    def put_vit(self, image_key: str, thw: tuple[int, int, int], embeds: torch.Tensor) -> None:
-        t = embeds.detach().contiguous()
-        if self.store_on_device is not None:
-            t = t.to(device=self.store_on_device)
-        else:
-            t = t.to(device="cpu")
-        self._vit[(str(image_key), thw)] = t
+    def put_vit(
+        self,
+        image_key: str,
+        thw: tuple[int, int, int],
+        embeds: Any,
+        *,
+        variant: tuple[Any, ...] | None = None,
+    ) -> None:
+        dst = self.store_on_device if self.store_on_device is not None else "cpu"
+        key: tuple[Any, ...] = (str(image_key), thw) if variant is None else (str(image_key), thw, variant)
+        self._vit[key] = _move_vit_value(_pack_vit_raw(embeds), dst)
 
     def stats(self) -> dict[str, Any]:
         c1_tot = self.c1_hits + self.c1_misses
@@ -183,10 +260,16 @@ def install_vit_cache_hook(
         if cache is None or grid_thw is None:
             out = orig_forward(hidden_states, grid_thw=grid_thw, **kwargs)
         else:
+            raw_variant = (
+                kwargs.get("return_dict", None),
+                bool(kwargs.get("output_hidden_states", False)),
+                bool(kwargs.get("output_attentions", False)),
+            )
+            variant = None if raw_variant == (None, False, False) else raw_variant
             counts = (grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).tolist()
             n_imgs = len(counts)
             use_explicit = active_image_hashes is not None and len(active_image_hashes) == n_imgs
-            out_parts: list[torch.Tensor] = []
+            out_parts: list[Any] = []
             cursor = 0
             for idx, cnt in enumerate(counts):
                 cnt_int = int(cnt)
@@ -195,16 +278,16 @@ def install_vit_cache_hook(
                 thw_i = grid_thw[idx : idx + 1]
                 thw_key = (int(thw_i[0, 0].item()), int(thw_i[0, 1].item()), int(thw_i[0, 2].item()))
                 img_key = active_image_hashes[idx] if use_explicit else _tensor_blake2b(hs_i)  # type: ignore[index]
-                hit = cache.get_vit(img_key, thw_key)
+                hit = cache.get_vit(img_key, thw_key, variant=variant)
                 if hit is not None:
-                    out_parts.append(hit.to(device=dev, dtype=hidden_states.dtype, non_blocking=True))
+                    out_parts.append(_move_vit_value(hit, dev))
                 else:
                     raw = orig_forward(hs_i, grid_thw=thw_i, **kwargs)
-                    emb = raw if isinstance(raw, torch.Tensor) else (raw[0] if isinstance(raw, (tuple, list)) else raw.last_hidden_state)
+                    packed = _pack_vit_raw(raw)
                     if populate:
-                        cache.put_vit(img_key, thw_key, emb)
-                    out_parts.append(emb)
-            out = torch.cat(out_parts, dim=0)
+                        cache.put_vit(img_key, thw_key, packed, variant=variant)
+                    out_parts.append(packed)
+            out = _reassemble_vit_parts(out_parts)
 
         cuda_s = 0.0
         if ev0 is not None:
