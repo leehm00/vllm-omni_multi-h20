@@ -5,7 +5,36 @@ set -u
 # behind, including when one or more shards fail.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-/home/homie/miniconda3/envs/omni/bin/python}"
+
+# Keep the environment selection in sync with run_h20_planA.sh. H20 uses the
+# Oracle environment under /home/hongmin. Local machines can provide an
+# explicit override or fall back to python3 when that H20-only path is absent.
+if [[ -n "${PYTHON_BIN:-}" ]]; then
+  :
+elif [[ -n "${MULTIH20_PYTHON:-}" ]]; then
+  PYTHON_BIN="$MULTIH20_PYTHON"
+elif [[ -n "${SPARSEEDIT_H20_PYTHON:-}" ]]; then
+  PYTHON_BIN="$SPARSEEDIT_H20_PYTHON"
+elif [[ -x /home/hongmin/miniconda3/envs/oracle/bin/python ]]; then
+  PYTHON_BIN="/home/hongmin/miniconda3/envs/oracle/bin/python"
+else
+  PYTHON_BIN="$(command -v python3 || command -v python)"
+fi
+if [[ "$PYTHON_BIN" != */* ]]; then
+  PYTHON_BIN="$(command -v "$PYTHON_BIN" || true)"
+fi
+if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+  echo "No usable Python interpreter found. Set PYTHON_BIN, MULTIH20_PYTHON, or SPARSEEDIT_H20_PYTHON." >&2
+  exit 127
+fi
+
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
+export HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-1}"
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
+export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 RESUME_DIR="${RESUME_DIR:-}"
 OUT_DIR=""
 MODE="formal"
