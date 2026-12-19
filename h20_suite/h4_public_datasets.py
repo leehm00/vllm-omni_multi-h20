@@ -29,9 +29,11 @@ from .naive_baselines import (
     ToCaConfig,
     run_flux2_cachedit,
     run_flux2_naive_regione,
+    run_flux2_online_plus_cachedit,
     run_flux2_toca,
     run_qwen_cachedit,
     run_qwen_naive_regione,
+    run_qwen_online_plus_cachedit,
     run_qwen_toca,
 )
 from .online_selector import OnlineSelectorConfig
@@ -130,7 +132,15 @@ def _eval_sessions_flux2(
     reg_pth = float(cal["regione"]["partition_threshold"])
 
     rows: list[dict[str, Any]] = []
-    arms = ("Native", "Online-PerRef-FullSystem", "TeaCache-Safe", "CacheDiT-Safe", "ToCa-Safe", "RegionE-4Step-NoAVD")
+    arms = (
+        "Native",
+        "Online-PerRef-FullSystem",
+        "Combined-Online+CacheDiT",
+        "TeaCache-Safe",
+        "CacheDiT-Safe",
+        "ToCa-Safe",
+        "RegionE-4Step-NoAVD",
+    )
 
     for sess in sessions:
         src_img, h, w = _resize_to_512_multiple32(sess.source_image)
@@ -198,7 +208,7 @@ def _eval_sessions_flux2(
                         cur_imgs = [src_img, prev_arm_img]
                         cur_hashes = [src_hash, rgb_sha256(prev_arm_img)]
 
-                    if arm == "Online-PerRef-FullSystem":
+                    if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
                         if t_i == 0:
                             res = run_flux2_request(
                                 pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w,
@@ -208,6 +218,16 @@ def _eval_sessions_flux2(
                             )
                             bank0 = res["capture_bank"]
                             sk0 = res["sketch_bank"]
+                        elif arm == "Combined-Online+CacheDiT":
+                            assert bank0 is not None and sk0 is not None
+                            res = run_flux2_online_plus_cachedit(
+                                pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w,
+                                seed=t_i, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg,
+                                dbcache_cfg=dc_safe, c1_cache=c1, use_c1_cache=True, packed_int8=True,
+                            )
+                            dec = res.get("online_decision") or {}
+                            if dec.get("fallback_mode") in ("late25", "full_fresh"):
+                                fb_cnt += 1
                         else:
                             assert bank0 is not None and sk0 is not None
                             obs = make_gpu_observer(cross_cfg, [sk0], len(cur_imgs), dev)
@@ -252,8 +272,8 @@ def _eval_sessions_flux2(
                     sk0.clear()
                 cum_a = float(sum(arm_times))
                 p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
-                c1_rate = round(float(c1.stats()["hit_rate"]), 4) if arm == "Online-PerRef-FullSystem" else 0.0
-                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm == "Online-PerRef-FullSystem" else 0.0
+                c1_rate = round(float(c1.stats()["hit_rate"]), 4) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
+                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
                 rows.append(
                     {
                         "model": "flux2-klein-4b", "dataset": sess.dataset, "case_id": sess.case_id,
@@ -300,7 +320,15 @@ def _eval_sessions_qwen(
     reg_safe = RegionEConfig(num_inference_steps=28, warmup_step=rs_d["warmup_step"], post_step=rs_d["post_step"], refresh_steps=tuple(rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]), cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]), enable_avd=bool(rs_d["enable_avd"]))
 
     rows: list[dict[str, Any]] = []
-    arms = ("Native", "Online-PerRef-FullSystem", "TeaCache-Safe", "CacheDiT-Safe", "ToCa-Safe", "RegionE-Safe")
+    arms = (
+        "Native",
+        "Online-PerRef-FullSystem",
+        "Combined-Online+CacheDiT",
+        "TeaCache-Safe",
+        "CacheDiT-Safe",
+        "ToCa-Safe",
+        "RegionE-Safe",
+    )
 
     for sess in sessions:
         src_img, _, _ = _resize_to_512_multiple32(sess.source_image)
@@ -371,7 +399,7 @@ def _eval_sessions_qwen(
                         cur_hashes = [src_hash, rgb_sha256(prev_arm_img)]
                     sched = build_qwen_schedule("Native", len(cur_imgs))
 
-                    if arm == "Online-PerRef-FullSystem":
+                    if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
                         if t_i == 0:
                             im_r, bank0, st_r = rt.generate(
                                 cur_imgs, pr, image_hashes=cur_hashes, schedule=sched,
@@ -380,6 +408,16 @@ def _eval_sessions_qwen(
                                 seed=0, capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
                             )
                             sk0 = st_r["sketch_bank"]
+                        elif arm == "Combined-Online+CacheDiT":
+                            assert bank0 is not None and sk0 is not None
+                            im_r, st_r = run_qwen_online_plus_cachedit(
+                                rt, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, seed=t_i,
+                                cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_safe,
+                                frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True,
+                            )
+                            dec = st_r.get("online_decision") or {}
+                            if dec.get("fallback_mode") in ("late25", "full_fresh"):
+                                fb_cnt += 1
                         else:
                             assert bank0 is not None and sk0 is not None
                             obs = make_gpu_observer(cross_cfg, [sk0], len(cur_imgs), dev)
@@ -426,8 +464,8 @@ def _eval_sessions_qwen(
                     sk0.clear()
                 cum_a = float(sum(arm_times))
                 p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
-                c1_rate = round(float(fe.stats()["c1_hit_rate"]), 4) if arm == "Online-PerRef-FullSystem" else 0.0
-                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm == "Online-PerRef-FullSystem" else 0.0
+                c1_rate = round(float(fe.stats()["c1_hit_rate"]), 4) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
+                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
                 rows.append(
                     {
                         "model": "qwen-2509", "dataset": sess.dataset, "case_id": sess.case_id,

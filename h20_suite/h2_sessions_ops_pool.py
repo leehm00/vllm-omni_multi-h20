@@ -1046,6 +1046,7 @@ def _run_r10_pool_qwen(
     *,
     n_rounds: int,
     lpips_m: OfflineLpipsMetric,
+    clip_m: OfflineClipImageMetric | None = None,
     dev: torch.device,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []

@@ -96,6 +96,32 @@ def find_flux2_model(override: str | Path | None = None) -> Path | None:
     return _first_existing_dir(candidates, marker_files=("model_index.json", "config.json"))
 
 
+def find_omnigen2_model(override: str | Path | None = None) -> Path | None:
+    """Locate OmniGen2/OmniGen2 standalone weights directory if present on the machine."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_OMNIGEN2_MODEL"),
+        "/data7/homie/models/OmniGen2",
+        "/data7/homie/models/OmniGen2/OmniGen2",
+        "/data7/homie/models/OmniGen2--OmniGen2",
+        "/data7/homie/models/VectorSpaceLab/OmniGen2",
+        "/data7/homie/models/VectorSpaceLab--OmniGen2",
+        "/mnt/sdb/homie/models/OmniGen2",
+        "/mnt/sda1/models/OmniGen2",
+    ]
+    for pattern in (
+        "/data7/homie/models/*OmniGen2*",
+        "/data7/homie/models/*/*OmniGen2*",
+        "/data7/homie/models/*omnigen2*",
+        "/data7/homie/models/*/*omnigen2*",
+        "/data7/homie/.cache/huggingface/hub/models--*OmniGen2*/snapshots/*",
+        "/data7/homie/.cache/modelscope/hub/*/*OmniGen2*",
+        "/home/hongmin/.cache/huggingface/hub/models--*OmniGen2*/snapshots/*",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    return _first_existing_dir(candidates, marker_files=("model_index.json", "transformer/config.json"))
+
+
 def find_clip_model(override: str | Path | None = None) -> Path | None:
     """Locate offline openai/clip-vit-base-patch32 directory."""
     candidates: list[str | Path | None] = [
@@ -231,6 +257,7 @@ def discover_environment(
     *,
     qwen_override: str | Path | None = None,
     flux2_override: str | Path | None = None,
+    omnigen2_override: str | Path | None = None,
     clip_override: str | Path | None = None,
     vlm_judge_override: str | Path | None = None,
     magicbrush_override: str | Path | None = None,
@@ -239,6 +266,7 @@ def discover_environment(
 ) -> dict[str, Any]:
     qwen = find_qwen_model(qwen_override)
     flux2 = find_flux2_model(flux2_override)
+    omnigen2 = find_omnigen2_model(omnigen2_override)
     clip = find_clip_model(clip_override)
     alexnet = find_lpips_alexnet_weights()
     vlm_judge = find_vlm_judge_model(vlm_judge_override)
@@ -251,6 +279,7 @@ def discover_environment(
         "results_root": str(out_root),
         "qwen_model": str(qwen) if qwen is not None else None,
         "flux2_model": str(flux2) if flux2 is not None else None,
+        "omnigen2_model": str(omnigen2) if omnigen2 is not None else None,
         "clip_model": str(clip) if clip is not None else None,
         "lpips_alexnet_weights": str(alexnet) if alexnet is not None else None,
         "vlm_judge_model": str(vlm_judge) if vlm_judge is not None else None,

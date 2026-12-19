@@ -2135,6 +2135,71 @@ def run_flux2_cachedit(
     return res
 
 
+def run_flux2_online_plus_cachedit(
+    pipe: Any,
+    *,
+    images: list[Image.Image],
+    image_hashes: list[str],
+    prompt: str,
+    height: int,
+    width: int,
+    seed: int,
+    cross_bank: Any,
+    sketch_banks: list[Any],
+    cross_cfg: Any,
+    dbcache_cfg: DBCacheConfig,
+    c1_cache: Any = None,
+    use_c1_cache: bool = True,
+    packed_int8: bool = True,
+    num_inference_steps: int = 4,
+) -> dict[str, Any]:
+    """Orthogonal composition: Online-PerRef Pre-RoPE SCA + Vanilla DBCache step skipping on FLUX.2."""
+    from .flux2_runtime import run_flux2_request
+    from .v2_helpers import make_gpu_observer
+
+    dev = pipe._execution_device
+    n_dual = len(pipe.transformer.transformer_blocks)
+    n_single = len(pipe.transformer.single_transformer_blocks)
+    total_blocks = n_dual + n_single
+    fn = max(1, min(int(dbcache_cfg.fn_blocks), max(1, total_blocks - 1)))
+    bn = max(0, min(int(dbcache_cfg.bn_blocks), max(0, total_blocks - fn)))
+    eff_cfg = DBCacheConfig(
+        fn_blocks=fn,
+        bn_blocks=bn,
+        max_warmup_steps=int(dbcache_cfg.max_warmup_steps),
+        max_continuous_cached_steps=int(dbcache_cfg.max_continuous_cached_steps),
+        residual_diff_threshold=float(dbcache_cfg.residual_diff_threshold),
+    )
+    dc_stats = DBCacheStats(model="flux2-klein-4b", config=eff_cfg, total_blocks=total_blocks)
+    obs = make_gpu_observer(cross_cfg, sketch_banks, len(images), dev)
+    res = run_flux2_request(
+        pipe,
+        images=images,
+        image_hashes=image_hashes,
+        prompt=prompt,
+        height=height,
+        width=width,
+        num_inference_steps=int(num_inference_steps),
+        seed=seed,
+        use_c1_cache=use_c1_cache,
+        c1_cache=c1_cache,
+        supply_mode="async_h2d_int8",
+        cross_bank=cross_bank,
+        packed_int8=packed_int8,
+        online_observer=obs,
+        dbcache_cfg=eff_cfg,
+        dbcache_stats=dc_stats,
+        dbcache_force_steps=frozenset({int(cross_cfg.probe_step)}),
+    )
+    dc_sum = dc_stats.summary()
+    online_mac_spd = float(res.get("theoretical_macs_speedup", 1.0))
+    db_mac_spd = float(dc_sum["effective_mac_speedup"])
+    res["online_only_macs_speedup"] = online_mac_spd
+    res["cachedit_stats"] = dc_sum
+    res["theoretical_macs_speedup"] = float(online_mac_spd * db_mac_spd)
+    return res
+
+
 def run_qwen_cachedit(
     rt: Any,
     *,

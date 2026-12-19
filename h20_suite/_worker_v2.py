@@ -34,6 +34,18 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H5Q_probe": ("h20_suite.h5_ortho_scaling_probe", {"model": "qwen", "phase": "ortho_probe"}),
     "H5Q_scale": ("h20_suite.h5_ortho_scaling_probe", {"model": "qwen", "phase": "k_scale"}),
     "H5F_scale": ("h20_suite.h5_ortho_scaling_probe", {"model": "flux2", "phase": "k_scale"}),
+    # v2.3 Dense Matrix Closure (H6)
+    "H6O_cal": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "cal"}),
+    "H6Q_f36_ortho_a": ("h20_suite.h6_matrix_closure", {"model": "qwen", "phase": "f36_ortho", "case_slice": [0, 18]}),
+    "H6Q_f36_ortho_b": ("h20_suite.h6_matrix_closure", {"model": "qwen", "phase": "f36_ortho", "case_slice": [18, 36]}),
+    "H6F_ortho": ("h20_suite.h6_matrix_closure", {"model": "flux2", "phase": "ortho"}),
+    "H6Q_scale_all": ("h20_suite.h6_matrix_closure", {"model": "qwen", "phase": "scale_all"}),
+    "H6F_scale_all": ("h20_suite.h6_matrix_closure", {"model": "flux2", "phase": "scale_all"}),
+    "H6O_val": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "val"}),
+    "H6O_f36_a": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "f36", "case_slice": [0, 18]}),
+    "H6O_f36_b": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "f36", "case_slice": [18, 36]}),
+    "H6O_pub": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "pub"}),
+    "H6O_scale": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "scale"}),
 }
 
 

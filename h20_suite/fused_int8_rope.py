@@ -45,17 +45,14 @@ def _validate_layout_and_dims(
     if min(batch, heads, seq_len, head_dim) < 1:
         raise ValueError(f"Non-empty dimensions required, got shape={shape}")
     if group_size is not None:
-        if group_size not in (32, 64):
-            raise ValueError(f"group_size must be 32 or 64, got {group_size}")
+        if int(group_size) < 8:
+            raise ValueError(f"group_size must be >= 8, got {group_size}")
         if head_dim % group_size != 0 or head_dim % 2 != 0:
             raise ValueError(f"head_dim={head_dim} must be even and divisible by group_size={group_size}")
-        num_groups = head_dim // group_size
-        if require_power_of_two and not _is_power_of_two(num_groups):
-            raise ValueError(f"num_groups={num_groups} must be a power of 2 for Triton tl.arange")
     elif head_dim % 2 != 0:
         raise ValueError(f"head_dim={head_dim} must be even")
-    if require_power_of_two and not _is_power_of_two(head_dim):
-        raise ValueError(f"head_dim={head_dim} must be a power of 2 for Triton tl.arange")
+    if require_power_of_two and head_dim > 256:
+        raise ValueError(f"head_dim={head_dim} exceeds maximum supported Triton BLOCK_D=256")
     return batch, heads, seq_len, head_dim
 
 
@@ -453,9 +450,11 @@ def encode_pre_rope_grouped_int8(
 
 
 def freqs_cis_to_cos_sin(freqs_cis: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert Qwen complex freqs_cis [S, D//2] into real float32 (cos, sin) [S, D]."""
+    """Convert Qwen/OmniGen2 complex freqs_cis [S, D//2] or [1, S, D//2] into real float32 (cos, sin) [S, D]."""
     if not torch.is_complex(freqs_cis):
         raise ValueError(f"Expected complex freqs_cis tensor, got dtype={freqs_cis.dtype}")
+    if freqs_cis.ndim == 3 and freqs_cis.shape[0] == 1:
+        freqs_cis = freqs_cis.squeeze(0)
     if freqs_cis.ndim != 2:
         raise ValueError(f"Expected 2D freqs_cis [S, D//2], got shape={tuple(freqs_cis.shape)}")
     cos = freqs_cis.real.to(torch.float32).repeat_interleave(2, dim=-1).contiguous()
@@ -508,8 +507,10 @@ if triton is not None:
         M: tl.constexpr,
         H: tl.constexpr,
         HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
         GROUP_SIZE: tl.constexpr,
         NUM_GROUPS: tl.constexpr,
+        IS_POW2_FAST_PATH: tl.constexpr,
         dst_offset,
         rope_offset,
         src_stride_b,
@@ -536,8 +537,6 @@ if triton is not None:
         m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         m_mask = m < M
         m_i64 = m.to(tl.int64)
-        d_offs = tl.arange(0, HEAD_DIM).to(tl.int64)
-        g_offs = tl.arange(0, NUM_GROUPS).to(tl.int64)
         dst_off_i64 = tl.cast(dst_offset, tl.int64)
         rope_off_i64 = tl.cast(rope_offset, tl.int64)
 
@@ -553,57 +552,99 @@ if triton is not None:
         else:
             rope_idx = rope_off_i64 + m_i64
 
-        src_base = (
-            b * tl.cast(src_stride_b, tl.int64)
-            + h * tl.cast(src_stride_h, tl.int64)
-            + src_idx[:, None] * tl.cast(src_stride_s, tl.int64)
-            + d_offs[None, :]
-        )
-        scale_base = (
-            b * tl.cast(scale_stride_b, tl.int64)
-            + h * tl.cast(scale_stride_h, tl.int64)
-            + src_idx[:, None] * tl.cast(scale_stride_s, tl.int64)
-            + g_offs[None, :]
-        )
-
-        k_q = tl.load(k_int8_ptr + src_base, mask=m_mask[:, None], other=0).to(tl.float32)
-        v_q = tl.load(v_int8_ptr + src_base, mask=m_mask[:, None], other=0).to(tl.float32)
-
-        k_s_grp = tl.load(k_scale_ptr + scale_base, mask=m_mask[:, None], other=1.0).to(tl.float32)
-        v_s_grp = tl.load(v_scale_ptr + scale_base, mask=m_mask[:, None], other=1.0).to(tl.float32)
-
-        k_s = tl.reshape(tl.broadcast_to(k_s_grp[:, :, None], (BLOCK_M, NUM_GROUPS, GROUP_SIZE)), (BLOCK_M, HEAD_DIM))
-        v_s = tl.reshape(tl.broadcast_to(v_s_grp[:, :, None], (BLOCK_M, NUM_GROUPS, GROUP_SIZE)), (BLOCK_M, HEAD_DIM))
-
-        k_deq = k_q * k_s
-        v_deq = v_q * v_s
-
         cos_s_i64 = tl.cast(cos_stride_s, tl.int64)
-        cos_vec = tl.load(cos_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=1.0).to(
-            tl.float32
-        )
-        sin_vec = tl.load(sin_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=0.0).to(
-            tl.float32
-        )
-
-        k_even, k_odd = tl.split(tl.reshape(k_deq, (BLOCK_M, HEAD_DIM // 2, 2)))
-        k_rot = tl.interleave(-k_odd, k_even)
-        k_out_val = k_deq * cos_vec + k_rot * sin_vec
-
         dst_tok = dst_off_i64 + m_i64
-        dst_base = (
-            b * tl.cast(out_stride_b, tl.int64)
-            + h * tl.cast(out_stride_h, tl.int64)
-            + dst_tok[:, None] * tl.cast(out_stride_s, tl.int64)
-            + d_offs[None, :]
-        )
 
-        if OUT_IS_BF16:
-            tl.store(k_out_ptr + dst_base, k_out_val.to(tl.bfloat16), mask=m_mask[:, None])
-            tl.store(v_out_ptr + dst_base, v_deq.to(tl.bfloat16), mask=m_mask[:, None])
+        if IS_POW2_FAST_PATH:
+            d_offs = tl.arange(0, HEAD_DIM).to(tl.int64)
+            g_offs = tl.arange(0, NUM_GROUPS).to(tl.int64)
+            src_base = (
+                b * tl.cast(src_stride_b, tl.int64)
+                + h * tl.cast(src_stride_h, tl.int64)
+                + src_idx[:, None] * tl.cast(src_stride_s, tl.int64)
+                + d_offs[None, :]
+            )
+            scale_base = (
+                b * tl.cast(scale_stride_b, tl.int64)
+                + h * tl.cast(scale_stride_h, tl.int64)
+                + src_idx[:, None] * tl.cast(scale_stride_s, tl.int64)
+                + g_offs[None, :]
+            )
+            k_q = tl.load(k_int8_ptr + src_base, mask=m_mask[:, None], other=0).to(tl.float32)
+            v_q = tl.load(v_int8_ptr + src_base, mask=m_mask[:, None], other=0).to(tl.float32)
+            k_s_grp = tl.load(k_scale_ptr + scale_base, mask=m_mask[:, None], other=1.0).to(tl.float32)
+            v_s_grp = tl.load(v_scale_ptr + scale_base, mask=m_mask[:, None], other=1.0).to(tl.float32)
+            k_s = tl.reshape(tl.broadcast_to(k_s_grp[:, :, None], (BLOCK_M, NUM_GROUPS, GROUP_SIZE)), (BLOCK_M, HEAD_DIM))
+            v_s = tl.reshape(tl.broadcast_to(v_s_grp[:, :, None], (BLOCK_M, NUM_GROUPS, GROUP_SIZE)), (BLOCK_M, HEAD_DIM))
+            k_deq = k_q * k_s
+            v_deq = v_q * v_s
+            cos_vec = tl.load(cos_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=1.0).to(
+                tl.float32
+            )
+            sin_vec = tl.load(sin_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=0.0).to(
+                tl.float32
+            )
+            k_even, k_odd = tl.split(tl.reshape(k_deq, (BLOCK_M, HEAD_DIM // 2, 2)))
+            k_rot = tl.interleave(-k_odd, k_even)
+            k_out_val = k_deq * cos_vec + k_rot * sin_vec
+            dst_base = (
+                b * tl.cast(out_stride_b, tl.int64)
+                + h * tl.cast(out_stride_h, tl.int64)
+                + dst_tok[:, None] * tl.cast(out_stride_s, tl.int64)
+                + d_offs[None, :]
+            )
+            if OUT_IS_BF16:
+                tl.store(k_out_ptr + dst_base, k_out_val.to(tl.bfloat16), mask=m_mask[:, None])
+                tl.store(v_out_ptr + dst_base, v_deq.to(tl.bfloat16), mask=m_mask[:, None])
+            else:
+                tl.store(k_out_ptr + dst_base, k_out_val, mask=m_mask[:, None])
+                tl.store(v_out_ptr + dst_base, v_deq, mask=m_mask[:, None])
         else:
-            tl.store(k_out_ptr + dst_base, k_out_val, mask=m_mask[:, None])
-            tl.store(v_out_ptr + dst_base, v_deq, mask=m_mask[:, None])
+            d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+            d_mask = d_offs < HEAD_DIM
+            safe_d = tl.where(d_mask, d_offs, 0)
+            md_mask = m_mask[:, None] & d_mask[None, :]
+            g_idx = safe_d // GROUP_SIZE
+
+            src_base = (
+                b * tl.cast(src_stride_b, tl.int64)
+                + h * tl.cast(src_stride_h, tl.int64)
+                + src_idx[:, None] * tl.cast(src_stride_s, tl.int64)
+                + safe_d[None, :]
+            )
+            scale_base = (
+                b * tl.cast(scale_stride_b, tl.int64)
+                + h * tl.cast(scale_stride_h, tl.int64)
+                + src_idx[:, None] * tl.cast(scale_stride_s, tl.int64)
+                + g_idx[None, :]
+            )
+            k_q = tl.load(k_int8_ptr + src_base, mask=md_mask, other=0).to(tl.float32)
+            v_q = tl.load(v_int8_ptr + src_base, mask=md_mask, other=0).to(tl.float32)
+            k_s = tl.load(k_scale_ptr + scale_base, mask=md_mask, other=1.0).to(tl.float32)
+            v_s = tl.load(v_scale_ptr + scale_base, mask=md_mask, other=1.0).to(tl.float32)
+            k_deq = k_q * k_s
+            v_deq = v_q * v_s
+            cos_vec = tl.load(cos_ptr + rope_idx[:, None] * cos_s_i64 + safe_d[None, :], mask=md_mask, other=1.0).to(
+                tl.float32
+            )
+            sin_vec = tl.load(sin_ptr + rope_idx[:, None] * cos_s_i64 + safe_d[None, :], mask=md_mask, other=0.0).to(
+                tl.float32
+            )
+            k_even, k_odd = tl.split(tl.reshape(k_deq, (BLOCK_M, BLOCK_D // 2, 2)))
+            k_rot = tl.interleave(-k_odd, k_even)
+            k_out_val = k_deq * cos_vec + k_rot * sin_vec
+            dst_base = (
+                b * tl.cast(out_stride_b, tl.int64)
+                + h * tl.cast(out_stride_h, tl.int64)
+                + dst_tok[:, None] * tl.cast(out_stride_s, tl.int64)
+                + safe_d[None, :]
+            )
+            if OUT_IS_BF16:
+                tl.store(k_out_ptr + dst_base, k_out_val.to(tl.bfloat16), mask=md_mask)
+                tl.store(v_out_ptr + dst_base, v_deq.to(tl.bfloat16), mask=md_mask)
+            else:
+                tl.store(k_out_ptr + dst_base, k_out_val, mask=md_mask)
+                tl.store(v_out_ptr + dst_base, v_deq, mask=md_mask)
 
     @triton.jit
     def _fused_bf16_rope_kv_scatter_kernel(
@@ -618,6 +659,8 @@ if triton is not None:
         M: tl.constexpr,
         H: tl.constexpr,
         HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        IS_POW2_D: tl.constexpr,
         dst_offset,
         rope_offset,
         src_stride_b,
@@ -641,7 +684,6 @@ if triton is not None:
         m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         m_mask = m < M
         m_i64 = m.to(tl.int64)
-        d_offs = tl.arange(0, HEAD_DIM).to(tl.int64)
         dst_off_i64 = tl.cast(dst_offset, tl.int64)
         rope_off_i64 = tl.cast(rope_offset, tl.int64)
 
@@ -657,41 +699,74 @@ if triton is not None:
         else:
             rope_idx = rope_off_i64 + m_i64
 
-        src_base = (
-            b * tl.cast(src_stride_b, tl.int64)
-            + h * tl.cast(src_stride_h, tl.int64)
-            + src_idx[:, None] * tl.cast(src_stride_s, tl.int64)
-            + d_offs[None, :]
-        )
-        k_val = tl.load(k_in_ptr + src_base, mask=m_mask[:, None], other=0.0).to(tl.float32)
-        v_val = tl.load(v_in_ptr + src_base, mask=m_mask[:, None], other=0.0)
-
         cos_s_i64 = tl.cast(cos_stride_s, tl.int64)
-        cos_vec = tl.load(cos_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=1.0).to(
-            tl.float32
-        )
-        sin_vec = tl.load(sin_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=0.0).to(
-            tl.float32
-        )
-
-        k_even, k_odd = tl.split(tl.reshape(k_val, (BLOCK_M, HEAD_DIM // 2, 2)))
-        k_rot = tl.interleave(-k_odd, k_even)
-        k_out_val = k_val * cos_vec + k_rot * sin_vec
-
         dst_tok = dst_off_i64 + m_i64
-        dst_base = (
-            b * tl.cast(out_stride_b, tl.int64)
-            + h * tl.cast(out_stride_h, tl.int64)
-            + dst_tok[:, None] * tl.cast(out_stride_s, tl.int64)
-            + d_offs[None, :]
-        )
 
-        if OUT_IS_BF16:
-            tl.store(k_out_ptr + dst_base, k_out_val.to(tl.bfloat16), mask=m_mask[:, None])
-            tl.store(v_out_ptr + dst_base, v_val.to(tl.bfloat16), mask=m_mask[:, None])
+        if IS_POW2_D:
+            d_offs = tl.arange(0, HEAD_DIM).to(tl.int64)
+            src_base = (
+                b * tl.cast(src_stride_b, tl.int64)
+                + h * tl.cast(src_stride_h, tl.int64)
+                + src_idx[:, None] * tl.cast(src_stride_s, tl.int64)
+                + d_offs[None, :]
+            )
+            k_val = tl.load(k_in_ptr + src_base, mask=m_mask[:, None], other=0.0).to(tl.float32)
+            v_val = tl.load(v_in_ptr + src_base, mask=m_mask[:, None], other=0.0)
+            cos_vec = tl.load(cos_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=1.0).to(
+                tl.float32
+            )
+            sin_vec = tl.load(sin_ptr + rope_idx[:, None] * cos_s_i64 + d_offs[None, :], mask=m_mask[:, None], other=0.0).to(
+                tl.float32
+            )
+            k_even, k_odd = tl.split(tl.reshape(k_val, (BLOCK_M, HEAD_DIM // 2, 2)))
+            k_rot = tl.interleave(-k_odd, k_even)
+            k_out_val = k_val * cos_vec + k_rot * sin_vec
+            dst_base = (
+                b * tl.cast(out_stride_b, tl.int64)
+                + h * tl.cast(out_stride_h, tl.int64)
+                + dst_tok[:, None] * tl.cast(out_stride_s, tl.int64)
+                + d_offs[None, :]
+            )
+            if OUT_IS_BF16:
+                tl.store(k_out_ptr + dst_base, k_out_val.to(tl.bfloat16), mask=m_mask[:, None])
+                tl.store(v_out_ptr + dst_base, v_val.to(tl.bfloat16), mask=m_mask[:, None])
+            else:
+                tl.store(k_out_ptr + dst_base, k_out_val, mask=m_mask[:, None])
+                tl.store(v_out_ptr + dst_base, v_val.to(tl.float32), mask=m_mask[:, None])
         else:
-            tl.store(k_out_ptr + dst_base, k_out_val, mask=m_mask[:, None])
-            tl.store(v_out_ptr + dst_base, v_val.to(tl.float32), mask=m_mask[:, None])
+            d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+            d_mask = d_offs < HEAD_DIM
+            safe_d = tl.where(d_mask, d_offs, 0)
+            md_mask = m_mask[:, None] & d_mask[None, :]
+            src_base = (
+                b * tl.cast(src_stride_b, tl.int64)
+                + h * tl.cast(src_stride_h, tl.int64)
+                + src_idx[:, None] * tl.cast(src_stride_s, tl.int64)
+                + safe_d[None, :]
+            )
+            k_val = tl.load(k_in_ptr + src_base, mask=md_mask, other=0.0).to(tl.float32)
+            v_val = tl.load(v_in_ptr + src_base, mask=md_mask, other=0.0)
+            cos_vec = tl.load(cos_ptr + rope_idx[:, None] * cos_s_i64 + safe_d[None, :], mask=md_mask, other=1.0).to(
+                tl.float32
+            )
+            sin_vec = tl.load(sin_ptr + rope_idx[:, None] * cos_s_i64 + safe_d[None, :], mask=md_mask, other=0.0).to(
+                tl.float32
+            )
+            k_even, k_odd = tl.split(tl.reshape(k_val, (BLOCK_M, BLOCK_D // 2, 2)))
+            k_rot = tl.interleave(-k_odd, k_even)
+            k_out_val = k_val * cos_vec + k_rot * sin_vec
+            dst_base = (
+                b * tl.cast(out_stride_b, tl.int64)
+                + h * tl.cast(out_stride_h, tl.int64)
+                + dst_tok[:, None] * tl.cast(out_stride_s, tl.int64)
+                + safe_d[None, :]
+            )
+            if OUT_IS_BF16:
+                tl.store(k_out_ptr + dst_base, k_out_val.to(tl.bfloat16), mask=md_mask)
+                tl.store(v_out_ptr + dst_base, v_val.to(tl.bfloat16), mask=md_mask)
+            else:
+                tl.store(k_out_ptr + dst_base, k_out_val, mask=md_mask)
+                tl.store(v_out_ptr + dst_base, v_val.to(tl.float32), mask=md_mask)
 
 
 def _gather_tokens(tensor: torch.Tensor, active_indices: torch.Tensor | None, seq_dim: int) -> torch.Tensor:
@@ -837,6 +912,8 @@ def triton_int8_dequant_rope_k_and_v_scatter(
         out_stride_b, out_stride_s, out_stride_h, _ = k_out.stride()
 
     block_m = 16
+    block_d = int(triton.next_power_of_2(head_dim))
+    is_pow2_fast = bool((head_dim == block_d) and _is_power_of_two(group_size) and _is_power_of_two(num_groups))
     grid = (triton.cdiv(M, block_m), batch * heads)
     _fused_int8_rope_kv_scatter_kernel[grid](
         k_int8,
@@ -852,8 +929,10 @@ def triton_int8_dequant_rope_k_and_v_scatter(
         M=M,
         H=heads,
         HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
         GROUP_SIZE=group_size,
         NUM_GROUPS=num_groups,
+        IS_POW2_FAST_PATH=is_pow2_fast,
         dst_offset=int(dst_offset),
         rope_offset=int(rope_offset),
         src_stride_b=src_stride_b,
@@ -972,6 +1051,8 @@ def triton_bf16_rope_k_and_v_scatter(
         out_stride_b, out_stride_s, out_stride_h, _ = k_out.stride()
 
     block_m = 16
+    block_d = int(triton.next_power_of_2(head_dim))
+    is_pow2_d = bool(head_dim == block_d)
     grid = (triton.cdiv(M, block_m), batch * heads)
     _fused_bf16_rope_kv_scatter_kernel[grid](
         k_pre,
@@ -985,6 +1066,8 @@ def triton_bf16_rope_k_and_v_scatter(
         M=M,
         H=heads,
         HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
+        IS_POW2_D=is_pow2_d,
         dst_offset=int(dst_offset),
         rope_offset=int(rope_offset),
         src_stride_b=src_stride_b,

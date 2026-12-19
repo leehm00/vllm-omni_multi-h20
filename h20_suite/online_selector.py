@@ -66,7 +66,7 @@ class GpuSketchBank:
 class OnlineSelectorConfig:
     """Frozen threshold & routing configuration calibrated on Cal12."""
 
-    model: Literal["qwen", "flux2"]
+    model: Literal["qwen", "flux2", "omnigen2"]
     mode: Literal["cross", "within"] = "cross"
     probe_step: int = 1
     probe_layers: tuple[int, ...] = (0, 4, 10, 17)
@@ -110,8 +110,12 @@ class OnlineSelectorConfig:
                 None if data.get("always_keep_top1_fresh_if_hetero") is None else float(data["always_keep_top1_fresh_if_hetero"])
             ),
             qwen_fallback_mode=data.get("qwen_fallback_mode", "late25"),
-            reuse_start_cross=int(data.get("reuse_start_cross", 2 if data["model"] == "flux2" else 15)),
-            within_anchor_step=int(data.get("within_anchor_step", 1 if data["model"] == "flux2" else 14)),
+            reuse_start_cross=int(
+                data.get("reuse_start_cross", 2 if data["model"] == "flux2" else (25 if data["model"] == "omnigen2" else 15))
+            ),
+            within_anchor_step=int(
+                data.get("within_anchor_step", 1 if data["model"] == "flux2" else (24 if data["model"] == "omnigen2" else 14))
+            ),
         )
 
 
@@ -170,7 +174,7 @@ def decide_per_ref_action(
 
     if min_val > cfg.tau_fallback:
         fb: Literal["none", "late25", "full_fresh"] = (
-            cfg.qwen_fallback_mode if (cfg.model == "qwen" and cfg.qwen_fallback_mode == "late25" and cfg.mode == "cross") else "full_fresh"
+            cfg.qwen_fallback_mode if (cfg.model in ("qwen", "omnigen2") and cfg.qwen_fallback_mode == "late25" and cfg.mode == "cross") else "full_fresh"
         )
         if fb == "late25":
             return OnlineDecision(
@@ -204,7 +208,7 @@ def decide_per_ref_action(
         reuse.remove(sens_ref)
 
     if len(reuse) < int(cfg.min_reuse_count):
-        if cfg.model == "qwen" and cfg.qwen_fallback_mode == "late25" and cfg.mode == "cross":
+        if cfg.model in ("qwen", "omnigen2") and cfg.qwen_fallback_mode == "late25" and cfg.mode == "cross":
             return OnlineDecision(
                 per_ref_scores=dict(scores),
                 sensitive_ref=sens_ref,

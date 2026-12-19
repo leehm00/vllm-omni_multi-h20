@@ -988,6 +988,10 @@ def _run_transformer_step(
     record_noisy_delta_step: int | None = None,
     capture_sketch_bank: GpuSketchBank | None = None,
     online_observer: GpuOnlineDriftObserver | None = None,
+    dbcache_cfg: Any = None,
+    dbcache_stats: Any = None,
+    dbcache_force_steps: frozenset[int] = frozenset(),
+    total_steps: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     num_dual = len(transformer.transformer_blocks)
     num_single = len(transformer.single_transformer_blocks)
@@ -1111,48 +1115,169 @@ def _run_transformer_step(
             torch.cat([text_rotary_emb[1], image_rotary_emb[1]], dim=0),
         )
 
-        for block in transformer.transformer_blocks:
-            encoder_hidden_states, hidden_states = block(
-                hidden_states=hidden_states,
-                encoder_hidden_states=encoder_hidden_states,
-                temb_mod_img=double_stream_mod_img,
-                temb_mod_txt=double_stream_mod_txt,
-                image_rotary_emb=concat_rotary_emb,
-            )
-
-        hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
-        can_noisy_skip = len(active_refs) == 0
-        for idx, block in enumerate(transformer.single_transformer_blocks):
+        def _run_single_block(idx_s: int, hs_in: torch.Tensor) -> torch.Tensor:
+            blk = transformer.single_transformer_blocks[idx_s]
             if (
                 can_noisy_skip
                 and noisy_delta_cache is not None
                 and step_idx in noisy_reuse_steps
-                and idx in noisy_skip_blocks
-                and idx in noisy_delta_cache
+                and idx_s in noisy_skip_blocks
+                and idx_s in noisy_delta_cache
             ):
-                hidden_states = hidden_states + noisy_delta_cache[idx]
-                continue
+                return hs_in + noisy_delta_cache[idx_s]
             if (
                 can_noisy_skip
                 and noisy_delta_cache is not None
                 and record_noisy_delta_step == step_idx
-                and idx in noisy_skip_blocks
+                and idx_s in noisy_skip_blocks
             ):
-                prev_hs = hidden_states
-                hidden_states = block(
-                    hidden_states=hidden_states,
+                prev_hs = hs_in
+                out_hs = blk(
+                    hidden_states=hs_in,
                     encoder_hidden_states=None,
                     temb_mod=single_stream_mod,
                     image_rotary_emb=concat_rotary_emb,
                 )
-                noisy_delta_cache[idx] = (hidden_states - prev_hs).detach()
+                noisy_delta_cache[idx_s] = (out_hs - prev_hs).detach()
+                return out_hs
+            return blk(
+                hidden_states=hs_in,
+                encoder_hidden_states=None,
+                temb_mod=single_stream_mod,
+                image_rotary_emb=concat_rotary_emb,
+            )
+
+        can_noisy_skip = len(active_refs) == 0
+        if dbcache_cfg is None:
+            for block in transformer.transformer_blocks:
+                encoder_hidden_states, hidden_states = block(
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    temb_mod_img=double_stream_mod_img,
+                    temb_mod_txt=double_stream_mod_txt,
+                    image_rotary_emb=concat_rotary_emb,
+                )
+            hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+            for idx in range(num_single):
+                hidden_states = _run_single_block(idx, hidden_states)
+        else:
+            from .naive_baselines import DBCacheBranchState, DBCacheConfig, DBCacheStats, _should_compute_dbcache
+
+            fn = max(1, min(int(dbcache_cfg.fn_blocks), max(1, total_layers - 1)))
+            bn = max(0, min(int(dbcache_cfg.bn_blocks), max(0, total_layers - fn)))
+            eff_cfg = DBCacheConfig(
+                fn_blocks=fn,
+                bn_blocks=bn,
+                max_warmup_steps=int(dbcache_cfg.max_warmup_steps),
+                max_continuous_cached_steps=int(dbcache_cfg.max_continuous_cached_steps),
+                residual_diff_threshold=float(dbcache_cfg.residual_diff_threshold),
+            )
+            dc_stats = dbcache_stats if dbcache_stats is not None else DBCacheStats(model="flux2-klein-4b", config=eff_cfg, total_blocks=total_layers)
+            dc_state = dc_stats.branches.setdefault("default", DBCacheBranchState())
+            active_sig = (tuple(active_refs), tuple(sorted(retired_refs)))
+            if dc_state.last_active_sig is not None and active_sig != dc_state.last_active_sig:
+                dc_state.prev_fn_residual = None
+                dc_state.cached_mn_joint_res = None
+                dc_state.continuous_cached = 0
+            dc_state.last_active_sig = active_sig
+
+            force_compute = (
+                (step_idx in dbcache_force_steps)
+                or bool(capture_refs)
+                or bool(within_capture_refs)
+                or (online_observer is not None and step_idx == online_observer.probe_step)
+            )
+            if fn <= num_dual:
+                orig_hs = hidden_states
+                for idx_b in range(fn):
+                    encoder_hidden_states, hidden_states = transformer.transformer_blocks[idx_b](
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        temb_mod_img=double_stream_mod_img,
+                        temb_mod_txt=double_stream_mod_txt,
+                        image_rotary_emb=concat_rotary_emb,
+                    )
+                fn_res = hidden_states[:, :n_out] - orig_hs[:, :n_out]
+                joint_mid0 = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+                has_cache = (
+                    dc_state.cached_mn_joint_res is not None
+                    and tuple(dc_state.cached_mn_joint_res.shape) == tuple(joint_mid0.shape)
+                )
+                if force_compute:
+                    dc_state.total_calls += 1
+                    dc_state.continuous_cached = 0
+                    should_compute = True
+                else:
+                    should_compute = _should_compute_dbcache(dc_state, fn_res, cfg=eff_cfg, total_steps=total_steps)
+
+                single_tail_start = max(0, num_single - bn)
+                if not should_compute and has_cache:
+                    assert dc_state.cached_mn_joint_res is not None
+                    if ring_buf is not None:
+                        ring_buf.release_all()
+                        tail_layer = num_dual + single_tail_start
+                        tail_refs = reused_refs_by_layer.get(tail_layer, [])
+                        if cross_bank is not None and single_tail_start < num_single and _layer_uses_pool_triton_flux2(ctx, tail_layer, tail_refs):
+                            for rk in tail_refs:
+                                src_kind, src_step = _resolve_flux2_ref_source(ctx, rk, tail_layer)
+                                if src_kind == "cross" and (src_step, tail_layer, rk) in cross_bank.entries:
+                                    ring_buf.prefetch((src_step, tail_layer, rk), cross_bank.entries[(src_step, tail_layer, rk)])
+                    hidden_states = joint_mid0 + dc_state.cached_mn_joint_res
+                else:
+                    for idx_b in range(fn, num_dual):
+                        encoder_hidden_states, hidden_states = transformer.transformer_blocks[idx_b](
+                            hidden_states=hidden_states,
+                            encoder_hidden_states=encoder_hidden_states,
+                            temb_mod_img=double_stream_mod_img,
+                            temb_mod_txt=double_stream_mod_txt,
+                            image_rotary_emb=concat_rotary_emb,
+                        )
+                    hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+                    for idx_s in range(0, single_tail_start):
+                        hidden_states = _run_single_block(idx_s, hidden_states)
+                    dc_state.cached_mn_joint_res = (hidden_states - joint_mid0).detach()
+                    dc_state.prev_fn_residual = fn_res.detach()
             else:
-                hidden_states = block(
-                    hidden_states=hidden_states,
-                    encoder_hidden_states=None,
-                    temb_mod=single_stream_mod,
-                    image_rotary_emb=concat_rotary_emb,
+                for block in transformer.transformer_blocks:
+                    encoder_hidden_states, hidden_states = block(
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        temb_mod_img=double_stream_mod_img,
+                        temb_mod_txt=double_stream_mod_txt,
+                        image_rotary_emb=concat_rotary_emb,
+                    )
+                hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+                fn_single = min(fn - num_dual, max(1, num_single - 1))
+                orig_joint_noisy = hidden_states[:, n_txt : n_txt + n_out]
+                for idx_s in range(fn_single):
+                    hidden_states = _run_single_block(idx_s, hidden_states)
+                fn_res = hidden_states[:, n_txt : n_txt + n_out] - orig_joint_noisy
+                has_cache = (
+                    dc_state.cached_mn_joint_res is not None
+                    and tuple(dc_state.cached_mn_joint_res.shape) == tuple(hidden_states.shape)
                 )
+                if force_compute:
+                    dc_state.total_calls += 1
+                    dc_state.continuous_cached = 0
+                    should_compute = True
+                else:
+                    should_compute = _should_compute_dbcache(dc_state, fn_res, cfg=eff_cfg, total_steps=total_steps)
+                single_tail_start = max(fn_single, num_single - bn)
+                if not should_compute and has_cache:
+                    assert dc_state.cached_mn_joint_res is not None
+                    if ring_buf is not None:
+                        ring_buf.release_all()
+                    hidden_states = hidden_states + dc_state.cached_mn_joint_res
+                else:
+                    mid_in = hidden_states
+                    for idx_s in range(fn_single, single_tail_start):
+                        hidden_states = _run_single_block(idx_s, hidden_states)
+                    dc_state.cached_mn_joint_res = (hidden_states - mid_in).detach()
+                    dc_state.prev_fn_residual = fn_res.detach()
+
+            for idx_s in range(single_tail_start, num_single):
+                hidden_states = _run_single_block(idx_s, hidden_states)
+            dc_state.cnt += 1
 
         if len(active_refs) == num_refs:
             img_out_hs = hidden_states[:, n_txt:, ...]
@@ -1334,6 +1459,9 @@ def run_flux2_request(
     capture_sketch_layers: tuple[int, ...] = (0, 4, 10, 17),
     online_observer: GpuOnlineDriftObserver | None = None,
     online_anchor_banks: list[Flux2PreRopeStepBank] | None = None,
+    dbcache_cfg: Any = None,
+    dbcache_stats: Any = None,
+    dbcache_force_steps: frozenset[int] = frozenset(),
     uninstrumented: bool = False,
 ) -> dict[str, Any]:
     """Execute one zero-offload FLUX.2-klein-4B request with selective capture & 4-tier C3 supply."""
@@ -1652,6 +1780,10 @@ def run_flux2_request(
                     record_noisy_delta_step=record_noisy_delta_step,
                     capture_sketch_bank=capture_sketch_bank,
                     online_observer=online_observer,
+                    dbcache_cfg=dbcache_cfg,
+                    dbcache_stats=dbcache_stats,
+                    dbcache_force_steps=dbcache_force_steps,
+                    total_steps=num_inference_steps,
                 )
                 h2d_sync_wait_s += float(step_meta["h2d_sync_wait_s"])
                 h2d_unfused_bytes += int(step_meta["h2d_bytes"])

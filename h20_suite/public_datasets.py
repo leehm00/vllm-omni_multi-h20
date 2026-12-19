@@ -360,8 +360,8 @@ def load_imgedit_sessions(root: Path, *, max_sessions: int = 12) -> list[PublicM
         except Exception:
             continue
 
-    # Also inspect lightweight JSON/JSONL manifests inside tar archives (especially Benchmark.tar)
-    if not pending_native and not pending_grouped and tar_files:
+    # Also inspect lightweight JSON/JSONL manifests inside tar archives (especially Benchmark/Multiturn tars)
+    if not pending_native and tar_files:
         for tp in tar_files:
             mode = "r:gz" if tp.name.lower().endswith((".tar.gz", ".tgz")) else "r:"
             try:
@@ -377,10 +377,18 @@ def load_imgedit_sessions(root: Path, *, max_sessions: int = 12) -> list[PublicM
             except Exception:
                 continue
 
-    # Fallback parquet metadata reader (also handles Multiturn/*.parquet or Parquet/*.parquet)
-    if not pending_native and not pending_grouped:
-        pq_files = sorted(list((root / "Parquet").rglob("*.parquet")) if (root / "Parquet").is_dir() else [])
-        pq_files.extend([p for p in sorted(root.rglob("*.parquet")) if p not in set(pq_files)])
+    # Check parquet files (prioritize Multiturn/Benchmark before Parquet/Singleturn so native multiturn is never shadowed)
+    if not pending_native:
+        pq_files: list[Path] = []
+        seen_pq: set[Path] = set()
+        for sub in (root / "Multiturn", root / "Benchmark", root / "Parquet", root):
+            if sub.is_dir():
+                for p in sorted(sub.rglob("*.parquet")):
+                    if p not in seen_pq and p.is_file():
+                        if pending_grouped and "singleturn" in str(p).lower():
+                            continue
+                        seen_pq.add(p)
+                        pq_files.append(p)
         for pq_path in pq_files:
             try:
                 rows = _read_parquet_rows(pq_path)

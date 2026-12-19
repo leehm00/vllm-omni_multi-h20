@@ -31,6 +31,13 @@ ALL_V2_1_SHARDS = (*V2_1_STAGE1_SHARDS, *V2_1_STAGE2_SHARDS)
 
 V2_2_PROBE_SHARDS = ("H5Q_probe", "H5Q_scale", "H5F_scale")
 
+V2_3_STAGE1_SHARDS = ("H6O_cal",)
+V2_3_STAGE2_SHARDS = (
+    "H6Q_f36_ortho_a", "H6Q_f36_ortho_b", "H6F_ortho", "H6Q_scale_all", "H6F_scale_all",
+    "H6O_val", "H6O_f36_a", "H6O_f36_b", "H6O_pub", "H6O_scale",
+)
+ALL_V2_3_SHARDS = (*V2_3_STAGE1_SHARDS, *V2_3_STAGE2_SHARDS)
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1 / Plan A) H0-H5 multi-ref multi-round benchmark suite")
@@ -41,7 +48,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--shards",
         nargs="+",
         default=list(ALL_V2_SHARDS),
-        choices=list(ALL_V2_SHARDS) + list(ALL_V2_1_SHARDS) + list(V2_2_PROBE_SHARDS),
+        choices=list(ALL_V2_SHARDS) + list(ALL_V2_1_SHARDS) + list(V2_2_PROBE_SHARDS) + list(ALL_V2_3_SHARDS),
     )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
@@ -49,6 +56,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--check-inputs", action="store_true")
     parser.add_argument("--qwen-model", type=str, default=None)
     parser.add_argument("--flux2-model", type=str, default=None)
+    parser.add_argument("--omnigen2-model", type=str, default=None)
     parser.add_argument("--clip-model", type=str, default=None)
     parser.add_argument("--vlm-judge-model", type=str, default=None)
     parser.add_argument("--v2-run-dir", type=Path, default=None, help="Optional completed v2 run dir to reuse Cal12 thresholds")
@@ -57,6 +65,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--enable-vlm-judge", action="store_true")
     parser.add_argument("--skip-qwen", action="store_true")
     parser.add_argument("--skip-flux2", action="store_true")
+    parser.add_argument("--skip-omnigen2", action="store_true")
+    parser.add_argument("--force-shards", nargs="*", default=[])
     parser.add_argument("--max-used-mib", type=int, default=1024)
     return parser.parse_args(argv)
 
@@ -113,6 +123,7 @@ def _run_stage(
                 "results_root": str(run_dir),
                 "qwen_model": args.qwen_model,
                 "flux2_model": args.flux2_model,
+                "omnigen2_model": args.omnigen2_model,
                 "clip_model": args.clip_model,
                 "vlm_judge_model": args.vlm_judge_model,
                 "v2_run_dir": str(args.v2_run_dir) if args.v2_run_dir is not None else None,
@@ -121,6 +132,7 @@ def _run_stage(
                 "enable_vlm_judge": bool(args.enable_vlm_judge),
                 "skip_qwen": bool(args.skip_qwen),
                 "skip_flux2": bool(args.skip_flux2),
+                "skip_omnigen2": bool(args.skip_omnigen2),
             }
             cfg_path.write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
             log_path = logs_dir / f"{sid}.log"
@@ -191,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     env_info = discover_environment(
         qwen_override=args.qwen_model,
         flux2_override=args.flux2_model,
+        omnigen2_override=args.omnigen2_model,
         clip_override=args.clip_model,
         vlm_judge_override=args.vlm_judge_model,
         magicbrush_override=args.magicbrush_dir,
@@ -212,15 +225,20 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = default_results_root() / f"h20-v2-{args.mode}-{stamp}-{uuid4().hex[:6]}"
 
     req_set = list(dict.fromkeys(args.shards))
-    s1_all = [s for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS) if s in req_set]
-    s2_all = [s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS, *V2_2_PROBE_SHARDS) if s in req_set]
+    s1_all = [s for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS, *V2_3_STAGE1_SHARDS) if s in req_set]
+    s2_all = [s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS, *V2_2_PROBE_SHARDS, *V2_3_STAGE2_SHARDS) if s in req_set]
 
     resume_reasons: dict[str, str] = {}
 
     def _filter_resume(sids: list[str]) -> tuple[list[str], list[str]]:
         todo, skipped = [], []
+        force_set = set(args.force_shards or [])
         for sid in sids:
             if args.resume is not None:
+                if sid in force_set:
+                    resume_reasons[sid] = "forced_rerun"
+                    todo.append(sid)
+                    continue
                 done, reason = is_completed_shard_result(run_dir, sid, expected_mode=args.mode)
                 resume_reasons[sid] = reason
                 if done:
@@ -248,6 +266,9 @@ def main(argv: list[str] | None = None) -> int:
         "resume_details": resume_reasons,
         "skip_qwen": bool(args.skip_qwen),
         "skip_flux2": bool(args.skip_flux2),
+        "skip_omnigen2": bool(args.skip_omnigen2),
+        "omnigen2_model": args.omnigen2_model,
+        "force_shards": list(args.force_shards or []),
         "enable_vlm_judge": bool(args.enable_vlm_judge),
         "env": env_info,
         "assets": asset_info,

@@ -31,6 +31,13 @@ from .online_selector import (
     OnlineDecision,
     OnlineSelectorConfig,
 )
+from .omnigen2_runtime import (
+    OMNIGEN2_PROBE_LAYERS,
+    OMNIGEN2_PROBE_STEP,
+    PerRefOmniGen2SCARuntime,
+    PreRopeOmniGen2KVBank,
+    build_omnigen2_schedule,
+)
 from .qwen_runtime import (
     BRANCHES,
     TOTAL_STEPS,
@@ -79,28 +86,29 @@ def warmup_triton_kernels(device: torch.device | str) -> dict[str, Any]:
     dev = torch.device(device)
     if dev.type != "cuda" or not triton_available():
         return {"warmed": False, "reason": "no_cuda_or_triton"}
-    k_bf = torch.randn((1, 64, 8, 128), dtype=torch.bfloat16, device=dev)
-    v_bf = torch.randn((1, 64, 8, 128), dtype=torch.bfloat16, device=dev)
-    pkt = encode_pre_rope_grouped_int8(k_bf, v_bf, layout="qwen", group_size=32, scale_dtype=torch.float16)
-    cos = torch.ones((64, 128), dtype=torch.float32, device=dev)
-    sin = torch.zeros((64, 128), dtype=torch.float32, device=dev)
-    k_out = torch.empty((1, 64, 8, 128), dtype=torch.bfloat16, device=dev)
-    v_out = torch.empty((1, 64, 8, 128), dtype=torch.bfloat16, device=dev)
-    triton_int8_dequant_rope_k_and_v_scatter(
-        pkt.k_int8,
-        pkt.k_scale,
-        pkt.v_int8,
-        pkt.v_scale,
-        cos,
-        sin,
-        k_out,
-        v_out,
-        layout="qwen",
-        group_size=32,
-        dst_offset=0,
-        rope_offset=0,
-        use_triton=True,
-    )
+    for h_dim, g_sz, n_h in ((128, 32, 8), (120, 30, 7)):
+        k_bf = torch.randn((1, 64, n_h, h_dim), dtype=torch.bfloat16, device=dev)
+        v_bf = torch.randn((1, 64, n_h, h_dim), dtype=torch.bfloat16, device=dev)
+        pkt = encode_pre_rope_grouped_int8(k_bf, v_bf, layout="qwen", group_size=g_sz, scale_dtype=torch.float16)
+        cos = torch.ones((64, h_dim), dtype=torch.float32, device=dev)
+        sin = torch.zeros((64, h_dim), dtype=torch.float32, device=dev)
+        k_out = torch.empty((1, 64, n_h, h_dim), dtype=torch.bfloat16, device=dev)
+        v_out = torch.empty((1, 64, n_h, h_dim), dtype=torch.bfloat16, device=dev)
+        triton_int8_dequant_rope_k_and_v_scatter(
+            pkt.k_int8,
+            pkt.k_scale,
+            pkt.v_int8,
+            pkt.v_scale,
+            cos,
+            sin,
+            k_out,
+            v_out,
+            layout="qwen",
+            group_size=g_sz,
+            dst_offset=0,
+            rope_offset=0,
+            use_triton=True,
+        )
     torch.cuda.synchronize(dev)
     return {"warmed": True, "device": str(dev)}
 
@@ -134,6 +142,22 @@ def warmup_qwen_runtime(rt: PerRefQwenSCARuntime, case: dict[str, Any]) -> None:
         str(case["p1_prompt"]),
         image_hashes=hashes,
         schedule=build_qwen_schedule("Native", len(imgs)),
+        seed=0,
+        uninstrumented=True,
+    )
+    clean_cuda(dev)
+
+
+def warmup_omnigen2_runtime(rt: PerRefOmniGen2SCARuntime, case: dict[str, Any]) -> None:
+    """Warm up OmniGen2 CUDA allocators and Triton kernels before timed benchmarks."""
+    imgs, hashes, _, _ = resize_case_images(case, resolution=rt.height)
+    dev = rt.pipe.device
+    warmup_triton_kernels(dev)
+    rt.generate(
+        imgs,
+        str(case["p1_prompt"]),
+        image_hashes=hashes,
+        schedule=build_omnigen2_schedule("Native", len(imgs)),
         seed=0,
         uninstrumented=True,
     )
@@ -198,8 +222,24 @@ def build_selective_flux2_plans(
     return plans
 
 
-def remap_kv_bank_refs(bank: PreRopeQwenKVBank | Flux2PreRopeStepBank, ref_map: dict[int, int]) -> Any:
+def remap_kv_bank_refs(bank: PreRopeQwenKVBank | Flux2PreRopeStepBank | PreRopeOmniGen2KVBank, ref_map: dict[int, int]) -> Any:
     """Remap cached Pre-RoPE reference indices ``src_ref_k -> dst_ref_k`` without duplicating tensors."""
+    if isinstance(bank, PreRopeOmniGen2KVBank):
+        out_o = PreRopeOmniGen2KVBank(
+            payload_dtype=bank.payload_dtype,
+            group_size=bank.group_size,
+            pin_memory=bank.pin_memory,
+            packed_int8=bank.packed_int8,
+            keep_on_device=bank.keep_on_device,
+            group_sizes=None,
+            n_layers=bank.n_layers,
+            capture_calls=bank.capture_calls,
+        )
+        for (call_i, layer_i, src_k), val in bank.entries.items():
+            if src_k in ref_map:
+                out_o.entries[(call_i, layer_i, int(ref_map[src_k]))] = val
+        return out_o
+
     if isinstance(bank, PreRopeQwenKVBank):
         out = PreRopeQwenKVBank(
             payload_dtype=bank.payload_dtype,
@@ -318,6 +358,21 @@ def default_selector_config(model: str, *, mode: str = "cross") -> OnlineSelecto
             qwen_fallback_mode="fresh",
             reuse_start_cross=2,
             within_anchor_step=1,
+        )
+    if model == "omnigen2":
+        return OnlineSelectorConfig(
+            model="omnigen2",
+            mode=mode,  # type: ignore[arg-type]
+            probe_step=OMNIGEN2_PROBE_STEP,
+            probe_layers=OMNIGEN2_PROBE_LAYERS,
+            pool_stride=4,
+            tau_reuse=0.35,
+            tau_fallback=0.65,
+            min_reuse_count=1,
+            always_keep_top1_fresh_if_hetero=1.20,
+            qwen_fallback_mode="fresh" if mode == "within" else "late25",
+            reuse_start_cross=25,
+            within_anchor_step=24,
         )
     return OnlineSelectorConfig(
         model="qwen",
