@@ -22,7 +22,7 @@ from .env_paths import (
     utc_now,
 )
 from .flux2_runtime import Flux2C1Cache, load_flux2_pipeline, run_flux2_request
-from .metrics import OfflineClipImageMetric, OfflineLpipsMetric, compute_full_quality_metrics, rgb_sha256
+from .metrics import OfflineClipImageMetric, OfflineLpipsMetric, compute_full_quality_metrics, rgb_sha256, summarize_psnr_mse
 from .naive_baselines import (
     DBCacheConfig,
     RegionEConfig,
@@ -167,7 +167,10 @@ def _eval_sessions_flux2(
                     "model": "flux2-klein-4b", "dataset": sess.dataset, "case_id": sess.case_id,
                     "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                     "arm": "Native", "cum_total_s": round(cum_nat, 3), "amortized_speedup": 1.0,
-                    "break_even_round": None, "mean_psnr": 999.0, "mean_lpips": 0.0, "worst_lpips": 0.0,
+                    "break_even_round": None, "mse_psnr": None, "finite_psnr": None, "mean_psnr": None,
+                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0,
+                    "psnrs": [999.0] * len(turns), "mses": [0.0] * len(turns), "exact_flags": [True] * len(turns),
+                    "mean_lpips": 0.0, "worst_lpips": 0.0,
                     "mean_delta_clip_t": 0.0, "mean_delta_clip_i": 0.0,
                 }
             )
@@ -176,8 +179,11 @@ def _eval_sessions_flux2(
                 arm_times: list[float] = []
                 lps: list[float] = []
                 psnrs: list[float] = []
+                mses: list[float] = []
+                exacts: list[bool] = []
                 dcts: list[float] = []
                 dcis: list[float] = []
+                fb_cnt = 0
                 c1 = Flux2C1Cache()
                 bank0 = None
                 sk0 = None
@@ -210,6 +216,9 @@ def _eval_sessions_flux2(
                                 num_inference_steps=4, seed=t_i, use_c1_cache=True, c1_cache=c1,
                                 supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True, online_observer=obs,
                             )
+                            dec = res.get("online_decision") or {}
+                            if dec.get("fallback_mode") in ("late25", "full_fresh"):
+                                fb_cnt += 1
                     elif arm == "TeaCache-Safe":
                         res = run_flux2_teacache(pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w, seed=t_i, rel_l1_thresh=tc_safe, coefficients=tc_coeffs)
                     elif arm == "CacheDiT-Safe":
@@ -226,7 +235,9 @@ def _eval_sessions_flux2(
                         lpips_metric=lpips_m, clip_metric=clip_m,
                         cached_native_clip_t=nat_ct[t_i], cached_native_ref_sims=nat_ci[t_i],
                     )
-                    psnrs.append(float(qm["psnr"]))
+                    psnrs.append(round(float(qm["psnr"]), 3))
+                    mses.append(float(qm["mse"]))
+                    exacts.append(bool(qm["exact_rgb_match"]))
                     if qm["lpips"] is not None:
                         lps.append(float(qm["lpips"]))
                     if qm["delta_clip_t"] is not None:
@@ -240,6 +251,9 @@ def _eval_sessions_flux2(
                 if sk0 is not None:
                     sk0.clear()
                 cum_a = float(sum(arm_times))
+                p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
+                c1_rate = round(float(c1.stats()["hit_rate"]), 4) if arm == "Online-PerRef-FullSystem" else 0.0
+                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm == "Online-PerRef-FullSystem" else 0.0
                 rows.append(
                     {
                         "model": "flux2-klein-4b", "dataset": sess.dataset, "case_id": sess.case_id,
@@ -247,7 +261,15 @@ def _eval_sessions_flux2(
                         "arm": arm, "cum_total_s": round(cum_a, 3),
                         "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
                         "break_even_round": _compute_break_even(arm_times, nat_times),
-                        "mean_psnr": round(float(statistics.mean(psnrs)), 3) if psnrs else None,
+                        "mse_psnr": p_info["mse_psnr"],
+                        "finite_psnr": p_info["finite_psnr"],
+                        "mean_psnr": p_info["mse_psnr"],
+                        "exact_match_rate": p_info["exact_match_rate"],
+                        "fallback_rate": fb_rate,
+                        "c1_hit_rate": c1_rate,
+                        "psnrs": psnrs,
+                        "mses": mses,
+                        "exact_flags": exacts,
                         "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
                         "worst_lpips": round(float(max(lps)), 4) if lps else None,
                         "mean_delta_clip_t": round(float(statistics.mean(dcts)), 4) if dcts else None,
@@ -317,7 +339,10 @@ def _eval_sessions_qwen(
                     "model": "qwen-2509", "dataset": sess.dataset, "case_id": sess.case_id,
                     "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                     "arm": "Native", "cum_total_s": round(cum_nat, 3), "amortized_speedup": 1.0,
-                    "break_even_round": None, "mean_psnr": 999.0, "mean_lpips": 0.0, "worst_lpips": 0.0,
+                    "break_even_round": None, "mse_psnr": None, "finite_psnr": None, "mean_psnr": None,
+                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0,
+                    "psnrs": [999.0] * len(turns), "mses": [0.0] * len(turns), "exact_flags": [True] * len(turns),
+                    "mean_lpips": 0.0, "worst_lpips": 0.0,
                     "mean_delta_clip_t": 0.0, "mean_delta_clip_i": 0.0,
                 }
             )
@@ -326,8 +351,11 @@ def _eval_sessions_qwen(
                 arm_times: list[float] = []
                 lps: list[float] = []
                 psnrs: list[float] = []
+                mses: list[float] = []
+                exacts: list[bool] = []
                 dcts: list[float] = []
                 dcis: list[float] = []
+                fb_cnt = 0
                 fe = QwenZeroDriftFrontendCache()
                 bank0 = None
                 sk0 = None
@@ -361,6 +389,9 @@ def _eval_sessions_qwen(
                                 frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True,
                                 online_observer=obs, seed=t_i,
                             )
+                            dec = st_r.get("online_decision") or {}
+                            if dec.get("fallback_mode") in ("late25", "full_fresh"):
+                                fb_cnt += 1
                     elif arm == "TeaCache-Safe":
                         im_r, st_r = run_qwen_teacache(rt, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, seed=t_i, rel_l1_thresh=tc_safe, coefficients=tc_coeffs)
                     elif arm == "CacheDiT-Safe":
@@ -378,7 +409,9 @@ def _eval_sessions_qwen(
                         lpips_metric=lpips_m, clip_metric=clip_m,
                         cached_native_clip_t=nat_ct[t_i], cached_native_ref_sims=nat_ci[t_i],
                     )
-                    psnrs.append(float(qm["psnr"]))
+                    psnrs.append(round(float(qm["psnr"]), 3))
+                    mses.append(float(qm["mse"]))
+                    exacts.append(bool(qm["exact_rgb_match"]))
                     if qm["lpips"] is not None:
                         lps.append(float(qm["lpips"]))
                     if qm["delta_clip_t"] is not None:
@@ -392,6 +425,9 @@ def _eval_sessions_qwen(
                 if sk0 is not None:
                     sk0.clear()
                 cum_a = float(sum(arm_times))
+                p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
+                c1_rate = round(float(fe.stats()["c1_hit_rate"]), 4) if arm == "Online-PerRef-FullSystem" else 0.0
+                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm == "Online-PerRef-FullSystem" else 0.0
                 rows.append(
                     {
                         "model": "qwen-2509", "dataset": sess.dataset, "case_id": sess.case_id,
@@ -399,7 +435,15 @@ def _eval_sessions_qwen(
                         "arm": arm, "cum_total_s": round(cum_a, 3),
                         "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
                         "break_even_round": _compute_break_even(arm_times, nat_times),
-                        "mean_psnr": round(float(statistics.mean(psnrs)), 3) if psnrs else None,
+                        "mse_psnr": p_info["mse_psnr"],
+                        "finite_psnr": p_info["finite_psnr"],
+                        "mean_psnr": p_info["mse_psnr"],
+                        "exact_match_rate": p_info["exact_match_rate"],
+                        "fallback_rate": fb_rate,
+                        "c1_hit_rate": c1_rate,
+                        "psnrs": psnrs,
+                        "mses": mses,
+                        "exact_flags": exacts,
                         "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
                         "worst_lpips": round(float(max(lps)), 4) if lps else None,
                         "mean_delta_clip_t": round(float(statistics.mean(dcts)), 4) if dcts else None,
@@ -417,16 +461,41 @@ def _aggregate_public_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for (ds, proto, arm), items in sorted(groups.items()):
         lps = [float(x["mean_lpips"]) for x in items if x.get("mean_lpips") is not None]
         spds = [float(x["amortized_speedup"]) for x in items]
-        psnrs = [float(x["mean_psnr"]) for x in items if x.get("mean_psnr") is not None]
+        fbs = [float(x["fallback_rate"]) for x in items if x.get("fallback_rate") is not None]
+        c1s = [float(x["c1_hit_rate"]) for x in items if x.get("c1_hit_rate") is not None]
+
+        if all(isinstance(x.get("psnrs"), list) for x in items):
+            all_p: list[float] = []
+            all_m: list[float] = []
+            all_e: list[bool] = []
+            for x in items:
+                all_p.extend(float(v) for v in x["psnrs"])
+                if isinstance(x.get("mses"), list) and len(x["mses"]) == len(x["psnrs"]):
+                    all_m.extend(float(v) for v in x["mses"])
+                if isinstance(x.get("exact_flags"), list) and len(x["exact_flags"]) == len(x["psnrs"]):
+                    all_e.extend(bool(v) for v in x["exact_flags"])
+            p_info = summarize_psnr_mse(
+                all_p,
+                mse_values=(all_m if len(all_m) == len(all_p) else None),
+                exact_flags=(all_e if len(all_e) == len(all_p) else None),
+            )
+        else:
+            p_info = summarize_psnr_mse([float(x["mean_psnr"]) for x in items if x.get("mean_psnr") is not None])
+
         summary.append(
             {
                 "dataset": ds,
                 "protocol": proto,
                 "arm": arm,
                 "n_sessions": len(items),
-                "mean_psnr": round(float(statistics.mean(psnrs)), 3) if psnrs else None,
+                "mse_psnr": p_info["mse_psnr"],
+                "finite_psnr": p_info["finite_psnr"],
+                "mean_psnr": p_info["mse_psnr"],
+                "exact_match_rate": p_info["exact_match_rate"],
                 "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
                 "mean_amortized_speedup": round(float(statistics.mean(spds)), 4),
+                "fallback_rate": round(float(statistics.mean(fbs)), 3) if fbs else 0.0,
+                "c1_hit_rate": round(float(statistics.mean(c1s)), 3) if c1s else 0.0,
             }
         )
     return summary
@@ -531,14 +600,17 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
         "",
         f"- **Datasets**: `{payload['datasets_found']}` | **Sessions**: `{len(sessions)}` | **Wall(s)**: `{wall_s:.2f}`",
         "",
-        "| Dataset | Protocol | Arm | Sessions | PSNR | LPIPS | Amort Spd |",
-        "|---|---|---|---:|---:|---:|---:|",
+        "| Dataset | Protocol | Arm | Sessions | MSE-PSNR | Fin-PSNR | Exact% | LPIPS | Amort Spd | FB% | C1-Hit% |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for sr in summary_rows:
+        ps_s = "Exact" if sr["mse_psnr"] is None and sr.get("exact_match_rate", 0.0) >= 0.999 else (f"{sr['mse_psnr']:.2f}" if sr["mse_psnr"] is not None else "-")
+        fp_s = f"{sr['finite_psnr']:.2f}" if sr.get("finite_psnr") is not None else "-"
         md_lines.append(
-            f"| {sr['dataset']} | {sr['protocol']} | {sr['arm']} | {sr['n_sessions']} | "
-            f"{sr['mean_psnr'] if sr['mean_psnr'] is not None else '-'} | "
-            f"{sr['mean_lpips'] if sr['mean_lpips'] is not None else '-'} | {sr['mean_amortized_speedup']:.3f}x |"
+            f"| {sr['dataset']} | {sr['protocol']} | {sr['arm']} | {sr['n_sessions']} | {ps_s} | {fp_s} | "
+            f"{100.0 * float(sr.get('exact_match_rate', 0.0)):.1f}% | "
+            f"{sr['mean_lpips'] if sr['mean_lpips'] is not None else '-'} | {sr['mean_amortized_speedup']:.3f}x | "
+            f"{100.0 * float(sr.get('fallback_rate', 0.0)):.1f}% | {100.0 * float(sr.get('c1_hit_rate', 0.0)):.1f}% |"
         )
     write_shard_outputs(out_dir, payload, "\n".join(md_lines))
     return payload

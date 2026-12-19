@@ -1508,6 +1508,7 @@ class PerRefQwenSCARuntime:
         self.height = int(height)
         self.width = int(width)
         self.cfg = float(cfg)
+        self._active_ctx: _QwenRunCtx | None = None
 
     def _prepare_gpu_resident_bank(
         self,
@@ -1698,9 +1699,11 @@ class PerRefQwenSCARuntime:
             block.attn.processor = _QwenPreRoPECaptureProcessor(idx, orig_proc, ctx)
 
         pre_h = self.model.register_forward_pre_hook(on_pre_forward, with_kwargs=True)
+        self._active_ctx = ctx
         try:
             yield
         finally:
+            self._active_ctx = None
             pre_h.remove()
             for block, orig_fn in saved_blocks:
                 block.forward = orig_fn

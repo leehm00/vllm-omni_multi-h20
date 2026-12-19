@@ -14,7 +14,7 @@ import math
 import time
 import types
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 import torch
@@ -57,6 +57,7 @@ class DBCacheBranchState:
     skipped_calls: int = 0
     total_calls: int = 0
     rel_l1_trace: list[float] = field(default_factory=list)
+    last_active_sig: Any = None
 
 
 @dataclass
@@ -200,6 +201,10 @@ def install_qwen_cachedit(
     cfg_spec: DBCacheConfig,
     num_steps: int | None = 28,
     cfg: bool = True,
+    force_compute_steps: frozenset[int] = frozenset(),
+    active_sig_fn: Callable[[], Any] | None = None,
+    noisy_token_count_fn: Callable[[], int | None] | None = None,
+    on_skip_callback: Callable[[], None] | None = None,
 ):
     """Attach pure-PyTorch Vanilla Cache-DiT (DBCache, no TaylorSeer/SCM) to ``QwenImageTransformer2DModel.forward``."""
     orig_forward = transformer.forward
@@ -235,6 +240,15 @@ def install_qwen_cachedit(
         branch = f"b{call_counter['n'] % (2 if cfg else 1)}"
         call_counter["n"] += 1
         state = stats.branches.setdefault(branch, DBCacheBranchState())
+
+        if active_sig_fn is not None:
+            cur_sig = active_sig_fn()
+            if state.last_active_sig is not None and cur_sig != state.last_active_sig:
+                state.prev_fn_residual = None
+                state.cached_mn_hs_res = None
+                state.cached_mn_enc_res = None
+                state.continuous_cached = 0
+            state.last_active_sig = cur_sig
 
         hs = transformer.img_in(hidden_states)
         ts, modulate_index = _qwen_build_modulate_index(transformer, img_shapes, timestep.to(hs.dtype))
@@ -273,6 +287,8 @@ def install_qwen_cachedit(
         for idx_b in range(fn):
             hs, enc = _run_blk(idx_b, hs, enc)
         fn_res = hs - orig_hs
+        n_noisy = noisy_token_count_fn() if noisy_token_count_fn is not None else None
+        fn_res_cmp = fn_res[:, :n_noisy] if (n_noisy is not None and 0 < int(n_noisy) <= fn_res.shape[1]) else fn_res
 
         has_mn_cache = (
             state.cached_mn_hs_res is not None
@@ -280,19 +296,27 @@ def install_qwen_cachedit(
             and tuple(state.cached_mn_hs_res.shape) == tuple(hs.shape)
             and tuple(state.cached_mn_enc_res.shape) == tuple(enc.shape)
         )
-        should_compute = _should_compute_dbcache(state, fn_res, cfg=eff_cfg, total_steps=num_steps)
+        if state.cnt in force_compute_steps:
+            state.total_calls += 1
+            state.continuous_cached = 0
+            should_compute = True
+        else:
+            should_compute = _should_compute_dbcache(state, fn_res_cmp, cfg=eff_cfg, total_steps=num_steps)
+
         mid_end = n_blocks - bn
         if not should_compute and has_mn_cache:
             assert state.cached_mn_hs_res is not None and state.cached_mn_enc_res is not None
             hs = hs + state.cached_mn_hs_res
             enc = enc + state.cached_mn_enc_res
+            if on_skip_callback is not None:
+                on_skip_callback()
         else:
             hs_mid0, enc_mid0 = hs, enc
             for idx_b in range(fn, mid_end):
                 hs, enc = _run_blk(idx_b, hs, enc)
             state.cached_mn_hs_res = (hs - hs_mid0).detach()
             state.cached_mn_enc_res = (enc - enc_mid0).detach()
-            state.prev_fn_residual = fn_res.detach()
+            state.prev_fn_residual = fn_res_cmp.detach()
 
         for idx_b in range(mid_end, n_blocks):
             hs, enc = _run_blk(idx_b, hs, enc)
@@ -2141,6 +2165,82 @@ def run_qwen_cachedit(
     dc_sum = dc_stats.summary()
     stats["cachedit_stats"] = dc_sum
     stats["theoretical_macs_speedup"] = float(dc_sum["effective_mac_speedup"])
+    return img, stats
+
+
+def run_qwen_online_plus_cachedit(
+    rt: Any,
+    *,
+    images: list[Image.Image],
+    image_hashes: list[str],
+    prompt: str,
+    seed: int,
+    cross_bank: Any,
+    sketch_banks: list[Any],
+    cross_cfg: Any,
+    dbcache_cfg: DBCacheConfig,
+    frontend_cache: Any = None,
+    use_c1_cache: bool = True,
+    use_c2_vit_cache: bool = True,
+    packed_int8: bool = True,
+) -> tuple[Image.Image | None, dict[str, Any]]:
+    """Run orthogonal composition: Online-PerRef (spatial/ref KV reuse) + Cache-DiT (temporal middle-block skip)."""
+    from .qwen_runtime import TOTAL_STEPS, build_qwen_schedule
+    from .v2_helpers import make_gpu_observer
+
+    dev = rt.pipe._execution_device
+    sched = build_qwen_schedule("Native", len(images))
+    obs = make_gpu_observer(cross_cfg, sketch_banks, len(images), dev)
+    cfg_enabled = rt.cfg > 1.0
+
+    def _active_sig() -> Any:
+        ctx = getattr(rt, "_active_ctx", None)
+        if ctx is None:
+            return None
+        return (ctx.schedule.fresh_refs_for_call(ctx.call), ctx.schedule.retired_refs_for_call(ctx.call))
+
+    def _noisy_tok() -> int | None:
+        ctx = getattr(rt, "_active_ctx", None)
+        if ctx is None or not ctx.group_sizes:
+            return None
+        return int(ctx.group_sizes[0])
+
+    def _on_skip() -> None:
+        ctx = getattr(rt, "_active_ctx", None)
+        if ctx is not None and ctx.ring_buf is not None:
+            ctx.ring_buf.release_call(ctx.call)
+
+    with install_qwen_cachedit(
+        rt.model,
+        cfg_spec=dbcache_cfg,
+        num_steps=TOTAL_STEPS,
+        cfg=cfg_enabled,
+        force_compute_steps=frozenset({int(cross_cfg.probe_step)}),
+        active_sig_fn=_active_sig,
+        noisy_token_count_fn=_noisy_tok,
+        on_skip_callback=_on_skip,
+    ) as dc_stats:
+        img, _, stats = rt.generate(
+            images,
+            prompt,
+            image_hashes=image_hashes,
+            schedule=sched,
+            supply_mode="async_h2d_int8",
+            cross_bank=cross_bank,
+            packed_int8=packed_int8,
+            frontend_cache=frontend_cache,
+            use_c1_cache=use_c1_cache,
+            use_c2_vit_cache=use_c2_vit_cache,
+            online_observer=obs,
+            seed=seed,
+        )
+
+    dc_sum = dc_stats.summary()
+    online_mac_spd = float(stats.get("theoretical_macs_speedup", 1.0))
+    db_mac_spd = float(dc_sum["effective_mac_speedup"])
+    stats["online_only_macs_speedup"] = online_mac_spd
+    stats["cachedit_stats"] = dc_sum
+    stats["theoretical_macs_speedup"] = float(online_mac_spd * db_mac_spd)
     return img, stats
 
 

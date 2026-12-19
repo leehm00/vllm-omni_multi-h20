@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import sys
+import tarfile
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +22,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from h20_suite.env_paths import find_imgedit_dataset, find_magicbrush_dataset
+from h20_suite.fused_int8_rope import BoundedPinnedRingBuffer
+from h20_suite.h1_cal_val_selector import run_shard as run_h1_shard
 from h20_suite.h4_naive_baselines import _pick_safe_and_fast
+from h20_suite.h5_ortho_scaling_probe import _aggregate_ortho_rows
+from h20_suite.metrics import cluster_bootstrap_ci, summarize_psnr_mse
 from h20_suite.naive_baselines import (
     DBCacheConfig,
     RegionEConfig,
@@ -447,3 +452,155 @@ def test_qwen_single_ref_schedule_and_mutation() -> None:
         build_qwen_schedule("MixedFresh-Ref0Cross-Ref1Fresh-Paired", 1)
     with pytest.raises(ValueError):
         build_qwen_schedule("MixedFresh-Ref0Cross-Ref1Fresh-Late50", 1)
+
+
+def test_psnr_mse_cluster_ci_and_ortho_hook_features(tmp_path: Path) -> None:
+    # 1. summarize_psnr_mse: exact + finite mix must NOT average 999.0 sentinel
+    p_mix = summarize_psnr_mse([999.0, 20.0])
+    assert p_mix["exact_match_rate"] == 0.5
+    assert p_mix["finite_psnr"] == 20.0
+    # mean MSE = (0 + 0.01) / 2 = 0.005 -> PSNR = 10*log10(200) = 23.010
+    assert p_mix["mse_psnr"] == 23.01
+
+    p_exact = summarize_psnr_mse([999.0, 999.0])
+    assert p_exact["mse_psnr"] is None and p_exact["finite_psnr"] is None and p_exact["exact_match_rate"] == 1.0
+
+    # 2. cluster_bootstrap_ci
+    c_ci = cluster_bootstrap_ci({"c1": [0.02, 0.02], "c2": [0.04, 0.04], "c3": [0.06, 0.06]})
+    assert c_ci["n"] == 6 and c_ci["n_clusters"] == 3
+    assert abs(float(c_ci["mean"]) - 0.04) < 1e-9
+    assert float(c_ci["ci_low"]) <= float(c_ci["mean"]) <= float(c_ci["ci_high"])
+
+    # 3. BoundedPinnedRingBuffer.release_call + install_qwen_cachedit force_compute_steps / active_sig_fn / on_skip_callback
+    rb = BoundedPinnedRingBuffer(max_tokens=16, heads=2, head_dim=16, mode="bf16", n_slots=4, device="cpu")
+    dummy_k = torch.randn((1, 8, 2, 16), dtype=torch.bfloat16)
+    dummy_v = torch.randn((1, 8, 2, 16), dtype=torch.bfloat16)
+    rb.prefetch((7, 1, 0), (dummy_k, dummy_v))
+    rb.prefetch((7, 1, 1), (dummy_k, dummy_v))
+    rb.prefetch((8, 0, 0), (dummy_k, dummy_v))
+    assert rb.release_call(7) == 2
+    assert (8, 0, 0) in rb._inflight
+    assert rb.release_call(8) == 1
+
+    mq = _make_tiny_qwen()
+    hs_q = torch.randn((1, 8 + 8, 16))
+    enc_q = torch.randn((1, 5, 32))
+    enc_mask_q = torch.ones((1, 5), dtype=torch.bool)
+    img_shapes_q = [[(1, 2, 4), (1, 2, 4)]]
+    step_box = {"s": 0}
+    skips_cb = {"n": 0}
+
+    def _sig() -> tuple[int, ...]:
+        return (0, 1) if step_box["s"] < 3 else (1,)
+
+    cfg_comp = DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=1, max_continuous_cached_steps=3, residual_diff_threshold=5.0)
+    with torch.no_grad(), install_qwen_cachedit(
+        mq,
+        cfg_spec=cfg_comp,
+        num_steps=6,
+        cfg=False,
+        force_compute_steps=frozenset({1}),
+        active_sig_fn=_sig,
+        noisy_token_count_fn=lambda: 8,
+        on_skip_callback=lambda: skips_cb.__setitem__("n", skips_cb["n"] + 1),
+    ) as st_c:
+        for s_i, tv in enumerate((1.0, 0.99, 0.98, 0.97, 0.96, 0.50)):
+            step_box["s"] = s_i
+            _ = mq(hs_q, enc_q, enc_mask_q, timestep=torch.tensor([tv]), img_shapes=img_shapes_q, return_dict=False)[0]
+    # step 0=warmup, step 1=forced full compute, step 2=skip, step 3=sig changed->recompute, step 4=skip, step 5=last step compute
+    assert skips_cb["n"] == 2 and st_c.skipped_calls == 2
+
+    # 4. Tar-backed ImgEdit loader
+    ie_tar_dir = tmp_path / "ImgEditTar"
+    (ie_tar_dir / "Benchmark").mkdir(parents=True)
+    buf_png = io.BytesIO()
+    Image.new("RGB", (64, 64), (40, 80, 120)).save(buf_png, format="PNG")
+    raw_png = buf_png.getvalue()
+    with tarfile.open(ie_tar_dir / "Benchmark" / "Benchmark.tar", "w") as tf:
+        manifest = json.dumps([{"id": "tar_01", "image": "images/tar_01.png", "edit_type": "add", "turns": ["Add hat", "Add glasses"]}]).encode("utf-8")
+        mi = tarfile.TarInfo(name="multiturn.json")
+        mi.size = len(manifest)
+        tf.addfile(mi, io.BytesIO(manifest))
+        ii = tarfile.TarInfo(name="images/tar_01.png")
+        ii.size = len(raw_png)
+        tf.addfile(ii, io.BytesIO(raw_png))
+    tar_cases = load_imgedit_sessions(ie_tar_dir, max_sessions=4)
+    assert len(tar_cases) == 1 and tar_cases[0].case_id == "ie_tar_01" and len(tar_cases[0].turns) == 2
+
+    # 5. H1*_cal reuses frozen_calibration_h4b_*.json without loading model weights
+    fake_model = tmp_path / "fake_flux2"
+    fake_model.mkdir()
+    (fake_model / "model_index.json").write_text("{}", encoding="utf-8")
+    reuse_root = tmp_path / "reuse_run"
+    reuse_root.mkdir()
+    cal_src = reuse_root / "frozen_calibration_h4b_flux2.json"
+    cal_src.write_text(
+        json.dumps(
+            {
+                "model": "flux2",
+                "n_cal_cases": 12,
+                "online_cross": {"model": "flux2", "probe_step": 1, "probe_layers": [0, 4], "tau_reuse": 0.25, "tau_fallback": 0.5},
+                "strong_within": {"model": "flux2", "mode": "within", "probe_step": 1, "probe_layers": [0, 4], "tau_reuse": 0.25, "tau_fallback": 0.5},
+                "teacache": {"safe_thresh": 0.15, "fast_thresh": 0.3},
+            }
+        ),
+        encoding="utf-8",
+    )
+    h1_out = run_h1_shard(
+        {
+            "shard_id": "H1F_cal",
+            "model": "flux2",
+            "phase": "cal",
+            "mode": "formal",
+            "gpu_idx": 0,
+            "flux2_model": str(fake_model),
+            "out_dir": str(reuse_root / "H1F_cal"),
+            "results_root": str(reuse_root),
+        }
+    )
+    assert h1_out["status"] == "ok" and h1_out["reused_from"] == str(cal_src)
+    assert (reuse_root / "frozen_calibration_flux2.json").is_file()
+
+    # 6. Retroactive summarize_v2_run_directory fixes 999.0 PSNR & renders H5 sections
+    leg_dir = tmp_path / "legacy_run"
+    for sid in ("H4DF", "H5Q_probe", "H5F_scale"):
+        (leg_dir / sid).mkdir(parents=True)
+    (leg_dir / "RUN_PLAN_V2.json").write_text(json.dumps({"host": "test", "mode": "formal"}), encoding="utf-8")
+    (leg_dir / "H4DF" / "result.json").write_text(
+        json.dumps(
+            {
+                "shard": "H4DF",
+                "status": "ok",
+                "datasets_found": ["MagicBrush"],
+                "gpu_idx": 0,
+                "wall_seconds": 1.0,
+                "rows": [
+                    {"dataset": "MagicBrush", "protocol": "FixedOrig-MultiRound", "arm": "Native", "mean_psnr": 999.0, "mean_lpips": 0.0, "amortized_speedup": 1.0},
+                    {"dataset": "MagicBrush", "protocol": "FixedOrig-MultiRound", "arm": "Online-PerRef-FullSystem", "mean_psnr": 999.0, "mean_lpips": 0.0, "amortized_speedup": 1.04},
+                    {"dataset": "MagicBrush", "protocol": "FixedOrig-MultiRound", "arm": "TeaCache-Safe", "mean_psnr": 20.0, "mean_lpips": 0.05, "amortized_speedup": 1.15},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    h5p_rows = [
+        {"eval_id": "c1_p1", "case_id": "c1", "arm": "Native", "psnr": 999.0, "mse": 0.0, "lpips": 0.0, "delta_clip_t": 0.0, "delta_mean_ref_clip_i": 0.0, "mac_speedup": 1.0, "denoise_speedup": 1.0, "e2e_speedup": 1.0, "total_request_s": 30.0, "fallback_mode": "full_fresh", "reuse_refs": []},
+        {"eval_id": "c1_p1", "case_id": "c1", "arm": "CacheDiT-Safe", "psnr": 30.0, "mse": 0.001, "lpips": 0.04, "delta_clip_t": 0.0, "delta_mean_ref_clip_i": 0.0, "mac_speedup": 1.3, "denoise_speedup": 1.31, "e2e_speedup": 1.29, "total_request_s": 23.2, "fallback_mode": "none", "cachedit_skip_rate": 0.25},
+        {"eval_id": "c1_p1", "case_id": "c1", "arm": "Online-PerRef-FullSystem", "psnr": 31.0, "mse": 0.00079, "lpips": 0.03, "delta_clip_t": 0.0, "delta_mean_ref_clip_i": 0.0, "mac_speedup": 1.2, "denoise_speedup": 1.22, "e2e_speedup": 1.20, "total_request_s": 25.0, "fallback_mode": "none", "reuse_refs": [0]},
+        {"eval_id": "c1_p1", "case_id": "c1", "arm": "Combined-Online+CacheDiT", "psnr": 29.5, "mse": 0.00112, "lpips": 0.042, "delta_clip_t": 0.0, "delta_mean_ref_clip_i": 0.0, "mac_speedup": 1.56, "denoise_speedup": 1.55, "e2e_speedup": 1.48, "total_request_s": 20.2, "fallback_mode": "none", "reuse_refs": [0], "cachedit_skip_rate": 0.25},
+    ]
+    h5p_agg = _aggregate_ortho_rows(h5p_rows)
+    assert h5p_agg["go_no_go"]["combined_decision_match_rate"] == 1.0
+    assert h5p_agg["go_no_go"]["combined_beats_cachedit_e2e"] is True
+    (leg_dir / "H5Q_probe" / "result.json").write_text(
+        json.dumps({"shard": "H5Q_probe", "status": "ok", "gpu_idx": 0, "wall_seconds": 1.0, "teacache_conservative_cal": {"conservative_thresh": 0.05}, **h5p_agg}),
+        encoding="utf-8",
+    )
+    (leg_dir / "H5F_scale" / "result.json").write_text(
+        json.dumps({"shard": "H5F_scale", "status": "ok", "gpu_idx": 1, "wall_seconds": 1.0, "rows": [{"resolution": 512, "k_refs": 2, "case_id": "dev_k2", "arm": "Online-PerRef-FullSystem", "psnr": 32.0, "exact_match": False, "lpips": 0.015, "total_request_s": 1.0, "denoise_speedup": 1.4, "e2e_speedup": 1.35, "fallback_mode": "none", "h2d_mib": 120.0}]}),
+        encoding="utf-8",
+    )
+    sum_out = summarize_v2_run_directory(leg_dir)
+    md_txt = sum_out["summary_md"].read_text(encoding="utf-8")
+    assert "999.0" not in md_txt
+    assert "H5Q_probe" in md_txt and "H5F_scale" in md_txt and "MSE-PSNR" in md_txt

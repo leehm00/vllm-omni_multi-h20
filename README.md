@@ -73,3 +73,10 @@ bash scripts/run_h20_v2_1.sh \
   --magicbrush-dir /data7/homie/datasets/MagicBrush \
   --imgedit-dir /data7/homie/datasets/ImgEdit
 ```
+
+## Plan A Incremental Closure (`P1 + P2 -> P3`, zero Final36 leakage)
+
+- **`scripts/run_h20_planA.sh`**:
+  - `--phase p1_p2` *(default)*: closes core method attribution (`H1Q_cal`, `H1F_cal` with automatic calibration reuse from `frozen_calibration_h4b_*.json`, `H0`, `H1Q`, `H1F`, `H4DQ`) + P2 mechanism probes (`H5Q_probe`: 4-arm `Online-PerRef + CacheDiT` discriminator & `TeaCache-Conservative`; `H5Q_scale` / `H5F_scale`: `K=1..4 × 512²/1024²` scaling).
+  - `--phase all`: adds P3 (`H2Q`, `H2F`, `H3S`, `H3FF`, `H3FQ_a`, `H3FQ_b`).
+  - Run `python scripts/summarize_h20_v2.py <existing_run_dir>` to retroactively render clean `MSE-PSNR / Fin-PSNR / Exact%` and `case_id`-clustered 95% CIs on already-finished `v2.1` directories.

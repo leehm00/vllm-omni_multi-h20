@@ -41,8 +41,10 @@ from .metrics import (
     OfflineClipImageMetric,
     OfflineLpipsMetric,
     OfflineVlmEditJudge,
+    cluster_bootstrap_ci,
     compute_full_quality_metrics,
     paired_bootstrap_ci,
+    summarize_psnr_mse,
 )
 from .online_selector import GpuSketchBank, OnlineSelectorConfig
 from .qwen_runtime import PerRefQwenSCARuntime, QwenZeroDriftFrontendCache, build_qwen_schedule, load_qwen_pipeline
@@ -397,26 +399,41 @@ def aggregate_final36_rows(rows: list[dict[str, Any]], *, model_label: str) -> d
         if not items:
             continue
         lps = [float(x["lpips"]) for x in items if x.get("lpips") is not None]
-        psnrs = [float(x["psnr"]) for x in items if x.get("psnr") is not None]
-        dct = [float(x["delta_clip_t"]) for x in items if x.get("delta_clip_t") is not None]
-        dci = [float(x["delta_mean_ref_clip_i"]) for x in items if x.get("delta_mean_ref_clip_i") is not None]
-        dcmin = [float(x["delta_min_ref_clip_i"]) for x in items if x.get("delta_min_ref_clip_i") is not None]
+        psnr_info = summarize_psnr_mse([float(x["psnr"]) for x in items if x.get("psnr") is not None])
+        lp_by_c: dict[str, list[float]] = {}
+        spd_by_c: dict[str, list[float]] = {}
+        dct_by_c: dict[str, list[float]] = {}
+        dci_by_c: dict[str, list[float]] = {}
+        dcmin_by_c: dict[str, list[float]] = {}
+        for x in items:
+            cid = str(x["case_id"])
+            if x.get("lpips") is not None:
+                lp_by_c.setdefault(cid, []).append(float(x["lpips"]))
+            spd_by_c.setdefault(cid, []).append(float(x["e2e_speedup"]))
+            if x.get("delta_clip_t") is not None:
+                dct_by_c.setdefault(cid, []).append(float(x["delta_clip_t"]))
+            if x.get("delta_mean_ref_clip_i") is not None:
+                dci_by_c.setdefault(cid, []).append(float(x["delta_mean_ref_clip_i"]))
+            if x.get("delta_min_ref_clip_i") is not None:
+                dcmin_by_c.setdefault(cid, []).append(float(x["delta_min_ref_clip_i"]))
         macs = [float(x["mac_speedup"]) for x in items]
-        spds = [float(x["e2e_speedup"]) for x in items]
         pass05 = sum(1 for v in lps if v <= 0.05)
         fb_n = sum(1 for x in items if x.get("fallback_mode") in ("late25", "full_fresh"))
         arm_summary.append(
             {
                 "arm": arm,
                 "n": len(items),
-                "psnr_mean": round(float(statistics.mean(psnrs)), 3) if psnrs else None,
-                "lpips_ci": paired_bootstrap_ci(lps),
+                "psnr_mean": psnr_info["mse_psnr"],
+                "mse_psnr": psnr_info["mse_psnr"],
+                "finite_psnr": psnr_info["finite_psnr"],
+                "exact_match_rate": psnr_info["exact_match_rate"],
+                "lpips_ci": cluster_bootstrap_ci(lp_by_c),
                 "lpips_pass_05": f"{pass05}/{len(lps)}",
-                "delta_clip_t_ci": paired_bootstrap_ci(dct),
-                "delta_mean_ref_clip_i_ci": paired_bootstrap_ci(dci),
-                "delta_min_ref_clip_i_ci": paired_bootstrap_ci(dcmin),
+                "delta_clip_t_ci": cluster_bootstrap_ci(dct_by_c),
+                "delta_mean_ref_clip_i_ci": cluster_bootstrap_ci(dci_by_c),
+                "delta_min_ref_clip_i_ci": cluster_bootstrap_ci(dcmin_by_c),
                 "mac_speedup_mean": round(float(statistics.mean(macs)), 4),
-                "e2e_speedup_ci": paired_bootstrap_ci(spds),
+                "e2e_speedup_ci": cluster_bootstrap_ci(spd_by_c),
                 "fallback_rate": round(fb_n / max(1, len(items)), 3),
             }
         )
@@ -441,12 +458,29 @@ def aggregate_final36_rows(rows: list[dict[str, Any]], *, model_label: str) -> d
                 }
             )
 
+    online_rows = sorted(
+        [r for r in rows if r.get("arm") == "Online-PerRef-AsyncPackedINT8" and r.get("lpips") is not None],
+        key=lambda x: -float(x["lpips"]),
+    )[:5]
     return {
         "model": model_label,
         "n_cases": len({r["case_id"] for r in rows}),
         "n_eval_points": len({r["eval_id"] for r in rows}),
         "arm_summary": arm_summary,
         "category_breakdown": by_cat,
+        "worst_cases": [
+            {
+                "eval_id": x["eval_id"],
+                "case_id": x["case_id"],
+                "category": x.get("category", ""),
+                "arm": x["arm"],
+                "lpips": x["lpips"],
+                "psnr": x["psnr"],
+                "e2e_speedup": x["e2e_speedup"],
+                "fallback_mode": x.get("fallback_mode"),
+            }
+            for x in online_rows
+        ],
     }
 
 

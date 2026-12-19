@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -230,12 +231,12 @@ def _iter_imgedit_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
 
 
 def load_imgedit_sessions(root: Path, *, max_sessions: int = 12) -> list[PublicMultiTurnCase]:
-    """Load deterministic multi-turn (or source-grouped multi-round) sessions from offline ImgEdit."""
+    """Load deterministic multi-turn (or source-grouped multi-round) sessions from offline ImgEdit (dir, Parquet, or .tar)."""
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
         return []
 
-    search_roots = [root / "Benchmark", root]
+    search_roots = [root / "Benchmark", root / "Multiturn", root / "Parquet", root / "Singleturn", root]
     json_files: list[Path] = []
     seen_p: set[Path] = set()
     for sr in search_roots:
@@ -247,35 +248,80 @@ def load_imgedit_sessions(root: Path, *, max_sessions: int = 12) -> list[PublicM
                     seen_p.add(p)
                     json_files.append(p)
 
-    fn_index = _build_image_filename_index(root)
-    native_cases: list[tuple[str, PublicMultiTurnCase]] = []
-    single_grouped: dict[str, dict[str, Any]] = {}
-
-    for jp in json_files:
-        try:
-            parsed = _read_json_or_jsonl(jp)
-        except Exception:
-            continue
-        for row_id, item in _iter_imgedit_entries(parsed):
-            raw_img = (
-                item.get("image")
-                or item.get("id")
-                or item.get("source_img")
-                or item.get("input_image")
-                or item.get("origin_image")
-                or row_id
-            )
-            img = _decode_hf_image(raw_img, base_dir=jp.parent, filename_index=fn_index)
-            if img is None:
-                img = _decode_hf_image(raw_img, base_dir=root, filename_index=fn_index)
-            if img is None:
+    # Also discover readable .tar / .tar.gz archives (Benchmark & Multiturn prioritized; skip huge >4 GiB compressed Singleturn tars)
+    tar_files: list[Path] = []
+    seen_t: set[Path] = set()
+    for pat in ("*Benchmark*.tar*", "*benchmark*.tar*", "Multiturn/*.tar*", "*multiturn*.tar*", "*.tar", "*.tgz"):
+        for tp in sorted(root.rglob(pat)):
+            if tp in seen_t or not tp.is_file():
                 continue
-            sha = rgb_sha256(img)
+            name_l = tp.name.lower()
+            if name_l.endswith((".tar.gz", ".tgz")) and tp.stat().st_size > 4 * (1024**3) and "singleturn" in str(tp).lower():
+                continue
+            if name_l.endswith((".tar", ".tar.gz", ".tgz")):
+                seen_t.add(tp)
+                tar_files.append(tp)
+
+    def _load_image_from_tars(target_specs: list[str]) -> dict[str, Image.Image]:
+        img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        clean_targets = [str(s).strip() for s in target_specs if str(s).strip()]
+        base_to_targets: dict[str, list[str]] = {}
+        for ts in clean_targets:
+            base_to_targets.setdefault(Path(ts).name, []).append(ts)
+        found: dict[str, Image.Image] = {}
+        if not base_to_targets or not tar_files:
+            return found
+        for tp in tar_files:
+            if len(found) >= len(clean_targets):
+                break
+            mode = "r:gz" if tp.name.lower().endswith((".tar.gz", ".tgz")) else "r:"
+            try:
+                with tarfile.open(tp, mode) as tf:
+                    for mem in tf:
+                        if not mem.isfile():
+                            continue
+                        mp = Path(mem.name)
+                        if mp.suffix.lower() not in img_exts:
+                            continue
+                        cands = base_to_targets.get(mp.name)
+                        if not cands:
+                            continue
+                        matched_specs = [s for s in cands if s not in found and (mem.name.endswith(s) or mp.name == s or Path(s).name == mp.name)]
+                        if not matched_specs:
+                            continue
+                        fobj = tf.extractfile(mem)
+                        if fobj is None:
+                            continue
+                        raw_bytes = fobj.read()
+                        with Image.open(io.BytesIO(raw_bytes)) as im:
+                            rgb = im.convert("RGB")
+                        for ms in matched_specs:
+                            found[ms] = rgb
+                        if len(found) >= len(clean_targets):
+                            break
+            except Exception:
+                continue
+        return found
+
+    fn_index = _build_image_filename_index(root)
+    pending_native: list[tuple[str, str, str, Any, Path, list[dict[str, Any]]]] = []
+    pending_grouped: dict[str, dict[str, Any]] = {}
+
+    def _extract_raw_img(item: dict[str, Any], row_id: str) -> Any:
+        for k in ("image", "source_image", "source_img", "origin_img", "origin_image", "input_image", "img_path", "image_path", "file_name", "id"):
+            val = item.get(k)
+            if val is not None and val != "":
+                return val
+        return row_id
+
+    def _ingest_entries(entries: list[tuple[str, dict[str, Any]]], base_dir: Path, id_prefix: str) -> None:
+        for row_id, item in entries:
+            raw_img = _extract_raw_img(item, row_id)
+            img_key = str(raw_img) if isinstance(raw_img, str) else f"{id_prefix}_{row_id}"
             cat = str(item.get("edit_type") or item.get("category") or item.get("task_type") or "edit")
 
-            # Native multi-turn list fields
             multi_field = None
-            for fk in ("turns", "prompts", "instructions", "edit_prompts"):
+            for fk in ("turns", "prompts", "instructions", "edit_prompts", "conversations", "messages"):
                 val = item.get(fk)
                 if isinstance(val, list) and len(val) >= 2:
                     multi_field = val
@@ -284,80 +330,121 @@ def load_imgedit_sessions(root: Path, *, max_sessions: int = 12) -> list[PublicM
                 turns: list[dict[str, Any]] = []
                 for ti, tval in enumerate(multi_field, start=1):
                     if isinstance(tval, dict):
-                        txt = str(tval.get("prompt") or tval.get("instruction") or "").strip()
-                        tgt = _decode_hf_image(tval.get("target_img"), base_dir=jp.parent, filename_index=fn_index)
+                        txt = str(tval.get("prompt") or tval.get("instruction") or tval.get("edit_prompt") or tval.get("text") or "").strip()
+                        tgt = _decode_hf_image(tval.get("target_img"), base_dir=base_dir, filename_index=fn_index)
                     else:
                         txt = str(tval).strip()
                         tgt = None
                     if txt:
                         turns.append({"turn_index": ti, "instruction": txt, "target_image": tgt})
                 if len(turns) >= 2:
-                    digest = hashlib.sha256(f"imgedit_mt:{row_id}:{sha}".encode("utf-8")).hexdigest()
-                    native_cases.append(
-                        (
-                            digest,
-                            PublicMultiTurnCase(
-                                dataset="ImgEdit",
-                                case_id=f"ie_{row_id}",
-                                category=cat,
-                                session_type="native_multiturn",
-                                source_image=img,
-                                source_sha256=sha,
-                                turns=turns,
-                            ),
-                        )
-                    )
+                    digest = hashlib.sha256(f"imgedit_mt:{row_id}:{img_key}".encode("utf-8")).hexdigest()
+                    pending_native.append((digest, f"ie_{row_id}", cat, raw_img, base_dir, turns))
                 continue
 
-            instr = str(item.get("prompt") or item.get("instruction") or "").strip()
+            instr = str(
+                item.get("prompt") or item.get("instruction") or item.get("edit_prompt") or item.get("turn_prompt") or item.get("text") or ""
+            ).strip()
             if instr:
-                grp = single_grouped.setdefault(
-                    sha,
-                    {"case_id": f"ie_{row_id}", "category": cat, "source_image": img, "turns": []},
+                grp = pending_grouped.setdefault(
+                    img_key,
+                    {"case_id": f"ie_{row_id}", "category": cat, "raw_img": raw_img, "base_dir": base_dir, "turns": []},
                 )
                 if instr not in {t["instruction"] for t in grp["turns"]}:
                     grp["turns"].append({"turn_index": len(grp["turns"]) + 1, "instruction": instr, "target_image": None})
 
-    # Fallback parquet reader if no JSON files yielded sessions
-    if not native_cases and not single_grouped:
-        for pq_path in sorted(root.rglob("*.parquet")):
-            rows = _read_parquet_rows(pq_path)
-            for idx, r in enumerate(rows):
-                img = _decode_hf_image(r.get("image") or r.get("source_img"), base_dir=root, filename_index=fn_index)
-                if img is None:
-                    continue
-                sha = rgb_sha256(img)
-                cat = str(r.get("edit_type") or r.get("category") or "edit")
-                instr = str(r.get("prompt") or r.get("instruction") or "").strip()
-                if instr:
-                    grp = single_grouped.setdefault(
-                        sha,
-                        {"case_id": f"ie_pq_{idx}", "category": cat, "source_image": img, "turns": []},
-                    )
-                    if instr not in {t["instruction"] for t in grp["turns"]}:
-                        grp["turns"].append({"turn_index": len(grp["turns"]) + 1, "instruction": instr, "target_image": None})
+    for jp in json_files:
+        try:
+            parsed = _read_json_or_jsonl(jp)
+            _ingest_entries(_iter_imgedit_entries(parsed), jp.parent, jp.stem)
+        except Exception:
+            continue
 
-    if native_cases:
-        native_cases.sort(key=lambda x: x[0])
-        return [c[1] for c in native_cases[:max_sessions]]
+    # Also inspect lightweight JSON/JSONL manifests inside tar archives (especially Benchmark.tar)
+    if not pending_native and not pending_grouped and tar_files:
+        for tp in tar_files:
+            mode = "r:gz" if tp.name.lower().endswith((".tar.gz", ".tgz")) else "r:"
+            try:
+                with tarfile.open(tp, mode) as tf:
+                    for mem in tf:
+                        if mem.isfile() and mem.size <= 32 * 1024 * 1024 and mem.name.lower().endswith((".json", ".jsonl")):
+                            fobj = tf.extractfile(mem)
+                            if fobj is None:
+                                continue
+                            txt = fobj.read().decode("utf-8", errors="ignore")
+                            parsed = [json.loads(l) for l in txt.splitlines() if l.strip()] if mem.name.lower().endswith(".jsonl") else json.loads(txt)
+                            _ingest_entries(_iter_imgedit_entries(parsed), tp.parent, mem.name)
+            except Exception:
+                continue
 
-    grouped_list: list[tuple[str, PublicMultiTurnCase]] = []
-    for sha, grp in single_grouped.items():
-        if len(grp["turns"]) >= 2:
-            digest = hashlib.sha256(f"imgedit_grp:{sha}".encode("utf-8")).hexdigest()
-            grouped_list.append(
-                (
-                    digest,
+    # Fallback parquet metadata reader (also handles Multiturn/*.parquet or Parquet/*.parquet)
+    if not pending_native and not pending_grouped:
+        pq_files = sorted(list((root / "Parquet").rglob("*.parquet")) if (root / "Parquet").is_dir() else [])
+        pq_files.extend([p for p in sorted(root.rglob("*.parquet")) if p not in set(pq_files)])
+        for pq_path in pq_files:
+            try:
+                rows = _read_parquet_rows(pq_path)
+                _ingest_entries([(f"pq_{idx}", r) for idx, r in enumerate(rows)], pq_path.parent, pq_path.stem)
+            except Exception:
+                continue
+
+    # Resolve images only for top deterministic candidates (disk first, then bounded tar lookup)
+    def _resolve_candidates(cand_items: list[tuple[str, str, str, Any, Path, list[dict[str, Any]]]], session_type: str) -> list[PublicMultiTurnCase]:
+        cand_items.sort(key=lambda x: x[0])
+        pool = cand_items[: max(max_sessions * 8, 64)]
+        out: list[PublicMultiTurnCase] = []
+        unresolved: list[tuple[str, str, str, str, list[dict[str, Any]]]] = []
+        for digest, cid, cat, raw_img, bdir, turns in pool:
+            if len(out) >= max_sessions:
+                break
+            im = _decode_hf_image(raw_img, base_dir=bdir, filename_index=fn_index) or _decode_hf_image(
+                raw_img, base_dir=root, filename_index=fn_index
+            )
+            if im is not None:
+                out.append(
                     PublicMultiTurnCase(
                         dataset="ImgEdit",
-                        case_id=str(grp["case_id"]),
-                        category=str(grp["category"]),
-                        session_type="grouped_multiround",
-                        source_image=grp["source_image"],
-                        source_sha256=sha,
-                        turns=grp["turns"],
-                    ),
+                        case_id=cid,
+                        category=cat,
+                        session_type=session_type,
+                        source_image=im,
+                        source_sha256=rgb_sha256(im),
+                        turns=turns,
+                    )
                 )
-            )
-    grouped_list.sort(key=lambda x: x[0])
-    return [c[1] for c in grouped_list[:max_sessions]]
+            elif isinstance(raw_img, str):
+                unresolved.append((digest, cid, cat, raw_img, turns))
+
+        if len(out) < max_sessions and unresolved and tar_files:
+            tar_imgs = _load_image_from_tars([u[3] for u in unresolved])
+            for _, cid, cat, raw_s, turns in unresolved:
+                if len(out) >= max_sessions:
+                    break
+                im = tar_imgs.get(raw_s.strip())
+                if im is not None:
+                    out.append(
+                        PublicMultiTurnCase(
+                            dataset="ImgEdit",
+                            case_id=cid,
+                            category=cat,
+                            session_type=session_type,
+                            source_image=im,
+                            source_sha256=rgb_sha256(im),
+                            turns=turns,
+                        )
+                    )
+        return out
+
+    if pending_native:
+        cases = _resolve_candidates(pending_native, "native_multiturn")
+        if cases:
+            return cases
+
+    grp_cands: list[tuple[str, str, str, Any, Path, list[dict[str, Any]]]] = []
+    for img_key, grp in pending_grouped.items():
+        if len(grp["turns"]) >= 2:
+            digest = hashlib.sha256(f"imgedit_grp:{img_key}".encode("utf-8")).hexdigest()
+            grp_cands.append((digest, str(grp["case_id"]), str(grp["category"]), grp["raw_img"], grp["base_dir"], grp["turns"]))
+    if grp_cands:
+        return _resolve_candidates(grp_cands, "grouped_multiround")
+    return []

@@ -1477,3 +1477,10 @@ class BoundedPinnedRingBuffer:
         slot.in_use = False
         slot.key = None
         slot.ready_event = None
+
+    def release_call(self, call_id: int) -> int:
+        """Release any prefetched inflight keys whose tuple prefix matches ``call_id`` (e.g., on skipped blocks)."""
+        targets = [k for k in list(self._inflight) if isinstance(k, tuple) and len(k) >= 1 and int(k[0]) == int(call_id)]
+        for k in targets:
+            self.release(k)
+        return len(targets)

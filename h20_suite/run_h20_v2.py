@@ -28,13 +28,20 @@ V2_1_STAGE1_SHARDS = ("H4B_cal_Q", "H4B_cal_F")
 V2_1_STAGE2_SHARDS = ("H4BQ_f36_a", "H4BQ_f36_b", "H4BQ_val", "H4BF", "H4DQ", "H4DF")
 ALL_V2_1_SHARDS = (*V2_1_STAGE1_SHARDS, *V2_1_STAGE2_SHARDS)
 
+V2_2_PROBE_SHARDS = ("H5Q_probe", "H5Q_scale", "H5F_scale")
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1) H0-H4 multi-ref multi-round benchmark suite")
+    parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1 / Plan A) H0-H5 multi-ref multi-round benchmark suite")
     parser.add_argument("--mode", choices=("smoke", "formal"), default="formal")
     parser.add_argument("--gpus", default="auto", help="Comma/space-separated GPU indices/UUIDs or 'auto'")
     parser.add_argument("--gpu", default=None, help="Single physical GPU index/UUID override")
-    parser.add_argument("--shards", nargs="+", default=list(ALL_V2_SHARDS), choices=list(ALL_V2_SHARDS) + list(ALL_V2_1_SHARDS))
+    parser.add_argument(
+        "--shards",
+        nargs="+",
+        default=list(ALL_V2_SHARDS),
+        choices=list(ALL_V2_SHARDS) + list(ALL_V2_1_SHARDS) + list(V2_2_PROBE_SHARDS),
+    )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -196,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
 
     req_set = list(dict.fromkeys(args.shards))
     s1_all = [s for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS) if s in req_set]
-    s2_all = [s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS) if s in req_set]
+    s2_all = [s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS, *V2_2_PROBE_SHARDS) if s in req_set]
 
     def _filter_resume(sids: list[str]) -> tuple[list[str], list[str]]:
         todo, skipped = [], []

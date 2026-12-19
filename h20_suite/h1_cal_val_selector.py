@@ -32,9 +32,11 @@ from .flux2_runtime import Flux2C1Cache, load_flux2_pipeline, run_flux2_request
 from .metrics import (
     OfflineClipImageMetric,
     OfflineLpipsMetric,
+    cluster_bootstrap_ci,
     compute_full_quality_metrics,
     compute_image_metrics,
     paired_bootstrap_ci,
+    summarize_psnr_mse,
 )
 from .online_selector import GpuSketchBank, OnlineDecision, OnlineSelectorConfig, decide_per_ref_action
 from .qwen_runtime import (
@@ -577,10 +579,26 @@ def _aggregate_val_arms(rows: list[dict[str, Any]], oracle_rows: list[dict[str, 
         if not items:
             continue
         lps = [float(x["lpips"]) for x in items if x.get("lpips") is not None]
-        psnrs = [float(x["psnr"]) for x in items if x.get("psnr") is not None]
-        clipt = [float(x["delta_clip_t"]) for x in items if x.get("delta_clip_t") is not None]
-        clipi_m = [float(x["delta_mean_ref_clip_i"]) for x in items if x.get("delta_mean_ref_clip_i") is not None]
-        clipi_min = [float(x["delta_min_ref_clip_i"]) for x in items if x.get("delta_min_ref_clip_i") is not None]
+        psnr_info = summarize_psnr_mse(
+            [float(x["psnr"]) for x in items if x.get("psnr") is not None],
+            mse_values=([float(x["mse"]) for x in items] if all(x.get("mse") is not None for x in items) else None),
+        )
+        lp_by_c: dict[str, list[float]] = {}
+        spd_by_c: dict[str, list[float]] = {}
+        dct_by_c: dict[str, list[float]] = {}
+        dci_by_c: dict[str, list[float]] = {}
+        dcmin_by_c: dict[str, list[float]] = {}
+        for x in items:
+            cid = str(x["case_id"])
+            if x.get("lpips") is not None:
+                lp_by_c.setdefault(cid, []).append(float(x["lpips"]))
+            spd_by_c.setdefault(cid, []).append(float(x["e2e_speedup"]))
+            if x.get("delta_clip_t") is not None:
+                dct_by_c.setdefault(cid, []).append(float(x["delta_clip_t"]))
+            if x.get("delta_mean_ref_clip_i") is not None:
+                dci_by_c.setdefault(cid, []).append(float(x["delta_mean_ref_clip_i"]))
+            if x.get("delta_min_ref_clip_i") is not None:
+                dcmin_by_c.setdefault(cid, []).append(float(x["delta_min_ref_clip_i"]))
         macs = [float(x["mac_speedup"]) for x in items]
         spds = [float(x["e2e_speedup"]) for x in items]
         tots = [float(x["total_request_s"]) for x in items]
@@ -591,43 +609,50 @@ def _aggregate_val_arms(rows: list[dict[str, Any]], oracle_rows: list[dict[str, 
             {
                 "arm": arm,
                 "n": len(items),
-                "psnr_mean": round(float(statistics.mean(psnrs)), 3) if psnrs else None,
-                "lpips_ci": paired_bootstrap_ci(lps),
+                "psnr_mean": psnr_info["mse_psnr"],
+                "mse_psnr": psnr_info["mse_psnr"],
+                "finite_psnr": psnr_info["finite_psnr"],
+                "exact_match_rate": psnr_info["exact_match_rate"],
+                "lpips_ci": cluster_bootstrap_ci(lp_by_c),
                 "lpips_pass_05": f"{pass05}/{len(lps)}",
                 "lpips_pass_04": f"{pass04}/{len(lps)}",
-                "delta_clip_t_ci": paired_bootstrap_ci(clipt),
-                "delta_mean_ref_clip_i_ci": paired_bootstrap_ci(clipi_m),
-                "delta_min_ref_clip_i_ci": paired_bootstrap_ci(clipi_min),
+                "delta_clip_t_ci": cluster_bootstrap_ci(dct_by_c),
+                "delta_mean_ref_clip_i_ci": cluster_bootstrap_ci(dci_by_c),
+                "delta_min_ref_clip_i_ci": cluster_bootstrap_ci(dcmin_by_c),
                 "mac_speedup_mean": round(float(statistics.mean(macs)), 4),
                 "e2e_speedup_mean": round(float(statistics.mean(spds)), 4),
-                "e2e_speedup_ci": paired_bootstrap_ci(spds),
+                "e2e_speedup_ci": cluster_bootstrap_ci(spd_by_c),
                 "total_s_mean": round(float(statistics.mean(tots)), 4),
                 "fallback_rate": round(fb_n / max(1, len(items)), 3),
             }
         )
 
-    # Paired deltas vs baselines & Oracle regret / Top-1 accuracy
+    # Paired deltas vs baselines & Oracle regret / Top-1 accuracy (case-clustered 95% CI)
     eval_ids = sorted({r["eval_id"] for r in rows})
     paired_deltas: dict[str, Any] = {}
     for base_arm in ("Cross-WholeBundle", "Strong-Within-PerRef", "Random-PerRef", "Fixed-Ref0", "TeaCache-Safe", "Oracle-PerRef"):
-        dlps, dspds, dclipt, dclipi = [], [], [], []
+        dlps_c: dict[str, list[float]] = {}
+        dspds_c: dict[str, list[float]] = {}
+        dclipt_c: dict[str, list[float]] = {}
+        dclipi_c: dict[str, list[float]] = {}
         for eid in eval_ids:
             ro = by_pt_arm.get((eid, "Online-PerRef"))
             rb = by_pt_arm.get((eid, base_arm))
             if ro is None or rb is None:
                 continue
+            cid = str(ro["case_id"])
             if ro.get("lpips") is not None and rb.get("lpips") is not None:
-                dlps.append(float(ro["lpips"]) - float(rb["lpips"]))
-            dspds.append(float(ro["e2e_speedup"]) - float(rb["e2e_speedup"]))
+                dlps_c.setdefault(cid, []).append(float(ro["lpips"]) - float(rb["lpips"]))
+            dspds_c.setdefault(cid, []).append(float(ro["e2e_speedup"]) - float(rb["e2e_speedup"]))
             if ro.get("delta_clip_t") is not None and rb.get("delta_clip_t") is not None:
-                dclipt.append(float(ro["delta_clip_t"]) - float(rb["delta_clip_t"]))
+                dclipt_c.setdefault(cid, []).append(float(ro["delta_clip_t"]) - float(rb["delta_clip_t"]))
             if ro.get("delta_mean_ref_clip_i") is not None and rb.get("delta_mean_ref_clip_i") is not None:
-                dclipi.append(float(ro["delta_mean_ref_clip_i"]) - float(rb["delta_mean_ref_clip_i"]))
+                dclipi_c.setdefault(cid, []).append(float(ro["delta_mean_ref_clip_i"]) - float(rb["delta_mean_ref_clip_i"]))
         paired_deltas[f"Online_minus_{base_arm}"] = {
-            "delta_lpips_ci": paired_bootstrap_ci(dlps),
-            "delta_e2e_speedup_ci": paired_bootstrap_ci(dspds),
-            "delta_clip_t_diff_ci": paired_bootstrap_ci(dclipt),
-            "delta_mean_clip_i_diff_ci": paired_bootstrap_ci(dclipi),
+            "delta_lpips_ci": cluster_bootstrap_ci(dlps_c),
+            "delta_e2e_speedup_ci": cluster_bootstrap_ci(dspds_c),
+            "delta_clip_t_diff_ci": cluster_bootstrap_ci(dclipt_c),
+            "delta_mean_clip_i_diff_ci": cluster_bootstrap_ci(dclipi_c),
         }
 
     top1_hits = 0
@@ -1187,6 +1212,74 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
         return skipped_shard_result(shard_id, f"Missing {model} weights", out_dir, env_info)
 
     cal_path = Path(cfg.get("calibration_path") or (out_dir.parent / f"frozen_calibration_{model}.json"))
+
+    if phase == "cal" and not bool(cfg.get("force_recalibrate", False)):
+        min_cases = 2 if mode == "smoke" else 12
+        cand_dirs: list[Path] = [out_dir.parent.resolve()]
+        if cfg.get("v2_run_dir"):
+            cand_dirs.append(Path(str(cfg["v2_run_dir"])).expanduser().resolve())
+        if cfg.get("results_root"):
+            cand_dirs.append(Path(str(cfg["results_root"])).expanduser().resolve())
+        h4_cal_sid = "H4B_cal_F" if model == "flux2" else "H4B_cal_Q"
+        h1_cal_sid = "H1F_cal" if model == "flux2" else "H1Q_cal"
+        src_cands: list[Path] = []
+        for d in cand_dirs:
+            src_cands.extend(
+                [
+                    d / f"frozen_calibration_h4b_{model}.json",
+                    d / f"frozen_calibration_{model}.json",
+                    d / h4_cal_sid / "result.json",
+                    d / h1_cal_sid / "result.json",
+                ]
+            )
+        reused_obj: dict[str, Any] | None = None
+        reused_src: str | None = None
+        for sp in src_cands:
+            if not sp.is_file():
+                continue
+            try:
+                raw = json.loads(sp.read_text(encoding="utf-8"))
+                obj = raw["calibration"] if ("calibration" in raw and isinstance(raw["calibration"], dict)) else raw
+                if (
+                    isinstance(obj, dict)
+                    and "online_cross" in obj
+                    and "strong_within" in obj
+                    and "teacache" in obj
+                    and int(obj.get("n_cal_cases", 0)) >= min_cases
+                ):
+                    reused_obj = obj
+                    reused_src = str(sp)
+                    break
+            except Exception:
+                continue
+        if reused_obj is not None:
+            cal_path.parent.mkdir(parents=True, exist_ok=True)
+            cal_path.write_text(json.dumps(reused_obj, indent=2) + "\n", encoding="utf-8")
+            wall_s = time.perf_counter() - t0
+            payload = {
+                "shard": shard_id,
+                "status": "ok",
+                "mode": mode,
+                "gpu_idx": gpu_idx,
+                "phase": "cal",
+                "model": model,
+                "calibration_path": str(cal_path),
+                "reused_from": reused_src,
+                "calibration": reused_obj,
+                "wall_seconds": round(wall_s, 2),
+                "finished_at": utc_now(),
+            }
+            md = "\n".join(
+                [
+                    f"# {shard_id}: Cal12 Threshold Calibration ({model}) [Reused]",
+                    "",
+                    f"- **Reused From**: `{reused_src}` -> `{cal_path}`",
+                    f"- **Cases**: `{reused_obj.get('n_cal_cases')}` | **Wall(s)**: `{wall_s:.2f}`",
+                ]
+            )
+            write_shard_outputs(out_dir, payload, md)
+            return payload
+
     lpips_m = OfflineLpipsMetric(enabled=True)
     clip_m = OfflineClipImageMetric(find_clip_model(cfg.get("clip_model")))
 

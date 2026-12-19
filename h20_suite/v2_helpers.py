@@ -291,8 +291,8 @@ def suggest_teacache_candidates(traces: list[list[float]], *, is_flux2: bool) ->
         # 4-step FLUX.2: accumulated L1 jumps cleanly at thresholds slightly above step 1..3 values
         cands = [q(0.20) * 1.02, q(0.45) * 1.02, q(0.70) * 1.02, q(0.90) * 1.05]
     else:
-        # 28-step Qwen: cumulative sum over 2-4 adjacent steps gives Safe (~20-30% skip) to Fast (~45% skip)
-        cands = [q(0.30) * 1.5, q(0.45) * 2.0, q(0.60) * 2.5, q(0.75) * 3.0]
+        # 28-step Qwen: span conservative low-quantile thresholds (~10-25% skip) up to faster thresholds
+        cands = [q(0.10) * 1.0, q(0.22) * 1.2, q(0.38) * 1.5, q(0.60) * 2.1]
     uniq: list[float] = []
     for c in cands:
         v = max(0.02, round(c, 4))

@@ -34,9 +34,11 @@ from .h1_cal_val_selector import _calibrate_flux2, _calibrate_qwen
 from .metrics import (
     OfflineClipImageMetric,
     OfflineLpipsMetric,
+    cluster_bootstrap_ci,
     compute_full_quality_metrics,
     compute_image_metrics,
     paired_bootstrap_ci,
+    summarize_psnr_mse,
 )
 from .naive_baselines import (
     DBCacheConfig,
@@ -451,28 +453,45 @@ def aggregate_h4_eval_rows(rows: list[dict[str, Any]], *, model_label: str, spli
         if not items:
             continue
         lps = [float(x["lpips"]) for x in items if x.get("lpips") is not None]
-        psnrs = [float(x["psnr"]) for x in items if x.get("psnr") is not None]
-        dct = [float(x["delta_clip_t"]) for x in items if x.get("delta_clip_t") is not None]
-        dci = [float(x["delta_mean_ref_clip_i"]) for x in items if x.get("delta_mean_ref_clip_i") is not None]
-        dcmin = [float(x["delta_min_ref_clip_i"]) for x in items if x.get("delta_min_ref_clip_i") is not None]
+        psnr_info = summarize_psnr_mse(
+            [float(x["psnr"]) for x in items if x.get("psnr") is not None],
+            mse_values=([float(x["mse"]) for x in items] if all(x.get("mse") is not None for x in items) else None),
+        )
+        lp_by_c: dict[str, list[float]] = {}
+        spd_by_c: dict[str, list[float]] = {}
+        dct_by_c: dict[str, list[float]] = {}
+        dci_by_c: dict[str, list[float]] = {}
+        dcmin_by_c: dict[str, list[float]] = {}
+        for x in items:
+            cid = str(x["case_id"])
+            if x.get("lpips") is not None:
+                lp_by_c.setdefault(cid, []).append(float(x["lpips"]))
+            spd_by_c.setdefault(cid, []).append(float(x["e2e_speedup"]))
+            if x.get("delta_clip_t") is not None:
+                dct_by_c.setdefault(cid, []).append(float(x["delta_clip_t"]))
+            if x.get("delta_mean_ref_clip_i") is not None:
+                dci_by_c.setdefault(cid, []).append(float(x["delta_mean_ref_clip_i"]))
+            if x.get("delta_min_ref_clip_i") is not None:
+                dcmin_by_c.setdefault(cid, []).append(float(x["delta_min_ref_clip_i"]))
         macs = [float(x["mac_speedup"]) for x in items]
-        spds = [float(x["e2e_speedup"]) for x in items]
-        tots = [float(x["total_request_s"]) for x in items]
         pass05 = sum(1 for v in lps if v <= 0.05)
         fb_n = sum(1 for x in items if x.get("fallback_mode") in ("late25", "full_fresh"))
         arm_summary.append(
             {
                 "arm": arm,
                 "n": len(items),
-                "psnr_mean": round(float(statistics.mean(psnrs)), 3) if psnrs else None,
-                "lpips_ci": paired_bootstrap_ci(lps),
+                "psnr_mean": psnr_info["mse_psnr"],
+                "mse_psnr": psnr_info["mse_psnr"],
+                "finite_psnr": psnr_info["finite_psnr"],
+                "exact_match_rate": psnr_info["exact_match_rate"],
+                "lpips_ci": cluster_bootstrap_ci(lp_by_c),
                 "lpips_pass_05": f"{pass05}/{len(lps)}",
-                "delta_clip_t_ci": paired_bootstrap_ci(dct),
-                "delta_mean_ref_clip_i_ci": paired_bootstrap_ci(dci),
-                "delta_min_ref_clip_i_ci": paired_bootstrap_ci(dcmin),
+                "delta_clip_t_ci": cluster_bootstrap_ci(dct_by_c),
+                "delta_mean_ref_clip_i_ci": cluster_bootstrap_ci(dci_by_c),
+                "delta_min_ref_clip_i_ci": cluster_bootstrap_ci(dcmin_by_c),
                 "mac_speedup_mean": round(float(statistics.mean(macs)), 4),
-                "e2e_speedup_ci": paired_bootstrap_ci(spds),
-                "total_s_mean": round(float(statistics.mean(tots)), 4),
+                "e2e_speedup_ci": cluster_bootstrap_ci(spd_by_c),
+                "total_s_mean": round(float(statistics.mean(float(x["total_request_s"]) for x in items)), 4),
                 "fallback_rate": round(fb_n / max(1, len(items)), 3),
             }
         )
@@ -501,30 +520,56 @@ def aggregate_h4_eval_rows(rows: list[dict[str, Any]], *, model_label: str, spli
     paired_deltas: dict[str, Any] = {}
     for ours in ("Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem"):
         for base in ("TeaCache-Safe", "CacheDiT-Safe", "ToCa-Safe", "RegionE-Safe", "RegionE-4Step-NoAVD"):
-            dlps, dspds = [], []
+            dlps_c: dict[str, list[float]] = {}
+            dspds_c: dict[str, list[float]] = {}
+            n_pairs = 0
             for eid in eval_ids:
                 ro = by_pt_arm.get((eid, ours))
                 rb = by_pt_arm.get((eid, base))
                 if ro is None or rb is None:
                     continue
+                cid = str(ro["case_id"])
                 if ro.get("lpips") is not None and rb.get("lpips") is not None:
-                    dlps.append(float(ro["lpips"]) - float(rb["lpips"]))
-                dspds.append(float(ro["e2e_speedup"]) - float(rb["e2e_speedup"]))
-            if dspds:
+                    dlps_c.setdefault(cid, []).append(float(ro["lpips"]) - float(rb["lpips"]))
+                dspds_c.setdefault(cid, []).append(float(ro["e2e_speedup"]) - float(rb["e2e_speedup"]))
+                n_pairs += 1
+            if n_pairs > 0:
                 paired_deltas[f"{ours}_vs_{base}"] = {
-                    "n": len(dspds),
-                    "delta_lpips_ci": paired_bootstrap_ci(dlps),
-                    "delta_e2e_speedup_ci": paired_bootstrap_ci(dspds),
+                    "n": n_pairs,
+                    "delta_lpips_ci": cluster_bootstrap_ci(dlps_c),
+                    "delta_e2e_speedup_ci": cluster_bootstrap_ci(dspds_c),
                 }
+
+    worst_cases: dict[str, list[dict[str, Any]]] = {}
+    for w_arm in ("Online-PerRef-FullSystem", "CacheDiT-Safe"):
+        cand = sorted(
+            [r for r in rows if r.get("arm") == w_arm and r.get("lpips") is not None],
+            key=lambda x: -float(x["lpips"]),
+        )[:5]
+        if cand:
+            worst_cases[w_arm] = [
+                {
+                    "eval_id": x["eval_id"],
+                    "case_id": x["case_id"],
+                    "category": x.get("category", ""),
+                    "lpips": x["lpips"],
+                    "psnr": x["psnr"],
+                    "e2e_speedup": x["e2e_speedup"],
+                    "fallback_mode": x.get("fallback_mode"),
+                }
+                for x in cand
+            ]
 
     return {
         "model": model_label,
         "split": split_label,
+        "baseline_regime": "Calibrated-Naive (pure-PyTorch native diffusers, no system opts)",
         "n_cases": len({r["case_id"] for r in rows}),
         "n_eval_points": len(eval_ids),
         "arm_summary": arm_summary,
         "category_breakdown": by_cat,
         "paired_deltas": paired_deltas,
+        "worst_cases": worst_cases,
     }
 
 
@@ -611,6 +656,7 @@ def _flux2_eval_split(
                         "seed": ev_seed,
                         "arm": arm_lbl,
                         "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
+                        "mse": float(qm["mse"]),
                         "psnr": round(float(qm["psnr"]), 3),
                         "ssim": round(float(qm["ssim"]), 4),
                         "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
@@ -868,6 +914,7 @@ def _qwen_eval_split(
                         "eval_id": eval_id, "case_id": c["id"], "category": c.get("task_type", ""),
                         "k_refs": k_refs, "seed": ev_seed, "arm": arm_lbl,
                         "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
+                        "mse": float(qm["mse"]),
                         "psnr": round(float(qm["psnr"]), 3), "ssim": round(float(qm["ssim"]), 4),
                         "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
                         "delta_clip_t": qm["delta_clip_t"],

@@ -30,6 +30,10 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H4BQ_f36_b": ("h20_suite.h4_naive_baselines", {"model": "qwen", "phase": "eval_qwen_final36", "case_slice": [18, 36]}),
     "H4DF": ("h20_suite.h4_public_datasets", {"model": "flux2"}),
     "H4DQ": ("h20_suite.h4_public_datasets", {"model": "qwen"}),
+    # Plan A P2 Orthogonal Composition & K/Resolution Scaling Probes (H5)
+    "H5Q_probe": ("h20_suite.h5_ortho_scaling_probe", {"model": "qwen", "phase": "ortho_probe"}),
+    "H5Q_scale": ("h20_suite.h5_ortho_scaling_probe", {"model": "qwen", "phase": "k_scale"}),
+    "H5F_scale": ("h20_suite.h5_ortho_scaling_probe", {"model": "flux2", "phase": "k_scale"}),
 }
 
 

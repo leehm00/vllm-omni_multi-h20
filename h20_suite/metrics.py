@@ -7,6 +7,7 @@ import hashlib
 import math
 import os
 import shutil
+import statistics
 from pathlib import Path
 from typing import Any
 
@@ -311,6 +312,79 @@ def paired_bootstrap_ci(
     lo = float(np.quantile(boots, alpha / 2.0))
     hi = float(np.quantile(boots, 1.0 - alpha / 2.0))
     return {"n": n, "mean": mean, "ci_low": lo, "ci_high": hi}
+
+
+def summarize_psnr_mse(
+    psnr_values: list[float],
+    *,
+    mse_values: list[float] | None = None,
+    exact_flags: list[bool] | None = None,
+) -> dict[str, Any]:
+    """Compute distortion-free MSE->PSNR, Finite-only PSNR, and Exact-match rate (never averages sentinel 999.0)."""
+    n_total = len(psnr_values)
+    if n_total == 0:
+        return {"mse_psnr": None, "finite_psnr": None, "exact_match_rate": 0.0, "n_finite": 0, "n_total": 0}
+    mses: list[float] = []
+    finite_vals: list[float] = []
+    n_exact = 0
+    for idx, p in enumerate(psnr_values):
+        pf = float(p)
+        is_ex = bool(exact_flags[idx]) if exact_flags is not None else (not math.isfinite(pf) or pf >= 998.0)
+        if mse_values is not None:
+            mse_i = max(0.0, float(mse_values[idx]))
+            if mse_i == 0.0:
+                is_ex = True
+        else:
+            mse_i = 0.0 if is_ex else float(10.0 ** (-pf / 10.0))
+        if is_ex:
+            n_exact += 1
+        elif math.isfinite(pf):
+            finite_vals.append(pf)
+        mses.append(mse_i)
+
+    mean_mse = float(sum(mses) / n_total)
+    mse_psnr = None if mean_mse <= 0.0 else round(float(10.0 * math.log10(1.0 / mean_mse)), 3)
+    finite_psnr = round(float(statistics.mean(finite_vals)), 3) if finite_vals else None
+    return {
+        "mse_psnr": mse_psnr,
+        "finite_psnr": finite_psnr,
+        "exact_match_rate": round(n_exact / max(1, n_total), 4),
+        "n_finite": len(finite_vals),
+        "n_total": n_total,
+    }
+
+
+def cluster_bootstrap_ci(
+    values_by_cluster: dict[str, list[float]],
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> dict[str, float | int | None]:
+    """Cluster-resampled bootstrap 95% CI grouping repeated prompts/turns under the same case/session."""
+    clusters: list[tuple[float, int]] = []
+    all_vals: list[float] = []
+    for raw_list in values_by_cluster.values():
+        clean = [float(v) for v in raw_list if v is not None and math.isfinite(float(v))]
+        if clean:
+            clusters.append((float(sum(clean)), len(clean)))
+            all_vals.extend(clean)
+    n_obs = len(all_vals)
+    c_num = len(clusters)
+    if n_obs == 0 or c_num == 0:
+        return {"n": 0, "n_clusters": 0, "mean": None, "ci_low": None, "ci_high": None}
+    obs_mean = float(sum(all_vals) / n_obs)
+    if c_num == 1:
+        return {"n": 1 if n_obs == 1 else n_obs, "n_clusters": 1, "mean": obs_mean, "ci_low": obs_mean, "ci_high": obs_mean}
+
+    c_sums = np.asarray([c[0] for c in clusters], dtype=np.float64)
+    c_cnts = np.asarray([c[1] for c in clusters], dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, c_num, size=(int(n_boot), c_num))
+    boots = c_sums[idx].sum(axis=1) / np.maximum(1.0, c_cnts[idx].sum(axis=1))
+    lo = float(np.quantile(boots, alpha / 2.0))
+    hi = float(np.quantile(boots, 1.0 - alpha / 2.0))
+    return {"n": n_obs, "n_clusters": c_num, "mean": obs_mean, "ci_low": lo, "ci_high": hi}
 
 
 class OfflineVlmEditJudge:
