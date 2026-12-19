@@ -399,8 +399,8 @@ def build_qwen_schedule(
     branches: int = BRANCHES,
     retire_steps_by_ref: dict[int, int] | None = None,
 ) -> ArmSchedule:
-    if n_refs < 2:
-        raise ValueError(f"Expected multi-ref n_refs >= 2, got {n_refs}")
+    if n_refs < 1:
+        raise ValueError(f"Expected n_refs >= 1, got {n_refs}")
     actions: list[list[list[Action]]] = [
         [["fresh" for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)
     ]
@@ -466,11 +466,15 @@ def build_qwen_schedule(
                     actions[s][b][k] = "cross"
                     origins[s][b][k] = 8
     elif arm_name == "MixedFresh-Ref0Cross-Ref1Fresh-Paired":
+        if n_refs < 2:
+            raise ValueError(f"{arm_name} requires n_refs >= 2, got {n_refs}")
         for s in range(9, steps):
             for b in range(branches):
                 actions[s][b][0] = "cross"
                 origins[s][b][0] = s
     elif arm_name == "MixedFresh-Ref0Cross-Ref1Fresh-Late50":
+        if n_refs < 2:
+            raise ValueError(f"{arm_name} requires n_refs >= 2, got {n_refs}")
         for s in range(15, steps):
             for b in range(branches):
                 actions[s][b][0] = "cross"

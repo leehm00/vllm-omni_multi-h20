@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
 from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformer2DModel
@@ -37,6 +38,7 @@ from h20_suite.naive_baselines import (
 )
 from h20_suite.online_selector import OnlineSelectorConfig, decide_per_ref_action
 from h20_suite.public_datasets import load_imgedit_sessions, load_magicbrush_sessions
+from h20_suite.qwen_runtime import build_qwen_schedule, mutate_qwen_schedule_from_decision
 from scripts.summarize_h20_v2 import summarize_v2_run_directory
 
 
@@ -405,3 +407,43 @@ def test_pick_safe_and_fast_and_qwen_missing_ref_fallback() -> None:
     assert dec_all_miss.fallback_mode == "full_fresh"
     assert dec_all_miss.reuse_refs == ()
     assert dec_all_miss.fresh_refs == (0, 1)
+
+
+def test_qwen_single_ref_schedule_and_mutation() -> None:
+    nat1 = build_qwen_schedule("Native", 1)
+    assert nat1.n_refs == 1
+    assert nat1.fresh_refs_for_call(0) == (0,)
+    assert nat1.fresh_refs_for_call(55) == (0,)
+
+    late50_1 = build_qwen_schedule("Cross-SameStep-Late50", 1)
+    assert late50_1.n_refs == 1
+    assert late50_1.actions[14][0][0] == "fresh"
+    assert late50_1.actions[15][0][0] == "cross"
+    assert late50_1.cross_calls_needed()
+
+    cfg = OnlineSelectorConfig(
+        model="qwen",
+        mode="cross",
+        probe_step=1,
+        probe_layers=(0, 4, 10, 17),
+        tau_reuse=0.25,
+        tau_fallback=0.50,
+        qwen_fallback_mode="late25",
+        reuse_start_cross=15,
+    )
+    dec_reuse = decide_per_ref_action({0: 0.12}, cfg)
+    assert dec_reuse.fallback_mode == "none" and dec_reuse.reuse_refs == (0,)
+    mut_reuse = mutate_qwen_schedule_from_decision(nat1, dec_reuse, cfg)
+    assert mut_reuse.actions[14][0][0] == "fresh" and mut_reuse.actions[15][0][0] == "cross"
+
+    dec_late25 = decide_per_ref_action({0: 0.40}, cfg)
+    assert dec_late25.fallback_mode == "late25" and dec_late25.reuse_refs == (0,)
+    mut_late25 = mutate_qwen_schedule_from_decision(nat1, dec_late25, cfg)
+    assert mut_late25.actions[21][0][0] == "fresh" and mut_late25.actions[22][0][0] == "cross"
+
+    with pytest.raises(ValueError):
+        build_qwen_schedule("Native", 0)
+    with pytest.raises(ValueError):
+        build_qwen_schedule("MixedFresh-Ref0Cross-Ref1Fresh-Paired", 1)
+    with pytest.raises(ValueError):
+        build_qwen_schedule("MixedFresh-Ref0Cross-Ref1Fresh-Late50", 1)
