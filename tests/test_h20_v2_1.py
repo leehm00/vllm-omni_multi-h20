@@ -799,3 +799,176 @@ def test_gpulease_lock_first_retry_and_select_idle_gpus_lock_check(tmp_path: Pat
                 pass
 
     assert env_paths.is_gpu_lock_free(0) is True
+
+
+def test_qwen_probee_retired_refs_no_ring_buffer_exhaustion() -> None:
+    from types import SimpleNamespace
+
+    from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformer2DModel
+
+    from h20_suite.fused_int8_rope import encode_pre_rope_grouped_int8
+    from h20_suite.qwen_runtime import PerRefQwenSCARuntime, PreRopeQwenKVBank, _QwenRunCtx
+
+    torch.manual_seed(0)
+    mq = QwenImageTransformer2DModel(
+        patch_size=2,
+        in_channels=16,
+        out_channels=16,
+        num_layers=3,
+        attention_head_dim=32,
+        num_attention_heads=2,
+        joint_attention_dim=32,
+        guidance_embeds=False,
+        axes_dims_rope=(8, 12, 12),
+        zero_cond_t=True,
+    ).to(torch.bfloat16)
+    mq.eval()
+
+    sched = build_qwen_schedule("Cross-SameStep-R1", 2, steps=12, branches=2, retire_steps_by_ref={1: 4})
+    # Populate Cross-SameStep schedule explicitly for short 12-step test (steps 1..11)
+    actions = [[["fresh", "fresh"] for _ in range(2)] for _ in range(12)]
+    origins = [[[None, None] for _ in range(2)] for _ in range(12)]
+    for s in range(1, 12):
+        for b in range(2):
+            for k in range(2):
+                actions[s][b][k] = "cross"
+                origins[s][b][k] = s
+    sched = sched.__class__(
+        name="Cross-12Step-ProbeE",
+        steps=12,
+        branches=2,
+        n_refs=2,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        retire_steps_by_ref=((1, 4),),
+    )
+
+    bank = PreRopeQwenKVBank(payload_dtype="int8", group_size=32, pin_memory=False, packed_int8=True, group_sizes=[4, 4, 4], n_layers=3)
+    for call_id in range(2, 24):
+        for l_i in range(3):
+            for rk in range(2):
+                k_t = torch.randn((1, 4, 2, 32), dtype=torch.bfloat16)
+                v_t = torch.randn((1, 4, 2, 32), dtype=torch.bfloat16)
+                pkt = encode_pre_rope_grouped_int8(k_t, v_t, layout="qwen", group_size=32).pack_contiguous(pin_memory=False)
+                bank.entries[(call_id, l_i, rk)] = pkt
+
+    rt = PerRefQwenSCARuntime(SimpleNamespace(transformer=mq), height=64, width=64, cfg=4.0)
+    ctx = _QwenRunCtx(
+        schedule=sched,
+        supply_mode="async_h2d_int8",
+        cross_bank=bank,
+        capture_bank=None,
+        capture_calls=frozenset(),
+        use_triton=False,
+        packed_int8=True,
+        max_n_text=5,
+    )
+    hs_q = torch.randn((1, 12, 16), dtype=torch.bfloat16)
+    enc_q = torch.randn((1, 5, 32), dtype=torch.bfloat16)
+    enc_mask_q = torch.ones((1, 5), dtype=torch.bool)
+    img_shapes_q = [[(1, 2, 2), (1, 2, 2), (1, 2, 2)]]
+
+    with torch.no_grad(), rt._installed(ctx):
+        for s in range(12):
+            tv = torch.tensor([max(0.05, 1.0 - s * 0.08)])
+            for _br in range(2):
+                out = mq(
+                    hidden_states=hs_q,
+                    encoder_hidden_states=enc_q,
+                    encoder_hidden_states_mask=enc_mask_q,
+                    timestep=tv,
+                    img_shapes=img_shapes_q,
+                    return_dict=False,
+                )[0]
+                assert torch.isfinite(out).all()
+                if ctx.ring_buf is not None:
+                    assert len(ctx.ring_buf._inflight) == 0
+
+
+def test_online_observer_and_runtime_reject_swapped_mismatched_ref_lengths() -> None:
+    from h20_suite.flux2_runtime import Flux2PreRopeStepBank, _sanitize_flux2_decision_against_bank
+    from h20_suite.fused_int8_rope import encode_pre_rope_grouped_int8
+    from h20_suite.online_selector import GpuOnlineDriftObserver, GpuSketchBank, OnlineDecision
+    from h20_suite.qwen_runtime import PreRopeQwenKVBank, _sanitize_qwen_decision_against_bank
+    from h20_suite.v2_helpers import remap_kv_bank_refs, remap_sketch_bank_refs
+
+    torch.manual_seed(3)
+    # Case A: mismatched sequence length at ref 1 (36 in bank vs 28 current) must score 999.0 & remain fresh even in Qwen late25
+    sk0 = GpuSketchBank(probe_step=4, probe_layers=(0,), pool_stride=4, n_refs=2)
+    k0_ref = torch.randn((1, 32, 2, 32), dtype=torch.bfloat16)
+    k1_ref = torch.randn((1, 36, 2, 32), dtype=torch.bfloat16)
+    sk0.put_from_device(0, 0, k0_ref)
+    sk0.put_from_device(0, 1, k1_ref)
+
+    cfg_q = OnlineSelectorConfig(
+        model="qwen",
+        mode="cross",
+        probe_step=4,
+        probe_layers=(0,),
+        tau_reuse=0.10,
+        tau_fallback=0.20,
+        qwen_fallback_mode="late25",
+    )
+    obs = GpuOnlineDriftObserver(cfg_q, n_refs=2, sketch_banks=[sk0], device="cpu")
+    obs.observe_layer(0, 0, k0_ref + 2.0 * torch.randn_like(k0_ref))  # high drift -> forces late25 fallback
+    obs.observe_layer(0, 1, torch.randn((1, 28, 2, 32), dtype=torch.bfloat16))  # mismatched seq len
+    dec = obs.finalize_and_decide()
+    assert dec.per_ref_scores[1] == 999.0
+    assert dec.fallback_mode == "late25"
+    assert dec.reuse_refs == (0,)
+    assert dec.fresh_refs == (1,)
+
+    # Case B: S3 Swap filter via remap_kv_bank_refs + remap_sketch_bank_refs leaves original bank0/sk0 intact
+    pkt0 = encode_pre_rope_grouped_int8(k0_ref, k0_ref, layout="qwen", group_size=32)
+    pkt1 = encode_pre_rope_grouped_int8(torch.randn((1, 32, 2, 32), dtype=torch.bfloat16), k0_ref, layout="qwen", group_size=32)
+    bank_orig = PreRopeQwenKVBank(payload_dtype="int8", group_size=32, pin_memory=False)
+    bank_orig.entries[(30, 0, 0)] = pkt0
+    bank_orig.entries[(30, 0, 1)] = pkt1
+
+    for sw_idx, keep_idx in ((1, 0), (0, 1)):
+        unchanged_map = {keep_idx: keep_idx}
+        bank_sw = remap_kv_bank_refs(bank_orig, unchanged_map)
+        sk_sw = remap_sketch_bank_refs(sk0, unchanged_map)
+        obs_sw = GpuOnlineDriftObserver(cfg_q, n_refs=2, sketch_banks=[sk_sw], device="cpu")
+        if keep_idx == 0:
+            obs_sw.observe_layer(0, 0, k0_ref + 0.01 * torch.randn_like(k0_ref))
+            obs_sw.observe_layer(0, 1, torch.randn((1, 36, 2, 32), dtype=torch.bfloat16))
+        else:
+            obs_sw.observe_layer(0, 0, torch.randn((1, 32, 2, 32), dtype=torch.bfloat16))
+            obs_sw.observe_layer(0, 1, k1_ref + 0.01 * torch.randn_like(k1_ref))
+        dec_sw = obs_sw.finalize_and_decide()
+        assert dec_sw.per_ref_scores[sw_idx] == 999.0
+        assert sw_idx not in dec_sw.reuse_refs
+        bank_sw.clear()
+        sk_sw.clear()
+    assert (30, 0, 0) in bank_orig.entries and (30, 0, 1) in bank_orig.entries
+    assert (0, 0) in sk0.entries and (0, 1) in sk0.entries
+
+    # Case C: Runtime decision-against-bank sanity guards for Qwen and FLUX.2
+    bad_dec = OnlineDecision(
+        per_ref_scores={0: 0.05, 1: 0.15},
+        sensitive_ref=1,
+        heterogeneity_ratio=3.0,
+        reuse_refs=(0, 1),
+        fresh_refs=(),
+        fallback_mode="late25",
+    )
+    pkt1_1040 = encode_pre_rope_grouped_int8(
+        torch.randn((1, 40, 2, 32), dtype=torch.bfloat16),
+        torch.randn((1, 40, 2, 32), dtype=torch.bfloat16),
+        layout="qwen",
+        group_size=32,
+    )
+    bank_orig.entries[(30, 0, 1)] = pkt1_1040
+    san_q = _sanitize_qwen_decision_against_bank(bad_dec, bank_orig, [32, 32, 28], "cross")
+    assert san_q.reuse_refs == (0,) and san_q.fresh_refs == (1,) and san_q.fallback_mode == "late25"
+    san_q_all_bad = _sanitize_qwen_decision_against_bank(bad_dec, bank_orig, [32, 20, 28], "cross")
+    assert san_q_all_bad.reuse_refs == () and san_q_all_bad.fresh_refs == (0, 1) and san_q_all_bad.fallback_mode == "full_fresh"
+
+    fbank = Flux2PreRopeStepBank(payload_dtype="int8", group_size=32, pin_memory=False)
+    fbank.entries[(2, 0, 0)] = pkt0
+    fbank.entries[(2, 0, 1)] = pkt1_1040
+    san_f = _sanitize_flux2_decision_against_bank(bad_dec, fbank, [32, 28], "cross")
+    assert san_f.reuse_refs == (0,) and san_f.fresh_refs == (1,)
+    san_f_empty = _sanitize_flux2_decision_against_bank(bad_dec, fbank, [20, 28], "cross")
+    assert san_f_empty.reuse_refs == () and san_f_empty.fallback_mode == "full_fresh"

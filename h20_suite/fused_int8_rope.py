@@ -1484,3 +1484,10 @@ class BoundedPinnedRingBuffer:
         for k in targets:
             self.release(k)
         return len(targets)
+
+    def release_all(self) -> int:
+        """Release all currently inflight ring buffer slots (safety barrier at call/step end)."""
+        targets = list(self._inflight)
+        for k in targets:
+            self.release(k)
+        return len(targets)

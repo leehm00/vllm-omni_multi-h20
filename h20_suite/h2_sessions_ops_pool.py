@@ -516,18 +516,23 @@ def _run_s3_s4_flux2(
             clip_new_nat = clip_m(nat["image"], new_img) if clip_m.available else None
 
             unchanged = [k for k in range(k_refs) if k != sw_idx]
+            unchanged_map = {k: k for k in unchanged}
+            bank_swap = remap_kv_bank_refs(bank0, unchanged_map)
+            sk_swap = remap_sketch_bank_refs(sk0, unchanged_map)
             pls_wb = build_selective_flux2_plans(sw_hashes, unchanged, reuse_steps=FLUX2_REUSE_STEPS, mode="cross")
             wb = run_flux2_request(
                 pipe, images=sw_imgs, image_hashes=sw_hashes, prompt=prompt_s,
                 height=512, width=512, num_inference_steps=4, seed=1, use_c1_cache=True, c1_cache=c1_s,
                 plans=pls_wb, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
             )
-            obs_on = make_gpu_observer(cross_cfg, [sk0], k_refs, dev)
+            obs_on = make_gpu_observer(cross_cfg, [sk_swap], k_refs, dev)
             on = run_flux2_request(
                 pipe, images=sw_imgs, image_hashes=sw_hashes, prompt=prompt_s,
                 height=512, width=512, num_inference_steps=4, seed=1, use_c1_cache=True, c1_cache=c1_s,
-                supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True, online_observer=obs_on,
+                supply_mode="async_h2d_int8", cross_bank=bank_swap, packed_int8=True, online_observer=obs_on,
             )
+            bank_swap.clear()
+            sk_swap.clear()
             for arm_lbl, rr, r_refs, fb in (
                 ("Cross-WholeBundle", wb, unchanged, "none"),
                 ("Online-PerRef-Async-Packed", on, list((on["online_decision"] or {}).get("reuse_refs", [])), str((on["online_decision"] or {}).get("fallback_mode", "full_fresh"))),
@@ -719,19 +724,24 @@ def _run_s3_s4_qwen(
             clip_new_nat = clip_m(nat_im, new_img) if clip_m.available else None
 
             unchanged = [k for k in range(k_refs) if k != sw_idx]
+            unchanged_map = {k: k for k in unchanged}
+            bank_swap = remap_kv_bank_refs(bank0, unchanged_map)
+            sk_swap = remap_sketch_bank_refs(sk0, unchanged_map)
             wb_im, _, wb_st = rt.generate(
                 sw_imgs, prompt_s, image_hashes=sw_hashes,
                 schedule=build_qwen_swap_schedule(k_refs, unchanged_refs=unchanged, recompute_layers=(), reuse_start=15, name="Swap-WholeBundle"),
                 supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
                 frontend_cache=fe_s, use_c1_cache=True, use_c2_vit_cache=True, seed=1,
             )
-            obs_on = make_gpu_observer(cross_cfg, [sk0], k_refs, dev)
+            obs_on = make_gpu_observer(cross_cfg, [sk_swap], k_refs, dev)
             on_im, _, on_st = rt.generate(
                 sw_imgs, prompt_s, image_hashes=sw_hashes,
                 schedule=build_qwen_schedule("Native", k_refs),
-                supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+                supply_mode="async_h2d_int8", cross_bank=bank_swap, packed_int8=True,
                 frontend_cache=fe_s, use_c1_cache=True, use_c2_vit_cache=True, online_observer=obs_on, seed=1,
             )
+            bank_swap.clear()
+            sk_swap.clear()
             dec_o = on_st["online_decision"] or {}
             for arm_lbl, im_r, st_r, r_refs, fb in (
                 ("Cross-WholeBundle", wb_im, wb_st, unchanged, "none"),

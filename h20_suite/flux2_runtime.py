@@ -435,6 +435,27 @@ class StepExecutionContext:
     attn_mass_records: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _resolve_flux2_ref_source(ctx: StepExecutionContext, rk: int, layer_idx: int) -> tuple[str, int]:
+    plan = ctx.plans[rk]
+    if plan.source_round is not None and plan.anchor_step is not None:
+        return "cross", int(plan.anchor_step)
+    if plan.anchor_step is not None and rk not in ctx.within_kv_by_ref:
+        return "cross", int(plan.anchor_step)
+    if ctx.cross_bank is not None and plan.reuse_steps:
+        src_s = int(plan.anchor_step) if plan.anchor_step is not None else int(ctx.step_idx)
+        if (src_s, layer_idx, rk) in ctx.cross_bank.entries:
+            return "cross", src_s
+    return "within", int(plan.anchor_step) if plan.anchor_step is not None else 0
+
+
+def _layer_uses_pool_triton_flux2(ctx: StepExecutionContext, layer_idx: int, reused_refs: list[int]) -> bool:
+    if not reused_refs or ctx.slot_pool is None:
+        return False
+    if ctx.supply_mode not in ("async_h2d_int8", "async_h2d_bf16", "resident"):
+        return False
+    return all(_resolve_flux2_ref_source(ctx, rk, layer_idx)[0] == "cross" and ctx.token_masks.get(rk) is None for rk in reused_refs)
+
+
 def _assemble_and_attend_flux2(
     *,
     ctx: StepExecutionContext,
@@ -488,38 +509,22 @@ def _assemble_and_attend_flux2(
     base_len = int(k_base.shape[1])
 
     def _source_step_for(rk: int) -> tuple[str, int]:
-        plan = ctx.plans[rk]
-        if plan.source_round is not None and plan.anchor_step is not None:
-            # Cross-round anchor
-            return "cross", int(plan.anchor_step)
-        if plan.anchor_step is not None and rk not in ctx.within_kv_by_ref:
-            return "cross", int(plan.anchor_step)
-        if ctx.cross_bank is not None and plan.reuse_steps:
-            # Check within first only if cross_bank has no entry
-            src_s = int(plan.anchor_step) if plan.anchor_step is not None else int(ctx.step_idx)
-            if (src_s, layer_idx, rk) in ctx.cross_bank.entries:
-                return "cross", src_s
-        return "within", int(plan.anchor_step) if plan.anchor_step is not None else 0
+        return _resolve_flux2_ref_source(ctx, rk, layer_idx)
 
-    all_cross_unmasked = bool(reused_refs) and all(
-        _source_step_for(rk)[0] == "cross" and ctx.token_masks.get(rk) is None for rk in reused_refs
-    )
-    use_pool_triton = (
-        all_cross_unmasked
-        and ctx.slot_pool is not None
-        and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16", "resident")
-    )
+    use_pool_triton = _layer_uses_pool_triton_flux2(ctx, layer_idx, reused_refs)
 
     if use_pool_triton:
         assert ctx.slot_pool is not None
         next_l = layer_idx + 1
         if ctx.ring_buf is not None and ctx.cross_bank is not None and next_l < ctx.total_layers:
-            for rk in ctx.reused_refs_by_layer.get(next_l, []):
-                src_kind, src_step = _source_step_for(rk)
-                if src_kind == "cross":
-                    pkey = (src_step, next_l, rk)
-                    if pkey in ctx.cross_bank.entries:
-                        ctx.ring_buf.prefetch(pkey, ctx.cross_bank.entries[pkey])
+            next_refs = ctx.reused_refs_by_layer.get(next_l, [])
+            if _layer_uses_pool_triton_flux2(ctx, next_l, next_refs):
+                for rk in next_refs:
+                    src_kind, src_step = _resolve_flux2_ref_source(ctx, rk, next_l)
+                    if src_kind == "cross":
+                        pkey = (src_step, next_l, rk)
+                        if pkey in ctx.cross_bank.entries:
+                            ctx.ring_buf.prefetch(pkey, ctx.cross_bank.entries[pkey])
 
         slot_id = ctx.slot_pool.acquire((ctx.step_idx, layer_idx), reader_count=1)
         try:
@@ -1043,14 +1048,6 @@ def _run_transformer_step(
         else:
             token_masks[k] = torch.tensor(plan.token_mask, dtype=torch.bool, device=hidden_states.device)
 
-    # Kick off async H2D prefetch for layer 0 before block 0 starts if ring_buf active
-    if ring_buf is not None and cross_bank is not None and reused_refs_by_layer.get(0):
-        for rk in reused_refs_by_layer[0]:
-            anc = plans[rk].anchor_step if plans[rk].anchor_step is not None else step_idx
-            pkey = (int(anc), 0, rk)
-            if pkey in cross_bank.entries:
-                ring_buf.prefetch(pkey, cross_bank.entries[pkey])
-
     ctx = StepExecutionContext(
         step_idx=step_idx,
         n_txt=n_txt,
@@ -1083,6 +1080,15 @@ def _run_transformer_step(
         capture_sketch_bank=capture_sketch_bank,
         online_observer=online_observer,
     )
+    # Kick off async H2D prefetch for layer 0 only when layer 0 actually uses pool+triton
+    layer0_refs = reused_refs_by_layer.get(0, [])
+    if ring_buf is not None and cross_bank is not None and _layer_uses_pool_triton_flux2(ctx, 0, layer0_refs):
+        for rk in layer0_refs:
+            src_kind, src_step = _resolve_flux2_ref_source(ctx, rk, 0)
+            if src_kind == "cross":
+                pkey = (src_step, 0, rk)
+                if pkey in cross_bank.entries:
+                    ring_buf.prefetch(pkey, cross_bank.entries[pkey])
     for p in dual_procs:
         p.ctx = ctx
     for p in single_procs:
@@ -1167,10 +1173,71 @@ def _run_transformer_step(
             "retired_refs": sorted(retired_refs),
         }
     finally:
+        if ring_buf is not None:
+            ring_buf.release_all()
         for p in dual_procs:
             p.ctx = None
         for p in single_procs:
             p.ctx = None
+
+
+def _sanitize_flux2_decision_against_bank(
+    decision: OnlineDecision,
+    cross_bank: Flux2PreRopeStepBank | None,
+    ref_tokens: list[int],
+    mode: str,
+) -> OnlineDecision:
+    """Drop any cross-reuse refs missing from ``cross_bank`` or having mismatched latent token counts."""
+    if mode != "cross" or decision.fallback_mode == "full_fresh" or not decision.reuse_refs:
+        return decision
+    if cross_bank is None or not cross_bank.entries:
+        merged_fresh = tuple(sorted(set(decision.fresh_refs) | set(decision.reuse_refs)))
+        return OnlineDecision(
+            per_ref_scores=dict(decision.per_ref_scores),
+            sensitive_ref=decision.sensitive_ref,
+            heterogeneity_ratio=decision.heterogeneity_ratio,
+            reuse_refs=(),
+            fresh_refs=merged_fresh,
+            fallback_mode="full_fresh",
+            selected_anchor_idx=decision.selected_anchor_idx,
+            gpu_sketch_ms=decision.gpu_sketch_ms,
+            scalar_sync_ms=decision.scalar_sync_ms,
+            plan_update_ms=decision.plan_update_ms,
+            total_probe_ms=decision.total_probe_ms,
+        )
+
+    bank_ref_lens: dict[int, int] = {int(k): int(v) for k, v in cross_bank.ref_tokens_by_k.items() if int(v) > 0}
+    for (_, _, ref_k), val in cross_bank.entries.items():
+        rk = int(ref_k)
+        if rk not in bank_ref_lens:
+            bank_ref_lens[rk] = int(val.seq_len) if isinstance(val, PreRopeInt8KV) else int(val[0].shape[1])
+
+    kept: list[int] = []
+    dropped: list[int] = []
+    for k in decision.reuse_refs:
+        ki = int(k)
+        blen = bank_ref_lens.get(ki)
+        if blen is not None and 0 <= ki < len(ref_tokens) and int(blen) == int(ref_tokens[ki]):
+            kept.append(ki)
+        else:
+            dropped.append(ki)
+    if not dropped:
+        return decision
+
+    new_fresh = tuple(sorted(set(decision.fresh_refs) | set(dropped)))
+    return OnlineDecision(
+        per_ref_scores=dict(decision.per_ref_scores),
+        sensitive_ref=decision.sensitive_ref,
+        heterogeneity_ratio=decision.heterogeneity_ratio,
+        reuse_refs=tuple(kept),
+        fresh_refs=new_fresh,
+        fallback_mode="full_fresh" if not kept else decision.fallback_mode,
+        selected_anchor_idx=decision.selected_anchor_idx,
+        gpu_sketch_ms=decision.gpu_sketch_ms,
+        scalar_sync_ms=decision.scalar_sync_ms,
+        plan_update_ms=decision.plan_update_ms,
+        total_probe_ms=decision.total_probe_ms,
+    )
 
 
 def mutate_flux2_plans_from_decision(
@@ -1602,6 +1669,10 @@ def run_flux2_request(
                 online_decision = online_observer.finalize_and_decide()
                 if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
                     cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
+                online_decision = _sanitize_flux2_decision_against_bank(
+                    online_decision, cross_bank, ref_tok_list, online_observer.cfg.mode
+                )
+                online_observer.decision = online_decision
                 mutate_flux2_plans_from_decision(
                     eff_plans, hashes, online_decision, online_observer.cfg, num_inference_steps=num_inference_steps
                 )

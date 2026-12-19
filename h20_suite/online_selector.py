@@ -310,6 +310,7 @@ class GpuOnlineDriftObserver:
         self._anchor_dev_entries: list[dict[tuple[int, int], torch.Tensor]] = [{} for _ in self.sketch_banks]
         self._num_sq = torch.zeros((self.num_anchors, self.n_refs), dtype=torch.float32, device=self.device)
         self._den_sq = torch.zeros((self.num_anchors, self.n_refs), dtype=torch.float32, device=self.device)
+        self._incompatible: set[tuple[int, int]] = set()
         self._observed_any = False
         self.gpu_sketch_s = 0.0
         self.scalar_sync_s = 0.0
@@ -332,11 +333,13 @@ class GpuOnlineDriftObserver:
             if sk_ref is None:
                 continue
             ref_f = sk_ref.float()
-            # Guard sequence mismatch cleanly (e.g. if AddRef has differing lengths)
-            min_s = min(int(sk_cur.shape[1]), int(ref_f.shape[1]))
-            diff = sk_cur[:, :min_s] - ref_f[:, :min_s]
+            # Reject sequence-length mismatches (e.g., swapped reference with different spatial tokens)
+            if int(sk_cur.shape[1]) != int(ref_f.shape[1]):
+                self._incompatible.add((a_idx, rk))
+                continue
+            diff = sk_cur - ref_f
             self._num_sq[a_idx, rk] += (diff * diff).sum()
-            self._den_sq[a_idx, rk] += (ref_f[:, :min_s] * ref_f[:, :min_s]).sum()
+            self._den_sq[a_idx, rk] += (ref_f * ref_f).sum()
             self._observed_any = True
         self.gpu_sketch_s += time.perf_counter() - t0
 
@@ -349,20 +352,27 @@ class GpuOnlineDriftObserver:
         rel_mat = torch.sqrt(self._num_sq / self._den_sq.clamp_min(1e-8))
         # Single tiny host sync: only num_anchors x n_refs floats
         host_mat = rel_mat.detach().cpu().tolist()
+        den_mat = self._den_sq.detach().cpu().tolist()
         self.scalar_sync_s = time.perf_counter() - t_sync0
 
         t_plan0 = time.perf_counter()
+        eff_mat: list[list[float]] = [
+            [
+                999.0
+                if ((a_idx, k) in self._incompatible or float(den_mat[a_idx][k]) <= 0.0)
+                else float(host_mat[a_idx][k])
+                for k in range(self.n_refs)
+            ]
+            for a_idx in range(self.num_anchors)
+        ]
         best_anchor = 0
         if self._observed_any and self.num_anchors > 1:
             # Prefer anchor with lowest worst-case (and mean) per-ref drift
             best_anchor = min(
                 range(self.num_anchors),
-                key=lambda a: (max(host_mat[a]), sum(host_mat[a]) / max(1, len(host_mat[a]))),
+                key=lambda a: (max(eff_mat[a]), sum(eff_mat[a]) / max(1, len(eff_mat[a]))),
             )
-        scores: dict[int, float] = {}
-        den_row = self._den_sq[best_anchor].detach().cpu().tolist()
-        for k in range(self.n_refs):
-            scores[k] = float(host_mat[best_anchor][k]) if float(den_row[k]) > 0.0 else 999.0
+        scores: dict[int, float] = {k: eff_mat[best_anchor][k] for k in range(self.n_refs)}
         dec = decide_per_ref_action(scores, self.cfg, selected_anchor_idx=best_anchor)
         self.plan_update_s = time.perf_counter() - t_plan0
 

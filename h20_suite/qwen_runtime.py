@@ -584,6 +584,68 @@ def mutate_qwen_schedule_from_decision(
     )
 
 
+def _sanitize_qwen_decision_against_bank(
+    decision: OnlineDecision,
+    cross_bank: PreRopeQwenKVBank | None,
+    group_sizes: list[int] | None,
+    mode: str,
+) -> OnlineDecision:
+    """Drop any cross-reuse refs missing from ``cross_bank`` or having mismatched VAE token counts."""
+    if mode != "cross" or decision.fallback_mode == "full_fresh" or not decision.reuse_refs:
+        return decision
+    if cross_bank is None or not cross_bank.entries:
+        merged_fresh = tuple(sorted(set(decision.fresh_refs) | set(decision.reuse_refs)))
+        return OnlineDecision(
+            per_ref_scores=dict(decision.per_ref_scores),
+            sensitive_ref=decision.sensitive_ref,
+            heterogeneity_ratio=decision.heterogeneity_ratio,
+            reuse_refs=(),
+            fresh_refs=merged_fresh,
+            fallback_mode="full_fresh",
+            selected_anchor_idx=decision.selected_anchor_idx,
+            gpu_sketch_ms=decision.gpu_sketch_ms,
+            scalar_sync_ms=decision.scalar_sync_ms,
+            plan_update_ms=decision.plan_update_ms,
+            total_probe_ms=decision.total_probe_ms,
+        )
+
+    bank_ref_lens: dict[int, int] = {}
+    for (_, _, ref_k), val in cross_bank.entries.items():
+        rk = int(ref_k)
+        if rk not in bank_ref_lens:
+            bank_ref_lens[rk] = int(val.seq_len) if isinstance(val, PreRopeInt8KV) else int(val[0].shape[1])
+
+    kept: list[int] = []
+    dropped: list[int] = []
+    for k in decision.reuse_refs:
+        ki = int(k)
+        blen = bank_ref_lens.get(ki)
+        len_ok = blen is not None and (
+            group_sizes is None or (ki + 1 < len(group_sizes) and int(blen) == int(group_sizes[ki + 1]))
+        )
+        if len_ok:
+            kept.append(ki)
+        else:
+            dropped.append(ki)
+    if not dropped:
+        return decision
+
+    new_fresh = tuple(sorted(set(decision.fresh_refs) | set(dropped)))
+    return OnlineDecision(
+        per_ref_scores=dict(decision.per_ref_scores),
+        sensitive_ref=decision.sensitive_ref,
+        heterogeneity_ratio=decision.heterogeneity_ratio,
+        reuse_refs=tuple(kept),
+        fresh_refs=new_fresh,
+        fallback_mode="full_fresh" if not kept else decision.fallback_mode,
+        selected_anchor_idx=decision.selected_anchor_idx,
+        gpu_sketch_ms=decision.gpu_sketch_ms,
+        scalar_sync_ms=decision.scalar_sync_ms,
+        plan_update_ms=decision.plan_update_ms,
+        total_probe_ms=decision.total_probe_ms,
+    )
+
+
 def image_groups(img_shapes: list[list[tuple[int, int, int]]]) -> list[int]:
     return [int(math.prod(shape)) for shape in img_shapes[0]]
 
@@ -1135,6 +1197,17 @@ class _QwenRunCtx:
         self.rot_cache_key: tuple[int, int, str] | None = None
 
 
+def _layer_uses_pool_triton(ctx: _QwenRunCtx, call: int, layer_idx: int) -> bool:
+    if ctx.slot_pool is None:
+        return False
+    if ctx.supply_mode not in ("async_h2d_int8", "async_h2d_bf16", "resident"):
+        return False
+    if ctx.schedule.retired_refs_for_call(call):
+        return False
+    specs = ctx.schedule.cached_refs_for_call(call, layer_idx)
+    return bool(specs) and all(kind == "cross" for _, kind, _ in specs)
+
+
 def _per_ref_block_forward_sca(
     block: Any,
     layer_idx: int,
@@ -1271,13 +1344,7 @@ def _per_ref_block_forward_sca(
         cursor += sz
 
     cached_specs = ctx.schedule.cached_refs_for_call(call, layer_idx)
-    use_pool_triton = (
-        not retired
-        and cached_specs
-        and ctx.supply_mode in ("async_h2d_int8", "async_h2d_bf16", "resident")
-        and ctx.slot_pool is not None
-        and all(kind == "cross" for _, kind, _ in cached_specs)
-    )
+    use_pool_triton = _layer_uses_pool_triton(ctx, call, layer_idx)
     need_attn_probe = ctx.measure_noisy_to_ref_attn and branch == 0 and layer_idx in PROBE_ATTN_LAYERS
 
     if use_pool_triton:
@@ -1286,7 +1353,12 @@ def _per_ref_block_forward_sca(
 
         # Prefetch next layer (l + 1) asynchronously into BoundedPinnedRingBuffer while assembling layer l
         next_l = layer_idx + 1
-        if ctx.ring_buf is not None and ctx.cross_bank is not None and next_l < ctx.cross_bank.n_layers:
+        if (
+            ctx.ring_buf is not None
+            and ctx.cross_bank is not None
+            and next_l < ctx.cross_bank.n_layers
+            and _layer_uses_pool_triton(ctx, call, next_l)
+        ):
             next_cached = ctx.schedule.cached_refs_for_call(call, next_l)
             for ref_k, kind, src_call in next_cached:
                 if kind == "cross":
@@ -1453,11 +1525,20 @@ def _per_ref_block_forward_sca(
         if need_attn_probe:
             masses = _measure_noisy_to_ref_attn_mass(image_q[:, :n_out], key, key_slices)
             ctx.attn_mass_records.append({"step": step, "layer": layer_idx, "masses": masses})
+        eff_attention_mask = attention_mask
+        full_kv_seq = n_text + sum(int(g) for g in group_sizes)
+        if eff_attention_mask is not None and retired and int(eff_attention_mask.shape[-1]) == full_kv_seq:
+            mask_parts = [eff_attention_mask[..., : n_text + n_out]]
+            for k in range(n_refs):
+                if k not in retired:
+                    sk, ek = offsets[k + 1]
+                    mask_parts.append(eff_attention_mask[..., n_text + sk : n_text + ek])
+            eff_attention_mask = torch.cat(mask_parts, dim=-1)
         out = native.dispatch_attention_fn(
             query,
             key,
             value,
-            attn_mask=attention_mask,
+            attn_mask=eff_attention_mask,
             dropout_p=0.0,
             is_causal=False,
             backend=getattr(attn.processor, "_attention_backend", None),
@@ -1640,17 +1721,21 @@ class PerRefQwenSCARuntime:
                         head_dim=head_dim,
                         mode="int8" if ctx.supply_mode == "async_h2d_int8" else "bf16",
                         group_size=32,
-                        n_slots=max(8, 2 * len(cached_specs) + 2),
+                        n_slots=max(8, 2 * max(ctx.schedule.n_refs, len(cached_specs)) + 2),
                         device=dev,
                         packed_int8=ctx.packed_int8,
                     )
-                if ctx.ring_buf is not None and ctx.cross_bank is not None:
+                if ctx.ring_buf is not None and ctx.cross_bank is not None and _layer_uses_pool_triton(ctx, call, 0):
                     first_cached = ctx.schedule.cached_refs_for_call(call, 0)
                     for ref_k, kind, src_call in first_cached:
                         if kind == "cross":
                             pkey = (src_call, 0, ref_k)
                             if pkey in ctx.cross_bank.entries:
                                 ctx.ring_buf.prefetch(pkey, ctx.cross_bank.entries[pkey])
+
+        def on_post_forward(_m, _args, _out):
+            if ctx.ring_buf is not None:
+                ctx.ring_buf.release_all()
 
         def make_block_forward(layer_idx: int, orig_fn: Any):
             def forward(
@@ -1699,11 +1784,13 @@ class PerRefQwenSCARuntime:
             block.attn.processor = _QwenPreRoPECaptureProcessor(idx, orig_proc, ctx)
 
         pre_h = self.model.register_forward_pre_hook(on_pre_forward, with_kwargs=True)
+        post_h = self.model.register_forward_hook(on_post_forward)
         self._active_ctx = ctx
         try:
             yield
         finally:
             self._active_ctx = None
+            post_h.remove()
             pre_h.remove()
             for block, orig_fn in saved_blocks:
                 block.forward = orig_fn
@@ -2055,6 +2142,10 @@ class PerRefQwenSCARuntime:
                         online_decision = online_observer.finalize_and_decide()
                         if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
                             ctx.cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
+                        online_decision = _sanitize_qwen_decision_against_bank(
+                            online_decision, ctx.cross_bank, ctx.group_sizes, online_observer.cfg.mode
+                        )
+                        online_observer.decision = online_decision
                         ctx.schedule = mutate_qwen_schedule_from_decision(ctx.schedule, online_decision, online_observer.cfg)
                         if supply_mode == "resident" and ctx.schedule.cross_calls_needed() and not ctx.resident_gpu_bank:
                             t_res1 = time.perf_counter()
@@ -2097,7 +2188,7 @@ class PerRefQwenSCARuntime:
         vae_decode_s = time.perf_counter() - t_dec0
 
         total_request_s = time.perf_counter() - req_t0
-        h2d_bytes = ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else ctx.h2d_bytes
+        h2d_bytes = (ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else 0) + ctx.h2d_bytes
         pool_stats = ctx.slot_pool.stats() if ctx.slot_pool is not None else None
         ring_bytes = ctx.ring_buf.ring_cpu_bytes if ctx.ring_buf is not None else 0
         ring_profile = ctx.ring_buf.profile_stats() if ctx.ring_buf is not None else None
