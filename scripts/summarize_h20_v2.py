@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,16 +45,25 @@ PUBLIC_TABLE_ARMS = (
     "CacheDiT-Safe",
     "ToCa-Safe",
     "RegionE-Safe",
+    "RegionE-4Step-NoAVD",
 )
+MAIN_TABLE_MODELS = ("Qwen-Image-Edit-2509", "FLUX.2-klein-4B", "OmniGen2")
+CANONICAL_PUBLIC_DATASETS = ("MagicBrush", "ImgEdit")
+CANONICAL_PUBLIC_PROTOCOLS = ("Chained-Anchored-MultiTurn", "FixedOrig-MultiRound")
+CANONICAL_SCALE_PAIRS = tuple((res, k) for res in (512, 1024) for k in (1, 2, 3, 4))
 
 
 def _normalise_arm(arm: Any) -> str:
     arm_s = str(arm or "")
     return {
         "Online-PerRef-AsyncPackedINT8": "Online-PerRef-FullSystem",
-        "Cross-Fixed-Safe": "Cross-WholeBundle",
-        "Online-PerRef": "Online-PerRef-AlgoOnly",
+        "Online-PerRef": "Online-PerRef-FullSystem",
     }.get(arm_s, arm_s)
+
+
+def _normalise_dataset_name(dataset: Any) -> str:
+    ds_s = str(dataset or "")
+    return {"ImgEdit-Bench": "ImgEdit"}.get(ds_s, ds_s)
 
 
 def _rows_from_obj(obj: dict[str, Any] | None, *paths: str) -> list[dict[str, Any]]:
@@ -79,6 +89,37 @@ def _aligned_final_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [r for r in rows if _coerce_round(r.get("round_idx")) in (1, 2)]
 
 
+def _merge_dedup_rows(
+    row_groups: list[list[dict[str, Any]]],
+    key_fn: Any,
+) -> list[dict[str, Any]]:
+    """Merge multi-shard row lists preserving deterministic order while keeping latest row per key."""
+    merged: dict[Any, dict[str, Any]] = {}
+    for group in row_groups:
+        for row in group:
+            merged[key_fn(row)] = row
+    return list(merged.values())
+
+
+def _eval_point_arm_key(row: dict[str, Any]) -> tuple[Any, str]:
+    pt_key = row.get("eval_id")
+    if pt_key is None:
+        pt_key = (row.get("case_id"), row.get("round_idx"))
+    return (pt_key, _normalise_arm(row.get("arm")))
+
+
+def _count_unique_eval_points(rows: list[dict[str, Any]]) -> int:
+    pts: set[Any] = set()
+    for idx, row in enumerate(rows):
+        pt = row.get("eval_id")
+        if pt is None:
+            cid = row.get("case_id")
+            r_idx = row.get("round_idx")
+            pt = (cid, r_idx) if (cid is not None or r_idx is not None) else idx
+        pts.add(pt)
+    return len(pts)
+
+
 def _coerce_round(value: Any) -> int | None:
     try:
         return int(value)
@@ -100,14 +141,61 @@ def _numeric(row: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
-def _aggregate_matrix_arm(rows: list[dict[str, Any]], model: str, arm: str) -> dict[str, Any]:
+def _aggregate_matrix_arm(
+    rows: list[dict[str, Any]],
+    model: str,
+    arm: str,
+    extra_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     items = [r for r in rows if _normalise_arm(r.get("arm")) == arm]
-    psnr_values = [_numeric(r, "psnr", "mse_psnr", "finite_psnr") for r in items]
-    psnr_values = [v for v in psnr_values if v is not None]
-    mse_values = [_numeric(r, "mse") for r in items]
-    mse_values = [v for v in mse_values if v is not None]
-    exact_flags = [bool(r.get("exact_match", False)) for r in items] if items else None
-    p_info = summarize_psnr_mse(psnr_values, mse_values=mse_values if len(mse_values) == len(psnr_values) and mse_values else None, exact_flags=exact_flags if len(exact_flags or []) == len(psnr_values) else None)
+    psnr_values: list[float] = []
+    mse_values: list[float] = []
+    exact_flags: list[bool] = []
+    have_psnr_signal = False
+    for r in items:
+        turn_mses = r.get("mses")
+        turn_exacts = r.get("exact_flags")
+        turn_psnrs = r.get("psnrs")
+        if isinstance(turn_mses, list) and turn_mses:
+            have_psnr_signal = True
+            for j, m_v in enumerate(turn_mses):
+                m_f = float(m_v)
+                mse_values.append(m_f)
+                ex_j = bool(turn_exacts[j]) if isinstance(turn_exacts, list) and j < len(turn_exacts) else (m_f <= 0.0)
+                exact_flags.append(ex_j)
+                if isinstance(turn_psnrs, list) and j < len(turn_psnrs) and turn_psnrs[j] is not None:
+                    psnr_values.append(float(turn_psnrs[j]))
+                else:
+                    psnr_values.append(999.0 if (ex_j or m_f <= 0.0) else float(10.0 * math.log10(1.0 / m_f)))
+            continue
+        ex_r = r.get("exact_match")
+        ex_rate = _numeric(r, "exact_match_rate")
+        mse_r = _numeric(r, "mse")
+        ps_r = _numeric(r, "psnr", "mse_psnr", "finite_psnr")
+        if ex_r is True or (ex_rate is not None and ex_rate >= 0.9999) or (ps_r is not None and ps_r >= 998.0):
+            have_psnr_signal = True
+            psnr_values.append(999.0)
+            mse_values.append(0.0 if mse_r is None else mse_r)
+            exact_flags.append(True)
+        elif ps_r is not None or mse_r is not None:
+            have_psnr_signal = True
+            if mse_r is None and ps_r is not None:
+                mse_r = 10.0 ** (-ps_r / 10.0)
+            if ps_r is None and mse_r is not None:
+                ps_r = 999.0 if mse_r <= 0.0 else float(10.0 * math.log10(1.0 / mse_r))
+            psnr_values.append(float(ps_r))
+            mse_values.append(float(mse_r))
+            exact_flags.append(bool(ex_r) if ex_r is not None else (mse_r <= 0.0))
+
+    p_info = (
+        summarize_psnr_mse(
+            psnr_values,
+            mse_values=mse_values if len(mse_values) == len(psnr_values) and mse_values else None,
+            exact_flags=exact_flags if len(exact_flags) == len(psnr_values) else None,
+        )
+        if have_psnr_signal and psnr_values
+        else {"mse_psnr": None, "finite_psnr": None, "exact_match_rate": None}
+    )
     lp_by_case: dict[str, list[float]] = {}
     e2e_by_case: dict[str, list[float]] = {}
     dct: list[float] = []
@@ -139,7 +227,7 @@ def _aggregate_matrix_arm(rows: list[dict[str, Any]], model: str, arm: str) -> d
     e2e_ci = cluster_bootstrap_ci(e2e_by_case)
     pass_count = sum(1 for values in lp_by_case.values() for value in values if value <= 0.05)
     n_lp = sum(len(values) for values in lp_by_case.values())
-    return {
+    out_row = {
         "model": model,
         "method": arm,
         "arm": arm,
@@ -147,6 +235,7 @@ def _aggregate_matrix_arm(rows: list[dict[str, Any]], model: str, arm: str) -> d
         "n": len(items),
         "mse_psnr": p_info.get("mse_psnr"),
         "finite_psnr": p_info.get("finite_psnr"),
+        "exact_match_rate": p_info.get("exact_match_rate"),
         "lpips": lp_ci.get("mean"),
         "lpips_ci": lp_ci,
         "lpips_pass_05": f"{pass_count}/{n_lp}" if n_lp else "—",
@@ -155,13 +244,16 @@ def _aggregate_matrix_arm(rows: list[dict[str, Any]], model: str, arm: str) -> d
         "mac_speedup": (sum(macs) / len(macs)) if macs else None,
         "e2e_speedup": e2e_ci.get("mean"),
         "e2e_speedup_ci": e2e_ci,
-        "fallback_pct": 100.0 * fb / max(1, len(items)),
+        "fallback_pct": (100.0 * fb / len(items)) if items else None,
     }
+    if extra_fields:
+        out_row.update(extra_fields)
+    return out_row
 
 
 def _build_matrix_table(rows_by_model: dict[str, list[dict[str, Any]]], arms: tuple[str, ...]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for model in ("Qwen-Image-Edit-2509", "FLUX.2-klein-4B", "OmniGen2"):
+    for model in MAIN_TABLE_MODELS:
         out.extend(_aggregate_matrix_arm(rows_by_model.get(model, []), model, arm) for arm in arms)
     return out
 
@@ -175,38 +267,109 @@ def _fmt_matrix_value(value: Any, digits: int = 3, suffix: str = "") -> str:
         return str(value)
 
 
-def _render_matrix_md(title: str, rows: list[dict[str, Any]]) -> list[str]:
-    out = [f"## {title}", "", "| Model | Method | Type | N | MSE-PSNR | Fin-PSNR | LPIPS [95% CI] | <=0.05 | dCLIP-T | dCLIP-I | MAC Spd | E2E Spd [95% CI] | FB% |", "|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|---:|"]
+def _fmt_matrix_psnr_cells(row: dict[str, Any]) -> tuple[str, str]:
+    mse_p = row.get("mse_psnr")
+    fin_p = row.get("finite_psnr")
+    ex = row.get("exact_match_rate")
+    if row.get("n", 0) <= 0:
+        return "—", "—"
+    if (ex is not None and float(ex) >= 0.999) or (mse_p is not None and float(mse_p) >= 998.0):
+        mse_s = "Exact"
+    elif mse_p is not None:
+        mse_s = f"{float(mse_p):.2f}"
+    else:
+        mse_s = "—"
+    fin_s = "—" if fin_p is None else ("Exact" if float(fin_p) >= 998.0 else f"{float(fin_p):.2f}")
+    return mse_s, fin_s
+
+
+def _render_matrix_md(
+    title: str,
+    rows: list[dict[str, Any]],
+    *,
+    extra_cols: tuple[tuple[str, str], ...] = (),
+) -> list[str]:
+    extra_hdr = [label for label, _ in extra_cols]
+    extra_align = [":---" for _ in extra_cols]
+    hdr_cells = ["Model", *extra_hdr, "Method", "Type", "N", "MSE-PSNR", "Fin-PSNR", "LPIPS [95% CI]", "<=0.05", "dCLIP-T", "dCLIP-I", "MAC Spd", "E2E Spd [95% CI]", "FB%"]
+    sep_cells = ["---", *extra_align, "---", "---", "---:", "---:", "---:", "---", "---:", "---:", "---:", "---:", "---", "---:"]
+    out = [f"## {title}", "", "| " + " | ".join(hdr_cells) + " |", "|" + "|".join(sep_cells) + "|"]
     for r in rows:
         lp_ci = r.get("lpips_ci") or {}
         e_ci = r.get("e2e_speedup_ci") or {}
         lp_s = "—" if lp_ci.get("mean") is None else f"{lp_ci['mean']:.4f} [{lp_ci.get('ci_low', lp_ci['mean']):.4f}, {lp_ci.get('ci_high', lp_ci['mean']):.4f}]"
         e_s = "—" if e_ci.get("mean") is None else f"{e_ci['mean']:.3f}x [{e_ci.get('ci_low', e_ci['mean']):.3f}x, {e_ci.get('ci_high', e_ci['mean']):.3f}x]"
-        out.append(
-            f"| {r['model']} | {r['method']} | {r['type']} | {r['n']} | {_fmt_matrix_value(r.get('mse_psnr'), 2)} | "
-            f"{_fmt_matrix_value(r.get('finite_psnr'), 2)} | {lp_s} | {r.get('lpips_pass_05', '—')} | "
-            f"{_fmt_matrix_value(r.get('delta_clip_t'), 4)} | {_fmt_matrix_value(r.get('delta_clip_i'), 4)} | "
-            f"{_fmt_matrix_value(r.get('mac_speedup'), 3, 'x')} | {e_s} | {_fmt_matrix_value(r.get('fallback_pct'), 1, '%')} |"
-        )
+        mse_s, fin_s = _fmt_matrix_psnr_cells(r)
+        extra_vals = [str(r.get(k, "—")) for _, k in extra_cols]
+        cells = [
+            str(r["model"]),
+            *extra_vals,
+            str(r["method"]),
+            str(r["type"]),
+            str(r["n"]),
+            mse_s,
+            fin_s,
+            lp_s,
+            str(r.get("lpips_pass_05", "—")),
+            _fmt_matrix_value(r.get("delta_clip_t"), 4),
+            _fmt_matrix_value(r.get("delta_clip_i"), 4),
+            _fmt_matrix_value(r.get("mac_speedup"), 3, "x"),
+            e_s,
+            _fmt_matrix_value(r.get("fallback_pct"), 1, "%"),
+        ]
+        out.append("| " + " | ".join(cells) + " |")
     out.append("")
     return out
 
 
 def _tex_escape(value: Any) -> str:
     text = str(value)
-    for old, new in (("\\", r"\textbackslash{}"), ("_", r"\_"), ("%", r"\%"), ("&", r"\&"), ("<=", r"$\\le$")):
+    for old, new in (("\\", r"\textbackslash{}"), ("_", r"\_"), ("%", r"\%"), ("&", r"\&"), ("<=", r"$\le$")):
         text = text.replace(old, new)
     return text.replace("—", "--")
 
 
-def _render_matrix_tex(title: str, rows: list[dict[str, Any]]) -> list[str]:
-    out = [r"\begin{table*}[t]", r"\centering", f"\\caption{{{_tex_escape(title)}}}", r"\begin{tabular}{lllrrrrrrrrrr}", r"\toprule", r"Model & Method & Type & N & MSE-PSNR & Fin-PSNR & LPIPS [95\% CI] & $\le$0.05 & dCLIP-T & dCLIP-I & MAC Spd & E2E Spd [95\% CI] & FB\% \\", r"\midrule"]
+def _render_matrix_tex(
+    title: str,
+    rows: list[dict[str, Any]],
+    *,
+    extra_cols: tuple[tuple[str, str], ...] = (),
+) -> list[str]:
+    col_spec = "l" * (3 + len(extra_cols)) + "r" * 10
+    extra_hdr = " & ".join(_tex_escape(label) for label, _ in extra_cols)
+    mid_hdr = f" {extra_hdr} &" if extra_hdr else ""
+    out = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        f"\\caption{{{_tex_escape(title)}}}",
+        f"\\begin{{tabular}}{{{col_spec}}}",
+        r"\toprule",
+        f"Model &{mid_hdr} Method & Type & N & MSE-PSNR & Fin-PSNR & LPIPS [95\\% CI] & $\\le$0.05 & dCLIP-T & dCLIP-I & MAC Spd & E2E Spd [95\\% CI] & FB\\% \\\\",
+        r"\midrule",
+    ]
     for r in rows:
         lp_ci = r.get("lpips_ci") or {}
         e_ci = r.get("e2e_speedup_ci") or {}
         lp_s = "--" if lp_ci.get("mean") is None else f"{lp_ci['mean']:.4f} [{lp_ci.get('ci_low', lp_ci['mean']):.4f}, {lp_ci.get('ci_high', lp_ci['mean']):.4f}]"
         e_s = "--" if e_ci.get("mean") is None else f"{e_ci['mean']:.3f}x [{e_ci.get('ci_low', e_ci['mean']):.3f}x, {e_ci.get('ci_high', e_ci['mean']):.3f}x]"
-        cells = [r["model"], r["method"], r["type"], r["n"], _fmt_matrix_value(r.get("mse_psnr"), 2), _fmt_matrix_value(r.get("finite_psnr"), 2), lp_s, r.get("lpips_pass_05", "--"), _fmt_matrix_value(r.get("delta_clip_t"), 4), _fmt_matrix_value(r.get("delta_clip_i"), 4), _fmt_matrix_value(r.get("mac_speedup"), 3, "x"), e_s, _fmt_matrix_value(r.get("fallback_pct"), 1, "%")]
+        mse_s, fin_s = _fmt_matrix_psnr_cells(r)
+        extra_vals = [r.get(k, "--") for _, k in extra_cols]
+        cells = [
+            r["model"],
+            *extra_vals,
+            r["method"],
+            r["type"],
+            r["n"],
+            mse_s,
+            fin_s,
+            lp_s,
+            r.get("lpips_pass_05", "--"),
+            _fmt_matrix_value(r.get("delta_clip_t"), 4),
+            _fmt_matrix_value(r.get("delta_clip_i"), 4),
+            _fmt_matrix_value(r.get("mac_speedup"), 3, "x"),
+            e_s,
+            _fmt_matrix_value(r.get("fallback_pct"), 1, "%"),
+        ]
         out.append(" & ".join(_tex_escape(v) for v in cells) + r" \\")
     out.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
     return out
@@ -214,57 +377,190 @@ def _render_matrix_tex(title: str, rows: list[dict[str, Any]]) -> list[str]:
 
 def _write_main_matrix(run_dir: Path, shards: dict[str, dict[str, Any]]) -> dict[str, Any]:
     q_final = _aligned_final_rows(
-        _rows_from_obj(shards.get("H3FQ_a"), "rows") + _rows_from_obj(shards.get("H3FQ_b"), "rows")
-        + _rows_from_obj(shards.get("H4BQ_f36_a"), "rows") + _rows_from_obj(shards.get("H4BQ_f36_b"), "rows")
-        + _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "rows") + _rows_from_obj(shards.get("H6Q_f36_ortho_b"), "rows")
+        _merge_dedup_rows(
+            [
+                _rows_from_obj(shards.get("H3FQ_a"), "rows"),
+                _rows_from_obj(shards.get("H3FQ_b"), "rows"),
+                _rows_from_obj(shards.get("H4BQ_f36_a"), "rows"),
+                _rows_from_obj(shards.get("H4BQ_f36_b"), "rows"),
+                _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "rows"),
+                _rows_from_obj(shards.get("H6Q_f36_ortho_b"), "rows"),
+            ],
+            _eval_point_arm_key,
+        )
     )
     f_final = _aligned_final_rows(
-        _rows_from_obj(shards.get("H3FF"), "rows") + _rows_from_obj(shards.get("H4BF"), "final36.rows")
-        + _rows_from_obj(shards.get("H6F_ortho"), "final36.rows")
+        _merge_dedup_rows(
+            [
+                _rows_from_obj(shards.get("H3FF"), "rows"),
+                _rows_from_obj(shards.get("H4BF"), "final36.rows"),
+                _rows_from_obj(shards.get("H6F_ortho"), "final36.rows"),
+            ],
+            _eval_point_arm_key,
+        )
     )
     o_final = _aligned_final_rows(
-        _rows_from_obj(shards.get("H6O_f36_a"), "rows") + _rows_from_obj(shards.get("H6O_f36_b"), "rows")
+        _merge_dedup_rows(
+            [
+                _rows_from_obj(shards.get("H6O_f36_a"), "rows"),
+                _rows_from_obj(shards.get("H6O_f36_b"), "rows"),
+            ],
+            _eval_point_arm_key,
+        )
     )
-    rows_by_model = {"Qwen-Image-Edit-2509": q_final, "FLUX.2-klein-4B": f_final, "OmniGen2": o_final}
-    table1 = _build_matrix_table(rows_by_model, MAIN_TABLE_ARMS)
+    final_by_model = {"Qwen-Image-Edit-2509": q_final, "FLUX.2-klein-4B": f_final, "OmniGen2": o_final}
+    table1 = _build_matrix_table(final_by_model, MAIN_TABLE_ARMS)
+    final_pts_by_model = {m: _count_unique_eval_points(rs) for m, rs in final_by_model.items()}
+    final_aligned_pts = final_pts_by_model.get("Qwen-Image-Edit-2509") or max(final_pts_by_model.values(), default=0)
 
-    q_val = _rows_from_obj(shards.get("H1Q"), "val12.rows", "rows") + _rows_from_obj(shards.get("H4BQ_val"), "val12.rows", "rows")
-    f_val = _rows_from_obj(shards.get("H1F"), "val12.rows", "rows") + _rows_from_obj(shards.get("H4BF"), "val12.rows", "rows") + _rows_from_obj(shards.get("H6F_ortho"), "val12.rows", "rows")
-    o_val = _rows_from_obj(shards.get("H6O_val"), "val12.rows", "rows")
-    table2 = _build_matrix_table({"Qwen-Image-Edit-2509": q_val, "FLUX.2-klein-4B": f_val, "OmniGen2": o_val}, MAIN_TABLE_ARMS)
+    q_val = _merge_dedup_rows(
+        [
+            _rows_from_obj(shards.get("H1Q"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H4BQ_val"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H5Q_probe"), "rows"),
+        ],
+        _eval_point_arm_key,
+    )
+    f_val = _merge_dedup_rows(
+        [
+            _rows_from_obj(shards.get("H1F"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H4BF"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H6F_ortho"), "val12.rows", "rows"),
+        ],
+        _eval_point_arm_key,
+    )
+    o_val = _merge_dedup_rows(
+        [_rows_from_obj(shards.get("H6O_val"), "val12.rows", "rows")],
+        _eval_point_arm_key,
+    )
+    val_by_model = {"Qwen-Image-Edit-2509": q_val, "FLUX.2-klein-4B": f_val, "OmniGen2": o_val}
+    table2 = _build_matrix_table(val_by_model, MAIN_TABLE_ARMS)
+    val_pts_by_model = {m: _count_unique_eval_points(rs) for m, rs in val_by_model.items()}
+    val_aligned_pts = val_pts_by_model.get("Qwen-Image-Edit-2509") or max(val_pts_by_model.values(), default=0)
+
+    def _pub_key(row: dict[str, Any]) -> tuple[Any, Any, Any, str]:
+        return (
+            _normalise_dataset_name(row.get("dataset")),
+            str(row.get("protocol", "")),
+            row.get("case_id"),
+            _normalise_arm(row.get("arm")),
+        )
 
     public_rows = {
-        "Qwen-Image-Edit-2509": _rows_from_obj(shards.get("H4DQ"), "rows"),
-        "FLUX.2-klein-4B": _rows_from_obj(shards.get("H4DF"), "rows"),
-        "OmniGen2": _rows_from_obj(shards.get("H6O_pub"), "rows"),
+        "Qwen-Image-Edit-2509": _merge_dedup_rows([_rows_from_obj(shards.get("H4DQ"), "rows")], _pub_key),
+        "FLUX.2-klein-4B": _merge_dedup_rows([_rows_from_obj(shards.get("H4DF"), "rows")], _pub_key),
+        "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_pub"), "rows")], _pub_key),
     }
-    table3 = _build_matrix_table(public_rows, PUBLIC_TABLE_ARMS)
+    discovered_pub_pairs = {
+        (_normalise_dataset_name(r.get("dataset")), str(r.get("protocol", "")))
+        for rs in public_rows.values()
+        for r in rs
+        if r.get("dataset") or r.get("protocol")
+    }
+    canonical_pub_pairs = [(ds, pr) for ds in CANONICAL_PUBLIC_DATASETS for pr in CANONICAL_PUBLIC_PROTOCOLS]
+    ordered_pub_pairs = list(canonical_pub_pairs) + sorted(discovered_pub_pairs - set(canonical_pub_pairs))
+    table3: list[dict[str, Any]] = []
+    for ds, proto in ordered_pub_pairs:
+        for model in MAIN_TABLE_MODELS:
+            sub = [
+                r for r in public_rows.get(model, [])
+                if _normalise_dataset_name(r.get("dataset")) == ds and str(r.get("protocol", "")) == proto
+            ]
+            for arm in PUBLIC_TABLE_ARMS:
+                table3.append(_aggregate_matrix_arm(sub, model, arm, extra_fields={"dataset": ds, "protocol": proto}))
+
+    def _r5_key(row: dict[str, Any]) -> tuple[Any, str]:
+        return (row.get("case_id"), _normalise_arm(row.get("arm")))
 
     r5_rows = {
-        "Qwen-Image-Edit-2509": _rows_from_obj(shards.get("H4BQ_val"), "r5_sessions") + _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "r5_sessions"),
-        "FLUX.2-klein-4B": _rows_from_obj(shards.get("H4BF"), "r5_sessions") + _rows_from_obj(shards.get("H6F_ortho"), "r5_sessions"),
-        "OmniGen2": _rows_from_obj(shards.get("H6O_val"), "r5_sessions"),
+        "Qwen-Image-Edit-2509": _merge_dedup_rows(
+            [_rows_from_obj(shards.get("H4BQ_val"), "r5_sessions"), _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "r5_sessions")],
+            _r5_key,
+        ),
+        "FLUX.2-klein-4B": _merge_dedup_rows(
+            [_rows_from_obj(shards.get("H4BF"), "r5_sessions"), _rows_from_obj(shards.get("H6F_ortho"), "r5_sessions")],
+            _r5_key,
+        ),
+        "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_val"), "r5_sessions")], _r5_key),
     }
     table4 = _build_matrix_table(r5_rows, MAIN_TABLE_ARMS)
 
+    def _scale_key(row: dict[str, Any]) -> tuple[Any, Any, Any, str]:
+        return (
+            _coerce_round(row.get("resolution")),
+            _coerce_round(row.get("k_refs")),
+            row.get("case_id"),
+            _normalise_arm(row.get("arm")),
+        )
+
     scale_rows = {
-        "Qwen-Image-Edit-2509": _rows_from_obj(shards.get("H6Q_scale_all"), "rows") + _rows_from_obj(shards.get("H5Q_scale"), "rows"),
-        "FLUX.2-klein-4B": _rows_from_obj(shards.get("H6F_scale_all"), "rows") + _rows_from_obj(shards.get("H5F_scale"), "rows"),
-        "OmniGen2": _rows_from_obj(shards.get("H6O_scale"), "rows"),
+        "Qwen-Image-Edit-2509": _merge_dedup_rows(
+            [_rows_from_obj(shards.get("H5Q_scale"), "rows"), _rows_from_obj(shards.get("H6Q_scale_all"), "rows")],
+            _scale_key,
+        ),
+        "FLUX.2-klein-4B": _merge_dedup_rows(
+            [_rows_from_obj(shards.get("H5F_scale"), "rows"), _rows_from_obj(shards.get("H6F_scale_all"), "rows")],
+            _scale_key,
+        ),
+        "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_scale"), "rows")], _scale_key),
     }
-    table5 = _build_matrix_table(scale_rows, PUBLIC_TABLE_ARMS)
+    discovered_scale_pairs = {
+        (int(_coerce_round(r.get("resolution"))), int(_coerce_round(r.get("k_refs"))))
+        for rs in scale_rows.values()
+        for r in rs
+        if _coerce_round(r.get("resolution")) is not None and _coerce_round(r.get("k_refs")) is not None
+    }
+    ordered_scale_pairs = sorted(set(CANONICAL_SCALE_PAIRS) | discovered_scale_pairs)
+    table5: list[dict[str, Any]] = []
+    for model in MAIN_TABLE_MODELS:
+        m_rows = scale_rows.get(model, [])
+        for res, k_refs in ordered_scale_pairs:
+            sub = [
+                r for r in m_rows
+                if _coerce_round(r.get("resolution")) == res and _coerce_round(r.get("k_refs")) == k_refs
+            ]
+            for arm in PUBLIC_TABLE_ARMS:
+                table5.append(
+                    _aggregate_matrix_arm(sub, model, arm, extra_fields={"resolution": res, "k_refs": k_refs})
+                )
+
     tables = [
-        {"title": "Table 1. OmniContext-Final36, 72-pt Aligned", "rows": table1, "aligned_points": len(q_final)},
-        {"title": "Table 2. OmniContext-Val12, 24-pt", "rows": table2, "aligned_points": len(q_val)},
-        {"title": "Table 3. Public Multi-Turn Datasets: MagicBrush & ImgEdit-Bench", "rows": table3},
-        {"title": "Table 4. R=5 Multi-Round Session Amortization", "rows": table4},
-        {"title": "Table 5. K=1..4 x {512^2, 1024^2} Dense Scaling Matrix", "rows": table5},
+        {
+            "title": "Table 1. OmniContext-Final36, 72-pt Aligned",
+            "rows": table1,
+            "aligned_points": final_aligned_pts,
+            "aligned_points_by_model": final_pts_by_model,
+            "extra_cols": [],
+        },
+        {
+            "title": "Table 2. OmniContext-Val12, 24-pt",
+            "rows": table2,
+            "aligned_points": val_aligned_pts,
+            "aligned_points_by_model": val_pts_by_model,
+            "extra_cols": [],
+        },
+        {
+            "title": "Table 3. Public Multi-Turn Datasets: MagicBrush & ImgEdit-Bench",
+            "rows": table3,
+            "extra_cols": [("Dataset", "dataset"), ("Protocol", "protocol")],
+        },
+        {
+            "title": "Table 4. R=5 Multi-Round Session Amortization",
+            "rows": table4,
+            "extra_cols": [],
+        },
+        {
+            "title": "Table 5. K=1..4 x {512^2, 1024^2} Dense Scaling Matrix",
+            "rows": table5,
+            "extra_cols": [("Res", "resolution"), ("K", "k_refs")],
+        },
     ]
     md_lines = ["# MAIN_TABLE_MATRIX", "", "This matrix retains every registered model, dataset block, and baseline arm. Missing results are shown as `—`.", ""]
     tex_lines: list[str] = []
     for table in tables:
-        md_lines.extend(_render_matrix_md(table["title"], table["rows"]))
-        tex_lines.extend(_render_matrix_tex(table["title"], table["rows"]))
+        ex_cols = tuple((a, b) for a, b in table.get("extra_cols", []))
+        md_lines.extend(_render_matrix_md(table["title"], table["rows"], extra_cols=ex_cols))
+        tex_lines.extend(_render_matrix_tex(table["title"], table["rows"], extra_cols=ex_cols))
     matrix = {"run_dir": str(run_dir), "arms": list(MAIN_TABLE_ARMS), "tables": tables}
     (run_dir / "MAIN_TABLE_MATRIX.md").write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8")
     (run_dir / "MAIN_TABLE_MATRIX.tex").write_text("\n".join(tex_lines).rstrip() + "\n", encoding="utf-8")
@@ -713,6 +1009,87 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                     f"{r.get('fallback_mode', 'none')} | {float(r.get('h2d_mib', 0.0)):.1f} |"
                 )
             md.append("")
+
+    # H6: OmniGen2 & Matrix Closure Extension
+    h6_shards = [
+        "H6O_cal", "H6O_val", "H6O_f36_a", "H6O_f36_b", "H6O_pub", "H6O_scale",
+        "H6Q_f36_ortho_a", "H6Q_f36_ortho_b", "H6Q_scale_all",
+        "H6F_ortho", "H6F_scale_all",
+    ]
+    if any(shards.get(s) and shards[s].get("status") == "ok" for s in h6_shards):
+        md.extend(["## H6: OmniGen2 & Full Matrix Closure", ""])
+        h6o_cal = shards.get("H6O_cal")
+        if h6o_cal and h6o_cal.get("status") == "ok":
+            cal = h6o_cal.get("calibration") or {}
+            md.append(
+                f"- **OmniGen2 Cal12 (`{cal.get('v2_cal_source')}`)**: "
+                f"`Cache-DiT`: `safe={(cal.get('cache_dit') or {}).get('safe_thresh')}, fast={(cal.get('cache_dit') or {}).get('fast_thresh')}` | "
+                f"`ToCa`: `safe={(cal.get('toca') or {}).get('safe_fresh_ratio')}` | "
+                f"`TeaCache`: `safe={(cal.get('teacache') or {}).get('safe_thresh')}, cons={(cal.get('teacache') or {}).get('conservative_thresh')}`"
+            )
+            md.append("")
+
+        h6o_val = shards.get("H6O_val")
+        if h6o_val and h6o_val.get("status") == "ok":
+            v12_o = h6o_val.get("val12") or {}
+            if v12_o.get("arm_summary"):
+                md.extend(_render_h4_section("OmniGen2 (Val12)", v12_o))
+
+        h6o_a = shards.get("H6O_f36_a")
+        h6o_b = shards.get("H6O_f36_b")
+        if (h6o_a and h6o_a.get("status") == "ok") or (h6o_b and h6o_b.get("status") == "ok"):
+            o_rows = _aligned_final_rows(_rows_from_obj(h6o_a, "rows") + _rows_from_obj(h6o_b, "rows"))
+            if o_rows:
+                md.extend(_render_h4_section("OmniGen2 (Final36 Merged H6O_f36_a+H6O_f36_b)", aggregate_h4_eval_rows(o_rows, model_label="omnigen2", split_label="Final36")))
+
+        h6q_a = shards.get("H6Q_f36_ortho_a")
+        h6q_b = shards.get("H6Q_f36_ortho_b")
+        if (h6q_a and h6q_a.get("status") == "ok") or (h6q_b and h6q_b.get("status") == "ok"):
+            q_o_rows = _aligned_final_rows(_rows_from_obj(h6q_a, "rows") + _rows_from_obj(h6q_b, "rows"))
+            if q_o_rows:
+                md.extend(_render_h4_section("Qwen-2509 (Final36 Ortho H6Q_f36_ortho_a+b)", aggregate_h4_eval_rows(q_o_rows, model_label="qwen-2509", split_label="Final36-Ortho")))
+
+        h6f_o = shards.get("H6F_ortho")
+        if h6f_o and h6f_o.get("status") == "ok":
+            if (h6f_o.get("val12") or {}).get("arm_summary"):
+                md.extend(_render_h4_section("FLUX.2-klein-4B (Val12 Ortho)", h6f_o["val12"]))
+            if (h6f_o.get("final36") or {}).get("arm_summary"):
+                md.extend(_render_h4_section("FLUX.2-klein-4B (Final36 Ortho)", h6f_o["final36"]))
+
+        h6_r5 = (
+            _rows_from_obj(h6o_val, "r5_sessions")
+            + _rows_from_obj(h6q_a, "r5_sessions")
+            + _rows_from_obj(h6f_o, "r5_sessions")
+        )
+        if h6_r5:
+            md.extend(["### H6 R=5 Multi-Round Session Amortization", "", "| Model | Case | K | R | Arm | Cum(s) | Spd | Break-Even | Mean LPIPS | Worst LPIPS | FB% |", "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|"])
+            for r in h6_r5:
+                md.append(
+                    f"| {r['model']} | {r['case_id']} | {r['k_refs']} | {r['rounds']} | {r['arm']} | "
+                    f"{r['cum_total_s']:.2f} | {r['amortized_speedup']:.3f}x | {r['break_even_round'] if r['break_even_round'] is not None else '-'} | "
+                    f"{'-' if r.get('mean_lpips') is None else f'{r['mean_lpips']:.4f}'} | "
+                    f"{'-' if r.get('worst_lpips') is None else f'{r['worst_lpips']:.4f}'} | "
+                    f"{100.0 * float(r.get('fallback_rate', 0.0)):.1f}% |"
+                )
+            md.append("")
+
+        h6o_pub = shards.get("H6O_pub")
+        if h6o_pub and h6o_pub.get("status") == "ok" and h6o_pub.get("summary"):
+            md.extend(["### H6O_pub: OmniGen2 Public Multi-Turn Datasets", "", "| Dataset | Protocol | Arm | Sessions | MSE-PSNR | Fin-PSNR | Exact% | LPIPS | Amort Spd | FB% | C1-Hit% |", "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"])
+            for r in h6o_pub.get("summary", []):
+                ps_s, fp_s, ex_s = _fmt_psnr_cols(r)
+                lp_s = "-" if r.get("mean_lpips") is None else f"{r['mean_lpips']:.4f}"
+                md.append(
+                    f"| {r['dataset']} | {r['protocol']} | {r['arm']} | {r['n_sessions']} | {ps_s} | {fp_s} | {ex_s} | {lp_s} | "
+                    f"{r['mean_amortized_speedup']:.3f}x | {100.0 * float(r.get('fallback_rate', 0.0)):.1f}% | {100.0 * float(r.get('c1_hit_rate', 0.0)):.1f}% |"
+                )
+            md.append("")
+
+        for s_id in ("H6Q_scale_all", "H6F_scale_all", "H6O_scale"):
+            s_obj = shards.get(s_id)
+            if s_obj and s_obj.get("status") == "ok":
+                md.append(f"- `{s_id}`: `{len(s_obj.get('rows', []))}` scaling rows recorded (see Table 5 in `MAIN_TABLE_MATRIX.md`).")
+        md.append("")
 
     summary_json = {
         "run_dir": str(run_dir),

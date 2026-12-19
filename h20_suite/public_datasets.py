@@ -308,7 +308,11 @@ def load_imgedit_sessions(root: Path, *, max_sessions: int = 12) -> list[PublicM
     pending_grouped: dict[str, dict[str, Any]] = {}
 
     def _extract_raw_img(item: dict[str, Any], row_id: str) -> Any:
-        for k in ("image", "source_image", "source_img", "origin_img", "origin_image", "input_image", "img_path", "image_path", "file_name", "id"):
+        for k in (
+            "image", "image_0", "source_image", "source_img", "ori_img", "original_image",
+            "origin_img", "origin_image", "src_img", "input_img", "input_image",
+            "img_path", "image_path", "file_name", "id",
+        ):
             val = item.get(k)
             if val is not None and val != "":
                 return val
@@ -340,6 +344,25 @@ def load_imgedit_sessions(root: Path, *, max_sessions: int = 12) -> list[PublicM
                 if len(turns) >= 2:
                     digest = hashlib.sha256(f"imgedit_mt:{row_id}:{img_key}".encode("utf-8")).hexdigest()
                     pending_native.append((digest, f"ie_{row_id}", cat, raw_img, base_dir, turns))
+                continue
+
+            # Support flat numbered columns (e.g., prompt_1/prompt_2, instruction_1/instruction_2, turn_1_prompt...)
+            flat_turns: list[dict[str, Any]] = []
+            for fmt in (
+                "prompt_{i}", "prompt{i}", "instruction_{i}", "instruction{i}",
+                "edit_prompt_{i}", "turn_{i}_prompt", "turn{i}_prompt", "turn_{i}", "edit_{i}",
+            ):
+                cand_turns: list[dict[str, Any]] = []
+                for ti in range(0, 16):
+                    raw_t = item.get(fmt.format(i=ti))
+                    if raw_t is not None and str(raw_t).strip():
+                        cand_turns.append({"turn_index": len(cand_turns) + 1, "instruction": str(raw_t).strip(), "target_image": None})
+                if len(cand_turns) >= 2:
+                    flat_turns = cand_turns
+                    break
+            if flat_turns:
+                digest = hashlib.sha256(f"imgedit_mt:{row_id}:{img_key}".encode("utf-8")).hexdigest()
+                pending_native.append((digest, f"ie_{row_id}", cat, raw_img, base_dir, flat_turns))
                 continue
 
             instr = str(

@@ -32,6 +32,7 @@ from .online_selector import (
     OnlineSelectorConfig,
 )
 from .omnigen2_runtime import (
+    OMNIGEN2_NUM_STEPS,
     OMNIGEN2_PROBE_LAYERS,
     OMNIGEN2_PROBE_STEP,
     PerRefOmniGen2SCARuntime,
@@ -148,7 +149,12 @@ def warmup_qwen_runtime(rt: PerRefQwenSCARuntime, case: dict[str, Any]) -> None:
     clean_cuda(dev)
 
 
-def warmup_omnigen2_runtime(rt: PerRefOmniGen2SCARuntime, case: dict[str, Any]) -> None:
+def warmup_omnigen2_runtime(
+    rt: PerRefOmniGen2SCARuntime,
+    case: dict[str, Any],
+    *,
+    num_inference_steps: int = OMNIGEN2_NUM_STEPS,
+) -> None:
     """Warm up OmniGen2 CUDA allocators and Triton kernels before timed benchmarks."""
     imgs, hashes, _, _ = resize_case_images(case, resolution=rt.height)
     dev = rt.pipe.device
@@ -157,7 +163,8 @@ def warmup_omnigen2_runtime(rt: PerRefOmniGen2SCARuntime, case: dict[str, Any]) 
         imgs,
         str(case["p1_prompt"]),
         image_hashes=hashes,
-        schedule=build_omnigen2_schedule("Native", len(imgs)),
+        schedule=build_omnigen2_schedule("Native", len(imgs), steps=int(num_inference_steps)),
+        num_inference_steps=int(num_inference_steps),
         seed=0,
         uninstrumented=True,
     )

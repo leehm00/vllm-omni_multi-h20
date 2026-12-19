@@ -1048,18 +1048,24 @@ class PerRefOmniGen2SCARuntime:
         budget_tok = max(128, max_axis0 - (n_refs + 1) * max(noisy_h_tok, 64) - 24)
         thumb_side = 224 if (n_refs * 66 + 96 <= budget_tok) else 168
 
+        max_allowed_cap = max(16, max_axis0 - (n_refs + 1) * noisy_h_tok - 2)
         if ref_images and len(ref_images) > 0:
-            thumbs = [im.resize((thumb_side, thumb_side), Image.Resampling.LANCZOS) for im in ref_images]
-            content: Any = [{"type": "image", "image": t} for t in thumbs] + [{"type": "text", "text": str(prompt)}]
-            msgs = [{"role": "system", "content": OMNIGEN2_SYSTEM_PROMPT}, {"role": "user", "content": content}]
-            txt = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
-            inp = proc(text=[txt], images=thumbs, padding=True, return_tensors="pt").to(dev)
+            for cand_side in (thumb_side, 112, 56):
+                thumbs = [im.resize((cand_side, cand_side), Image.Resampling.LANCZOS) for im in ref_images]
+                content: Any = [{"type": "image", "image": t} for t in thumbs] + [{"type": "text", "text": str(prompt)}]
+                msgs = [{"role": "system", "content": OMNIGEN2_SYSTEM_PROMPT}, {"role": "user", "content": content}]
+                txt = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+                inp = proc(text=[txt], images=thumbs, padding=True, return_tensors="pt").to(dev)
+                if int(inp.input_ids.shape[1]) <= max_allowed_cap:
+                    break
         else:
             txt = (
                 f"<|im_start|>system\n{OMNIGEN2_SYSTEM_PROMPT}<|im_end|>\n"
                 f"<|im_start|>user\n{prompt}<|im_end|>\n"
             )
-            inp = proc.tokenizer(txt, padding="longest", max_length=512, truncation=True, return_tensors="pt").to(dev)
+            inp = proc.tokenizer(
+                txt, padding="longest", max_length=min(512, max_allowed_cap), truncation=True, return_tensors="pt"
+            ).to(dev)
 
         # Optional C2 ViT thumbnail cache via QwenZeroDriftFrontendCache hook (handles transformers 5.x cleanly)
         vis_mod = getattr(mllm, "visual", None)
@@ -1571,7 +1577,7 @@ class PerRefOmniGen2SCARuntime:
             online_observer.sketch_banks[0] = capture_sketch_bank
 
         ref_tok_list = [(int(rl.shape[1]) // p) * (int(rl.shape[2]) // p) for rl in ref_latents]
-        max_pos_seq = int(pos_embeds.shape[1]) + n_tok_gen + sum(ref_tok_list)
+        max_pos_seq = max(int(pos_embeds.shape[1]), int(neg_embeds.shape[1])) + n_tok_gen + sum(ref_tok_list)
 
         has_cross_planned = any(
             eff_sched.actions[s][b][k] == "cross"
@@ -1678,102 +1684,102 @@ class PerRefOmniGen2SCARuntime:
                 kv_heads=self.kv_heads,
                 head_dim=self.head_dim,
             )
-            with self._installed(ctx):
-                for s_i, t in enumerate(timesteps):
-                    tv = t.expand(1)
-                    pred_text = self.model(
-                        latents, tv, pos_embeds, self.pipe.freqs_cis, pos_mask, ref_image_hidden_states=[ref_latents]
-                    )
-                    in_cfg = self.cfg_range[0] <= float(t.item()) <= self.cfg_range[1]
-                    if in_cfg and self.text_guidance_scale > 1.0:
-                        if ref_latents and self.image_guidance_scale > 1.0:
-                            pred_ref = self.model(
-                                latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=[ref_latents]
-                            )
-                            pred_unc = self.model(
-                                latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
-                            )
-                            unc_m = per_ref_omnigen2_call_macs(
-                                self.model, n_text=int(neg_embeds.shape[1]), n_noisy=n_tok_gen, ref_tokens=ref_tok_list, fresh_refs=(), has_refs=False
-                            )
-                            ctx.theoretical_native += int(unc_m["total"])
-                            ctx.theoretical_method += int(unc_m["total"])
-                            pred = pred_unc + self.image_guidance_scale * (pred_ref - pred_unc) + self.text_guidance_scale * (pred_text - pred_ref)
+            try:
+                with self._installed(ctx):
+                    for s_i, t in enumerate(timesteps):
+                        tv = t.expand(1)
+                        pred_text = self.model(
+                            latents, tv, pos_embeds, self.pipe.freqs_cis, pos_mask, ref_image_hidden_states=[ref_latents]
+                        )
+                        in_cfg = self.cfg_range[0] <= float(t.item()) <= self.cfg_range[1]
+                        if in_cfg and self.text_guidance_scale > 1.0:
+                            if ref_latents and self.image_guidance_scale > 1.0:
+                                pred_ref = self.model(
+                                    latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=[ref_latents]
+                                )
+                                pred_unc = self.model(
+                                    latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
+                                )
+                                unc_m = per_ref_omnigen2_call_macs(
+                                    self.model, n_text=int(neg_embeds.shape[1]), n_noisy=n_tok_gen, ref_tokens=ref_tok_list, fresh_refs=(), has_refs=False
+                                )
+                                ctx.theoretical_native += int(unc_m["total"])
+                                ctx.theoretical_method += int(unc_m["total"])
+                                pred = pred_unc + self.image_guidance_scale * (pred_ref - pred_unc) + self.text_guidance_scale * (pred_text - pred_ref)
+                            else:
+                                pred_unc = self.model(
+                                    latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
+                                )
+                                unc_m = per_ref_omnigen2_call_macs(
+                                    self.model, n_text=int(neg_embeds.shape[1]), n_noisy=n_tok_gen, ref_tokens=ref_tok_list, fresh_refs=(), has_refs=False
+                                )
+                                ctx.theoretical_native += int(unc_m["total"])
+                                ctx.theoretical_method += int(unc_m["total"])
+                                pred = pred_unc + self.text_guidance_scale * (pred_text - pred_unc)
                         else:
-                            pred_unc = self.model(
-                                latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
-                            )
-                            unc_m = per_ref_omnigen2_call_macs(
-                                self.model, n_text=int(neg_embeds.shape[1]), n_noisy=n_tok_gen, ref_tokens=ref_tok_list, fresh_refs=(), has_refs=False
-                            )
-                            ctx.theoretical_native += int(unc_m["total"])
-                            ctx.theoretical_method += int(unc_m["total"])
-                            pred = pred_unc + self.text_guidance_scale * (pred_text - pred_unc)
-                    else:
-                        pred = pred_text
-                    latents = self.pipe.scheduler.step(pred, t, latents, return_dict=False)[0]
+                            pred = pred_text
+                        latents = self.pipe.scheduler.step(pred, t, latents, return_dict=False)[0]
 
-                    if online_observer is not None and s_i == online_observer.probe_step and online_decision is None:
-                        online_decision = online_observer.finalize_and_decide()
-                        if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
-                            ctx.cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
-                        online_decision = _sanitize_omnigen2_decision_against_bank(
-                            online_decision, ctx.cross_bank, ref_tok_list, online_observer.cfg.mode
-                        )
-                        online_observer.decision = online_decision
-                        ctx.schedule = mutate_omnigen2_schedule_from_decision(eff_sched, online_decision, online_observer.cfg)
-                        has_active_cross = (
-                            bool(online_decision.reuse_refs)
-                            and online_decision.fallback_mode != "full_fresh"
-                            and online_observer.cfg.mode == "cross"
-                            and ctx.cross_bank is not None
-                        )
-                        if has_active_cross and supply_mode in ("resident", "async_h2d_int8"):
-                            if ctx.slot_pool is None:
-                                ctx.slot_pool = LastReaderSlotPool(
-                                    (1, max_pos_seq + 16, self.kv_heads, self.head_dim), n_slots=2, dtype=torch.bfloat16, device=dev
-                                )
-                            if supply_mode == "async_h2d_int8" and ctx.ring_buf is None and ref_tok_list:
-                                ctx.ring_buf = BoundedPinnedRingBuffer(
-                                    max_tokens=max(ref_tok_list),
-                                    heads=self.kv_heads,
-                                    head_dim=self.head_dim,
-                                    mode="int8",
-                                    group_size=OMNIGEN2_GROUP_SIZE,
-                                    n_slots=max(8, 2 * k_refs + 2),
-                                    device=dev,
-                                    packed_int8=bool(packed_int8),
-                                )
-                            if supply_mode == "resident" and not ctx.resident_gpu_bank and ctx.cross_bank is not None:
-                                tr0 = time.perf_counter()
-                                reuse_start_step = (
-                                    OMNIGEN2_LATE50_START_STEP
-                                    if num_inference_steps == OMNIGEN2_NUM_STEPS
-                                    else max(1, num_inference_steps // 2)
-                                )
-                                for cs in range(reuse_start_step, num_inference_steps):
-                                    for cb in range(OMNIGEN2_CFG_BRANCHES):
-                                        c_id = cs * OMNIGEN2_CFG_BRANCHES + cb
-                                        for rk in online_decision.reuse_refs:
-                                            for li in range(self.n_layers):
-                                                ek = (c_id, li, int(rk))
-                                                if ek in ctx.cross_bank.entries:
-                                                    vv = ctx.cross_bank.entries[ek]
-                                                    ctx.resident_gpu_bank[ek] = (
-                                                        vv.to(dev) if isinstance(vv, PreRopeInt8KV) else (vv[0].to(dev), vv[1].to(dev))
-                                                    )
-                                if dev.type == "cuda":
-                                    torch.cuda.synchronize(dev)
-                                resident_preload_s += time.perf_counter() - tr0
-                if capture_bank is not None and capture_stream is not None:
-                    capture_bank.finalize_stream(capture_stream)
-            th_nat = max(1, ctx.theoretical_native)
-            th_meth = max(1, ctx.theoretical_method)
-            h2d_bytes = ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else ctx.h2d_bytes
-            h2d_wait_s = ctx.h2d_sync_wait_s + (ctx.ring_buf.wait_event_s if ctx.ring_buf is not None else 0.0)
-            ring_stats = ctx.ring_buf.profile_stats() if ctx.ring_buf is not None else None
-            ctx.within_bank.clear()
-            ctx.resident_gpu_bank.clear()
+                        if online_observer is not None and s_i == online_observer.probe_step and online_decision is None:
+                            online_decision = online_observer.finalize_and_decide()
+                            if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
+                                ctx.cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
+                            online_decision = _sanitize_omnigen2_decision_against_bank(
+                                online_decision, ctx.cross_bank, ref_tok_list, online_observer.cfg.mode
+                            )
+                            online_observer.decision = online_decision
+                            ctx.schedule = mutate_omnigen2_schedule_from_decision(eff_sched, online_decision, online_observer.cfg)
+                            has_active_cross = (
+                                bool(online_decision.reuse_refs)
+                                and online_decision.fallback_mode != "full_fresh"
+                                and online_observer.cfg.mode == "cross"
+                                and ctx.cross_bank is not None
+                            )
+                            if has_active_cross and supply_mode in ("resident", "async_h2d_int8"):
+                                if ctx.slot_pool is None:
+                                    ctx.slot_pool = LastReaderSlotPool(
+                                        (1, max_pos_seq + 16, self.kv_heads, self.head_dim), n_slots=2, dtype=torch.bfloat16, device=dev
+                                    )
+                                if supply_mode == "async_h2d_int8" and ctx.ring_buf is None and ref_tok_list:
+                                    ctx.ring_buf = BoundedPinnedRingBuffer(
+                                        max_tokens=max(ref_tok_list),
+                                        heads=self.kv_heads,
+                                        head_dim=self.head_dim,
+                                        mode="int8",
+                                        group_size=OMNIGEN2_GROUP_SIZE,
+                                        n_slots=max(8, 2 * k_refs + 2),
+                                        device=dev,
+                                        packed_int8=bool(packed_int8),
+                                    )
+                                if supply_mode == "resident" and not ctx.resident_gpu_bank and ctx.cross_bank is not None:
+                                    tr0 = time.perf_counter()
+                                    needed_keys = {
+                                        (src_call, l_i, rk)
+                                        for s in range(ctx.schedule.steps)
+                                        for b in range(ctx.schedule.branches)
+                                        for l_i in range(self.n_layers)
+                                        for rk, kind, src_call in ctx.schedule.cached_refs_for_call(s * ctx.schedule.branches + b, l_i)
+                                        if kind == "cross"
+                                    }
+                                    for ek in needed_keys:
+                                        if ek in ctx.cross_bank.entries:
+                                            vv = ctx.cross_bank.entries[ek]
+                                            ctx.resident_gpu_bank[ek] = (
+                                                vv.to(dev) if isinstance(vv, PreRopeInt8KV) else (vv[0].to(dev), vv[1].to(dev))
+                                            )
+                                    if dev.type == "cuda":
+                                        torch.cuda.synchronize(dev)
+                                    resident_preload_s += time.perf_counter() - tr0
+                    if capture_bank is not None and capture_stream is not None:
+                        capture_bank.finalize_stream(capture_stream)
+                th_nat = max(1, ctx.theoretical_native)
+                th_meth = max(1, ctx.theoretical_method)
+                h2d_bytes = ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else ctx.h2d_bytes
+                h2d_wait_s = ctx.h2d_sync_wait_s + (ctx.ring_buf.wait_event_s if ctx.ring_buf is not None else 0.0)
+                ring_stats = ctx.ring_buf.profile_stats() if ctx.ring_buf is not None else None
+            finally:
+                ctx.within_bank.clear()
+                ctx.resident_gpu_bank.clear()
             if capture_bank is not None:
                 capture_bank.group_sizes = [n_tok_gen] + list(ref_tok_list)
 

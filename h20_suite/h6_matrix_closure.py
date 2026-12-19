@@ -66,6 +66,7 @@ from .omnigen2_runtime import (
     OMNIGEN2_NUM_STEPS,
     OMNIGEN2_PROBE_LAYERS,
     OMNIGEN2_PROBE_STEP,
+    OMNIGEN2_WITHIN_ANCHOR_STEP,
     OmniGen2ZeroDriftFrontendCache,
     PerRefOmniGen2SCARuntime,
     build_omnigen2_schedule,
@@ -343,6 +344,36 @@ def _load_qwen_conservative_thresh(model: str, cfg: dict[str, Any], out_dir: Pat
     return max(0.03, round(float(tc_cal.get("safe_thresh", 0.16)) * 0.45, 4))
 
 
+def _ensure_full_baseline_cal(cal: dict[str, Any], model: str, n_layers: int) -> dict[str, Any]:
+    """Ensure ``toca`` and ``regione`` sections exist even when loaded from H1/built-in fallback calibration."""
+    out = dict(cal)
+    if "teacache" not in out or not isinstance(out["teacache"], dict):
+        out["teacache"] = {"coefficients": list(LINEAR_TEACACHE_COEFFS), "safe_thresh": 0.15}
+    if "toca" not in out or not isinstance(out["toca"], dict):
+        out["toca"] = {
+            "base": {"num_layers": int(n_layers), "fresh_threshold": (2 if model == "flux2" else 3)},
+            "safe_fresh_ratio": 0.35,
+            "fast_fresh_ratio": 0.15,
+        }
+    if "regione" not in out or not isinstance(out["regione"], dict):
+        if model == "flux2":
+            out["regione"] = {"partition_threshold": 0.8}
+        else:
+            out["regione"] = {
+                "safe_cfg": {
+                    "num_inference_steps": 28,
+                    "warmup_step": 6,
+                    "post_step": 2,
+                    "refresh_steps": [16],
+                    "partition_threshold": 0.9,
+                    "cache_threshold": 0.03,
+                    "erosion_dilation": True,
+                    "enable_avd": True,
+                }
+            }
+    return out
+
+
 def _load_omnigen2_cal(cfg: dict[str, Any], out_dir: Path, *, mode: str, n_layers: int) -> dict[str, Any]:
     search_dirs = [out_dir.parent.resolve()]
     if cfg.get("v2_run_dir"):
@@ -560,8 +591,8 @@ def _calibrate_omnigen2(
     lpips_m: OfflineLpipsMetric,
     dev: torch.device,
 ) -> dict[str, Any]:
-    warmup_omnigen2_runtime(rt, cases[0])
     n_steps = 10 if mode == "smoke" else OMNIGEN2_NUM_STEPS
+    warmup_omnigen2_runtime(rt, cases[0], num_inference_steps=n_steps)
     lay = _step_layout(n_steps, rt.n_layers)
 
     cross_samples: list[dict[str, Any]] = []
@@ -1561,10 +1592,11 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
             clean_cuda(dev)
 
         if run_r5:
-            val_cases = load_multiref_bundle("multiref_holdout12")["cases"]
-            r5_targets = [c for c in val_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
-                c for c in val_cases if c["id"] in ("dev_mo2", "dev_mc1")
+            dev6_cases = load_multiref_bundle("multiref_dev6")["cases"]
+            r5_targets = [c for c in dev6_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
+                c for c in dev6_cases if c["id"] in ("dev_mo2", "dev_mc1")
             ]
+            assert r5_targets, "Expected non-empty dev6 R=5 targets for Qwen"
             n_rounds = 3 if mode == "smoke" else 5
             for c in r5_targets:
                 imgs, hashes, _, _ = resize_case_images(c, resolution=512)
@@ -1711,13 +1743,15 @@ def _run_h6_flux2_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
     )
 
     val_cases = load_multiref_bundle("multiref_holdout12")["cases"]
+    dev6_cases = load_multiref_bundle("multiref_dev6")["cases"]
     f36_cases = load_multiref_bundle("multiref_final36")["cases"]
     v_cases = val_cases[:2] if mode == "smoke" else val_cases
     f_cases = f36_cases[:2] if mode == "smoke" else f36_cases
     n_p = 1 if mode == "smoke" else 2
-    r5_targets = [c for c in val_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
-        c for c in val_cases if c["id"] in ("dev_mo2", "dev_mc1", "dev_sco1")
+    r5_targets = [c for c in dev6_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
+        c for c in dev6_cases if c["id"] in ("dev_mo2", "dev_mc1", "dev_sco1")
     ]
+    assert r5_targets, "Expected non-empty dev6 R=5 targets for FLUX.2"
     n_rounds = 3 if mode == "smoke" else 5
 
     lpips_m = OfflineLpipsMetric(enabled=True)
@@ -1926,7 +1960,10 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
     with GpuLease(gpu_idx, out_dir) as lease:
         dev = torch.device(lease.torch_device)
         if model == "flux2":
+            pipe_f, load_info = load_flux2_pipeline(str(model_path), device=lease.torch_device)
+            n_f_layers = len(pipe_f.transformer.transformer_blocks) + len(pipe_f.transformer.single_transformer_blocks)
             cal, cal_src = _load_frozen_cal("flux2", cfg, out_dir)
+            cal = _ensure_full_baseline_cal(cal, "flux2", n_f_layers)
             cross_cfg = OnlineSelectorConfig.from_dict(cal["online_cross"])
             tc_coeffs = tuple(float(x) for x in cal["teacache"].get("coefficients", LINEAR_TEACACHE_COEFFS))
             tc_safe = float(cal["teacache"]["safe_thresh"])
@@ -1936,7 +1973,6 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
             toca_safe = ToCaConfig(num_steps=4, num_layers=toca_b["num_layers"], fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
             reg_pth = float(cal["regione"]["partition_threshold"])
 
-            pipe_f, load_info = load_flux2_pipeline(str(model_path), device=lease.torch_device)
             w_c = wf["cases"][0]
             warmup_flux2_pipeline(pipe_f, {"images": [{"image": r["variants"]["512"]["image"], "rgb_sha": r["variants"]["512"]["rgb_sha"]} for r in w_c["images"]], "p1_prompt": w_c["prompts"]["P1"]}, resolution=512)
 
@@ -1988,15 +2024,17 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                     sk0.clear()
                     clean_cuda(dev)
         elif model == "qwen":
+            pipe_q, load_info = load_qwen_pipeline(str(model_path), device=lease.torch_device)
+            n_q_layers = len(pipe_q.transformer.transformer_blocks)
             cal, cal_src = _load_frozen_cal("qwen", cfg, out_dir)
+            cal = _ensure_full_baseline_cal(cal, "qwen", n_q_layers)
             cross_cfg = OnlineSelectorConfig.from_dict(cal["online_cross"])
             tc_coeffs = tuple(float(x) for x in cal["teacache"].get("coefficients", LINEAR_TEACACHE_COEFFS))
             tc_safe = float(cal["teacache"]["safe_thresh"])
             dc_b = cal["cache_dit"]["base"]
             dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
-            pipe_q, load_info = load_qwen_pipeline(str(model_path), device=lease.torch_device)
             toca_b = cal["toca"]["base"]
-            toca_safe = ToCaConfig(num_steps=28, num_layers=len(pipe_q.transformer.transformer_blocks), fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+            toca_safe = ToCaConfig(num_steps=28, num_layers=n_q_layers, fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
             rs_d = cal["regione"]["safe_cfg"]
             reg_safe = RegionEConfig(num_inference_steps=28, warmup_step=rs_d["warmup_step"], post_step=rs_d["post_step"], refresh_steps=tuple(rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]), cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]), enable_avd=bool(rs_d["enable_avd"]))
 
@@ -2073,7 +2111,11 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
 
             w_c = wf["cases"][0]
             rt_w = PerRefOmniGen2SCARuntime(bundle, height=512, width=512)
-            warmup_omnigen2_runtime(rt_w, {"images": [{"image": r["variants"]["512"]["image"], "rgb_sha": r["variants"]["512"]["rgb_sha"]} for r in w_c["images"]], "p1_prompt": w_c["prompts"]["P1"]})
+            warmup_omnigen2_runtime(
+                rt_w,
+                {"images": [{"image": r["variants"]["512"]["image"], "rgb_sha": r["variants"]["512"]["rgb_sha"]} for r in w_c["images"]], "p1_prompt": w_c["prompts"]["P1"]},
+                num_inference_steps=n_steps,
+            )
             del rt_w
 
             for res in resolutions:
@@ -2422,13 +2464,16 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
             return payload
 
         cal = _load_omnigen2_cal(cfg, out_dir, mode=mode, n_layers=rt.n_layers)
+        n_o_steps = int(cal.get("steps", 10 if mode == "smoke" else OMNIGEN2_NUM_STEPS))
         if phase == "val":
             val_cases = load_multiref_bundle("multiref_holdout12")["cases"]
-            warmup_omnigen2_runtime(rt, val_cases[0])
+            dev6_cases = load_multiref_bundle("multiref_dev6")["cases"]
+            warmup_omnigen2_runtime(rt, val_cases[0], num_inference_steps=n_o_steps)
             eval_cases = val_cases[:2] if mode == "smoke" else val_cases
-            r5_targets = [c for c in val_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
-                c for c in val_cases if c["id"] in ("dev_mo2", "dev_mc1")
+            r5_targets = [c for c in dev6_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
+                c for c in dev6_cases if c["id"] in ("dev_mo2", "dev_mc1")
             ]
+            assert r5_targets, "Expected non-empty dev6 R=5 targets for OmniGen2"
             val_rows, val_sum = _omnigen2_eval_split(
                 rt, eval_cases, cal, split_label="Val12", n_prompts=(1 if mode == "smoke" else 2), lpips_m=lpips_m, clip_m=clip_m, dev=dev
             )
@@ -2449,7 +2494,7 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
             sl = cfg.get("case_slice") or [0, len(f36_all)]
             s0, s1 = int(sl[0]), int(sl[1])
             f_cases = f36_all[s0 : min(s1, s0 + 2)] if mode == "smoke" else f36_all[s0:s1]
-            warmup_omnigen2_runtime(rt, f_cases[0])
+            warmup_omnigen2_runtime(rt, f_cases[0], num_inference_steps=n_o_steps)
             f_rows, f_sum = _omnigen2_eval_split(
                 rt, f_cases, cal, split_label="Final36", n_prompts=(1 if mode == "smoke" else 2), lpips_m=lpips_m, clip_m=clip_m, dev=dev
             )

@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 set -u
 
-# Run the complete H20 v2/v2.1/v2.2/v2.3 matrix and always leave a summary
-# behind, including when one or more shards fail.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# Run the complete H20 v2/v2.1/v2.2/v2.3 matrix and always leave unified summaries behind.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
-# Keep the environment selection in sync with run_h20_planA.sh. H20 uses the
-# Oracle environment under /home/hongmin. Local machines can provide an
-# explicit override or fall back to python3 when that H20-only path is absent.
 if [[ -n "${PYTHON_BIN:-}" ]]; then
   :
 elif [[ -n "${MULTIH20_PYTHON:-}" ]]; then
@@ -34,10 +31,16 @@ export HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-1}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
 export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
+if [[ -d /data7/homie/.cache/torch && -z "${TORCH_HOME:-}" ]]; then
+  export TORCH_HOME=/data7/homie/.cache/torch
+fi
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+
 RESUME_DIR="${RESUME_DIR:-}"
 OUT_DIR=""
 MODE="formal"
+HAS_CUSTOM_SHARDS=0
 EXTRA_ARGS=()
 FORCE_ARGS=()
 
@@ -74,8 +77,7 @@ while (($#)); do
       done
       ;;
     --shards)
-      # Explicit shard lists are passed through unchanged. This is useful for
-      # smoke checks while the no-argument path remains the full 33-shard run.
+      HAS_CUSTOM_SHARDS=1
       EXTRA_ARGS+=("$1")
       shift
       while (($#)) && [[ "$1" != --* ]]; do
@@ -92,14 +94,35 @@ done
 
 if [[ -n "$RESUME_DIR" ]]; then
   RUN_DIR="$RESUME_DIR"
-  if ((${#FORCE_ARGS[@]} == 0)); then
-    FORCE_ARGS=(H2Q H4DF H4DQ)
+  if ((${#FORCE_ARGS[@]} == 0 && HAS_CUSTOM_SHARDS == 0)); then
+    # Only force completed legacy H4D shards if they still lack Combined-Online+CacheDiT rows.
+    mapfile -t AUTO_FORCE < <("$PYTHON_BIN" - "$RESUME_DIR" <<'PY'
+import json, pathlib, sys
+rd = pathlib.Path(sys.argv[1])
+for sid in ("H4DF", "H4DQ"):
+    p = rd / sid / "result.json"
+    if not p.is_file():
+        continue
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if obj.get("status") == "ok" and not any(r.get("arm") == "Combined-Online+CacheDiT" for r in (obj.get("rows") or [])):
+        print(sid)
+PY
+    )
+    if ((${#AUTO_FORCE[@]})); then
+      FORCE_ARGS=("${AUTO_FORCE[@]}")
+    fi
   fi
 else
   RUN_DIR="${OUT_DIR:-}"
 fi
 
-CMD=("$PYTHON_BIN" -m h20_suite.run_h20_v2 --mode "$MODE" --shards "${ALL_SHARDS[@]}")
+CMD=("$PYTHON_BIN" -u -m h20_suite.run_h20_v2 --mode "$MODE")
+if [[ "$HAS_CUSTOM_SHARDS" -eq 0 ]]; then
+  CMD+=(--shards "${ALL_SHARDS[@]}")
+fi
 if [[ -n "$RESUME_DIR" ]]; then
   CMD+=(--resume "$RESUME_DIR")
 elif [[ -n "$OUT_DIR" ]]; then
@@ -119,7 +142,14 @@ set -e
 if [[ -n "$RUN_DIR" ]]; then
   SUMMARY_DIR="$RUN_DIR"
 else
-  SUMMARY_DIR="$(find "${MULTIH20_RESULTS_ROOT:-$REPO_ROOT/results}" -maxdepth 1 -mindepth 1 -type d -name 'h20-v2-*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+  if [[ -n "${MULTIH20_RESULTS_ROOT:-}" ]]; then
+    SEARCH_ROOT="$MULTIH20_RESULTS_ROOT"
+  elif [[ -d /data7/homie/data/vllm-omni-multi-h20 && -w /data7/homie/data/vllm-omni-multi-h20 ]]; then
+    SEARCH_ROOT="/data7/homie/data/vllm-omni-multi-h20"
+  else
+    SEARCH_ROOT="$REPO_ROOT/results"
+  fi
+  SUMMARY_DIR="$(find "$SEARCH_ROOT" -maxdepth 1 -mindepth 1 -type d -name 'h20-v2-*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
 fi
 if [[ -n "$SUMMARY_DIR" && -d "$SUMMARY_DIR" ]]; then
   "$PYTHON_BIN" scripts/summarize_h20_v2.py "$SUMMARY_DIR"

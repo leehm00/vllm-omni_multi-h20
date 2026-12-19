@@ -171,7 +171,7 @@ def find_vlm_judge_model(override: str | Path | None = None) -> Path | None:
 
 
 def _first_existing_dataset_dir(candidates: list[str | Path | None]) -> Path | None:
-    exts = {".parquet", ".arrow", ".json", ".jsonl"}
+    exts = {".parquet", ".arrow", ".json", ".jsonl", ".tar", ".tgz", ".gz"}
     for item in candidates:
         if not item:
             continue
@@ -179,7 +179,7 @@ def _first_existing_dataset_dir(candidates: list[str | Path | None]) -> Path | N
         if not p.is_dir():
             continue
         has_data = False
-        for sub in (p, p / "data", p / "Benchmark", p / "dev", p / "test"):
+        for sub in (p, p / "data", p / "Benchmark", p / "Multiturn", p / "Parquet", p / "dev", p / "test"):
             if sub.is_dir():
                 for child in sub.iterdir():
                     if child.is_file() and child.suffix.lower() in exts:

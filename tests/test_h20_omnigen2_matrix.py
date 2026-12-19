@@ -1,174 +1,842 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for the OmniGen2 runtime and dense H20 matrix closure."""
+"""Real tests covering OmniGen2 Pre-RoPE SCA, H6 matrix closure, ImgEdit ingestion, runner CLI, and summarizer."""
 
 from __future__ import annotations
 
 import ast
-import importlib.util
-import json
+import builtins
 import inspect
+import json
+import os
+import subprocess
+import symtable
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
+import numpy as np
+from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
+from PIL import Image
 import pytest
 import torch
-from PIL import Image
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from h20_suite import fused_int8_rope
-from h20_suite.fused_int8_rope import encode_pre_rope_grouped_int8, freqs_cis_to_cos_sin, triton_int8_dequant_rope_k_and_v_scatter
+from h20_suite import h6_matrix_closure as h6_mod
+from h20_suite.env_paths import _first_existing_dataset_dir
+from h20_suite.flux2_runtime import (
+    Flux2PreRopeStepBank,
+    SCARefPlan,
+    _run_transformer_step,
+    install_sca_processors,
+)
+from h20_suite.fused_int8_rope import (
+    LastReaderSlotPool,
+    apply_rope_pytorch_ref,
+    encode_pre_rope_grouped_int8,
+    triton_int8_dequant_rope_k_and_v_scatter,
+)
+from h20_suite.naive_baselines import DBCacheConfig, DBCacheStats, RegionEConfig, ToCaConfig, run_flux2_online_plus_cachedit
+from h20_suite.omnigen2_runtime import (
+    OMNIGEN2_DEFAULT_NEG_PROMPT,
+    OMNIGEN2_GROUP_SIZE,
+    OMNIGEN2_PROBE_LAYERS,
+    OmniGen2Bundle,
+    OmniGen2ZeroDriftFrontendCache,
+    PerRefOmniGen2SCARuntime,
+    PreRopeOmniGen2KVBank,
+    build_omnigen2_schedule,
+    load_omnigen2_custom_modules,
+    run_omnigen2_cachedit,
+    run_omnigen2_naive_regione,
+    run_omnigen2_online_plus_cachedit,
+    run_omnigen2_teacache,
+    run_omnigen2_toca,
+)
+from h20_suite.online_selector import GpuOnlineDriftObserver, GpuSketchBank, OnlineSelectorConfig
 from h20_suite.public_datasets import load_imgedit_sessions
-from h20_suite.run_h20_v2 import ALL_V2_3_SHARDS, parse_args
-from scripts.summarize_h20_v2 import summarize_v2_run_directory
+from h20_suite.common import load_multiref_bundle
+from h20_suite.v2_helpers import warmup_omnigen2_runtime
+from scripts.summarize_h20_v2 import _normalise_arm, summarize_v2_run_directory
 
 
-def test_keyword_arguments_match_local_function_signatures() -> None:
-    """Catch direct local-call keyword drift, including the historical H2Q regression."""
-    for path in sorted((REPO_ROOT / "h20_suite").glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        signatures: dict[str, set[str] | None] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                names = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
-                signatures[node.name] = None if node.args.kwarg is not None else names
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-                continue
-            allowed = signatures.get(node.func.id)
-            if allowed is None:
-                continue
-            supplied = {kw.arg for kw in node.keywords if kw.arg is not None}
-            unknown = supplied - allowed
-            assert not unknown, f"{path.name}:{node.lineno} {node.func.id} got unknown kwargs {sorted(unknown)}"
+def _defined_module_names(py_path: Path) -> set[str]:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(stmt.name)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    names.add(tgt.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            names.add(stmt.target.id)
+    return names
 
 
-def test_fused_rope_omnigen2_gqa_geometry_and_offsets() -> None:
-    torch.manual_seed(7)
-    k = torch.randn((1, 11, 7, 120), dtype=torch.float32)
-    v = torch.randn_like(k)
-    pkt = encode_pre_rope_grouped_int8(k, v, layout="qwen", group_size=30)
-    freqs = torch.polar(torch.ones((1, 16, 60)), torch.randn((1, 16, 60)))
-    cos, sin = freqs_cis_to_cos_sin(freqs)
-    assert cos.shape == (16, 120)
-    out_k = torch.zeros((1, 17, 7, 120), dtype=torch.float32)
-    out_v = torch.zeros_like(out_k)
+def test_repo_symtable_lexical_scope_and_kwarg_audit() -> None:
+    builtin_names = set(dir(builtins)) | {
+        "__name__",
+        "__file__",
+        "__doc__",
+        "__package__",
+        "__spec__",
+        "__cached__",
+        "__loader__",
+        "__annotations__",
+    }
+    py_files = sorted((REPO_ROOT / "h20_suite").glob("*.py")) + sorted((REPO_ROOT / "scripts").glob("*.py"))
+    assert py_files
+    scope_issues: list[str] = []
+    import_issues: list[str] = []
+
+    for path in py_files:
+        src = path.read_text(encoding="utf-8")
+        top = symtable.symtable(src, str(path), "exec")
+
+        def _walk_st(st: symtable.SymbolTable, outer_bound: set[str]) -> None:
+            bound = set(outer_bound)
+            for sym in st.get_symbols():
+                if sym.is_assigned() or sym.is_parameter() or sym.is_imported() or sym.is_declared_global() or sym.is_nonlocal():
+                    bound.add(sym.get_name())
+            for sym in st.get_symbols():
+                if sym.is_referenced() and not (
+                    sym.is_assigned() or sym.is_parameter() or sym.is_imported() or sym.is_local() or sym.is_free()
+                ):
+                    name = sym.get_name()
+                    if name not in bound and name not in builtin_names:
+                        scope_issues.append(f"{path.name}:{st.get_name()}:{name}")
+            child_outer = bound if st.get_type() != "class" else outer_bound
+            for ch in st.get_children():
+                _walk_st(ch, child_outer)
+
+        _walk_st(top, set())
+
+        if path.parent.name == "h20_suite":
+            tree = ast.parse(src, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                    mod_file = path.parent / f"{node.module}.py"
+                    pkg_init = path.parent / node.module / "__init__.py"
+                    target = mod_file if mod_file.is_file() else (pkg_init if pkg_init.is_file() else None)
+                    if target is None:
+                        import_issues.append(f"{path.name}: missing relative module .{node.module}")
+                        continue
+                    exported = _defined_module_names(target)
+                    for alias in node.names:
+                        if alias.name != "*" and alias.name not in exported:
+                            import_issues.append(f"{path.name}:{node.lineno}: missing {alias.name} in .{node.module}")
+
+    assert scope_issues == []
+    assert import_issues == []
+
+    # Cross-module keyword contracts fixed from earlier bugs
+    assert "num_inference_steps" in inspect.signature(warmup_omnigen2_runtime).parameters
+    assert "num_inference_steps" in inspect.signature(run_omnigen2_online_plus_cachedit).parameters
+    assert "total_steps" in inspect.signature(_run_transformer_step).parameters
+    assert "dbcache_cfg" in inspect.signature(_run_transformer_step).parameters
+    assert "packed_int8" in inspect.signature(run_flux2_online_plus_cachedit).parameters
+
+
+def test_h6_step_layout_calibration_and_r5_targets(tmp_path: Path) -> None:
+    lay50 = h6_mod._step_layout(50, 32)
+    assert lay50["probe_step"] == 12
+    assert lay50["within_anchor_step"] == 24
+    assert lay50["reuse_start_cross"] == 25
+    assert lay50["late25_start"] == 37
+    assert lay50["probe_layers"] == OMNIGEN2_PROBE_LAYERS
+
+    lay10 = h6_mod._step_layout(10, 32)
+    assert 0 <= lay10["probe_step"] <= lay10["within_anchor_step"] < lay10["reuse_start_cross"] < lay10["late25_start"] < 10
+
+    f_cal = h6_mod._ensure_full_baseline_cal({}, "flux2", 25)
+    q_cal = h6_mod._ensure_full_baseline_cal({}, "qwen", 60)
+    for cal in (f_cal, q_cal):
+        assert {"teacache", "toca", "regione"}.issubset(cal.keys())
+        assert cal["toca"]["safe_fresh_ratio"] > 0
+
+    o_cal = h6_mod._load_omnigen2_cal({"model_type": "omnigen2"}, tmp_path / "H6O_scale", mode="formal", n_layers=32)
+    assert {"online_cross", "strong_within", "teacache", "cache_dit", "toca", "regione"}.issubset(o_cal.keys())
+    assert o_cal["steps"] == 50
+
+    dev6_ids = {c["id"] for c in load_multiref_bundle("multiref_dev6")["cases"]}
+    assert {"dev_mo2", "dev_mc1", "dev_sco1"}.issubset(dev6_ids)
+
+
+def test_fused_int8_rope_d120_gs30_parity() -> None:
+    torch.manual_seed(42)
+    b, h, m, d = 1, 7, 12, 120
+    k = torch.randn((b, m, h, d), dtype=torch.float32) * 0.8
+    v = torch.randn((b, m, h, d), dtype=torch.float32) * 0.8
+    # fused_int8_rope names the [B, S, H, D] layout "qwen" (OmniGen2 uses the same layout)
+    pack = encode_pre_rope_grouped_int8(k, v, layout="qwen", group_size=OMNIGEN2_GROUP_SIZE).pack_contiguous()
+    assert pack.is_packed is True
+    assert pack.group_size == 30
+
+    ang = torch.linspace(0.0, 1.4, m).unsqueeze(-1).repeat(1, d // 2)
+    cos = torch.cos(ang).repeat_interleave(2, dim=-1).contiguous()
+    sin = torch.sin(ang).repeat_interleave(2, dim=-1).contiguous()
+
+    k_out = torch.zeros((b, 20, h, d), dtype=torch.float32)
+    v_out = torch.zeros((b, 20, h, d), dtype=torch.float32)
     triton_int8_dequant_rope_k_and_v_scatter(
-        pkt.k_int8,
-        pkt.k_scale,
-        pkt.v_int8,
-        pkt.v_scale,
+        pack.k_int8,
+        pack.k_scale,
+        pack.v_int8,
+        pack.v_scale,
         cos,
         sin,
-        out_k,
-        out_v,
+        k_out,
+        v_out,
         layout="qwen",
-        group_size=30,
-        dst_offset=3,
-        rope_offset=2,
+        group_size=OMNIGEN2_GROUP_SIZE,
+        dst_offset=4,
         use_triton=False,
     )
-    assert torch.isfinite(out_k[:, 3:14]).all()
-    assert torch.isfinite(out_v[:, 3:14]).all()
-    if torch.cuda.is_available() and fused_int8_rope.triton_available():
-        dev = torch.device("cuda")
-        triton_int8_dequant_rope_k_and_v_scatter(
-            pkt.k_int8.cuda(), pkt.k_scale.cuda(), pkt.v_int8.cuda(), pkt.v_scale.cuda(),
-            cos.cuda(), sin.cuda(), out_k.cuda(), out_v.cuda(), layout="qwen", group_size=30,
-            dst_offset=3, rope_offset=2, use_triton=True,
-        )
+
+    # Exact FP32 unquantized reference after RoPE
+    k_ref_rot = apply_rope_pytorch_ref(k, cos, sin, layout="qwen")
+    k_slice = k_out[:, 4 : 4 + m, :, :]
+    v_slice = v_out[:, 4 : 4 + m, :, :]
+    k_cos = float(F.cosine_similarity(k_ref_rot.reshape(1, -1), k_slice.reshape(1, -1)).item())
+    v_cos = float(F.cosine_similarity(v.reshape(1, -1), v_slice.reshape(1, -1)).item())
+    assert float((k_ref_rot - k_slice).abs().max().item()) < 0.05
+    assert float((v - v_slice).abs().max().item()) < 0.05
+    assert k_cos > 0.999 and v_cos > 0.999
 
 
-def test_omnigen2_micro_class_and_frontend_cache_isolation() -> None:
-    source = Path("/mnt/sda1/models/OmniGen2/transformer/transformer_omnigen2.py")
-    if not source.is_file():
-        pytest.skip("OmniGen2 source model is not installed on this host")
-    spec = importlib.util.spec_from_file_location("tiny_omnigen2_transformer", source)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(mod)
-        model = mod.OmniGen2Transformer2DModel(
-            hidden_size=240, num_attention_heads=2, num_kv_heads=1,
-            axes_dim_rope=(40, 40, 40), num_layers=4, num_refiner_layers=1,
-            multiple_of=16, text_feat_dim=32, axes_lens=(32, 32, 32),
-        )
-    except Exception as exc:  # dependency versions differ between A40 and H20 environments
-        pytest.skip(f"tiny OmniGen2 class unavailable: {exc}")
-    assert len(model.layers) == 4
-    from h20_suite.omnigen2_runtime import OmniGen2ZeroDriftFrontendCache, build_omnigen2_schedule
+def test_omnigen2_tiny_real_transformer_all_arms_and_frontend_cache() -> None:
+    model_dir = Path("/mnt/sda1/models/OmniGen2")
+    if not (model_dir / "transformer" / "transformer_omnigen2.py").is_file():
+        pytest.skip("OmniGen2 custom transformer module not found")
 
-    cache = OmniGen2ZeroDriftFrontendCache()
-    cache._neg_embeds["negative-short"] = torch.zeros(1, 3, 32)
-    cache._vit_delegate._vit["positive"] = torch.ones(1, 2, 4)
-    assert "negative-short" not in cache.c2_vit
-    assert cache._neg_embeds["negative-short"].shape[1] != cache.c2_vit["positive"].shape[1]
-    sched = build_omnigen2_schedule("Cross-WholeBundle", 2, steps=10)
-    assert sched.steps == 10
-    assert sched.actions[5][0][0] == "cross"
+    torch.manual_seed(17)
+    tr_mod, sc_mod = load_omnigen2_custom_modules(model_dir)
+    # head_dim = 240 // 2 = 120, matching real OmniGen2 group_size=30 with GQA 2:1 (kv_heads=1)
+    tr = tr_mod.OmniGen2Transformer2DModel(
+        patch_size=2,
+        in_channels=16,
+        hidden_size=240,
+        num_layers=4,
+        num_refiner_layers=1,
+        num_attention_heads=2,
+        num_kv_heads=1,
+        multiple_of=64,
+        axes_dim_rope=(40, 40, 40),
+        axes_lens=(256, 256, 256),
+        text_feat_dim=64,
+        timestep_scale=1000.0,
+    ).to(dtype=torch.bfloat16)
+    tr.eval()
 
+    # The upstream OmniGen2 module routes RMSNorm to a Triton kernel whenever triton is installed, which cannot
+    # run on CPU tensors. Swap in an equivalent pure-PyTorch RMSNorm for this CPU unit test.
+    def _cpu_rms_forward(mod: nn.Module):
+        def _fwd(x: torch.Tensor, residual: torch.Tensor | None = None, prenorm: bool = False, residual_in_fp32: bool = False):
+            if residual is not None:
+                x = x + residual
+            xf = x.float()
+            w = mod.weight.float()
+            if getattr(mod, "zero_centered_weight", False):
+                w = w + 1.0
+            y = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(mod.eps)) * w).to(x.dtype)
+            return (y, x) if prenorm else y
 
-def test_flux2_combined_runtime_contract_exposes_dbcache_stats() -> None:
-    from h20_suite.flux2_runtime import _run_transformer_step
-    from h20_suite.naive_baselines import DBCacheConfig, run_flux2_online_plus_cachedit
+        return _fwd
 
-    sig = inspect.signature(_run_transformer_step)
-    assert {"dbcache_cfg", "dbcache_stats", "dbcache_force_steps"} <= set(sig.parameters)
-    assert "online_only_macs_speedup" in inspect.getsource(run_flux2_online_plus_cachedit)
-    cfg = DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=1, max_continuous_cached_steps=1, residual_diff_threshold=0.1)
-    assert cfg.max_continuous_cached_steps == 1
+    n_patched = 0
+    for sub in tr.modules():
+        if type(sub).__name__ == "RMSNorm" and hasattr(sub, "weight") and hasattr(sub, "eps"):
+            sub.forward = _cpu_rms_forward(sub)  # type: ignore[method-assign]
+            n_patched += 1
+    assert n_patched > 0
+    freqs_cis = tr_mod.OmniGen2RotaryPosEmbed.get_freqs_cis((40, 40, 40), (256, 256, 256), theta=10000)
+    scheduler = sc_mod.FlowMatchEulerDiscreteScheduler.from_pretrained(str(model_dir / "scheduler"), local_files_only=True)
 
+    class _StubVAE:
+        dtype = torch.bfloat16
+        config = SimpleNamespace(shift_factor=0.0, scaling_factor=0.5)
 
-def test_imgedit_loader_does_not_stop_after_singleturn(tmp_path: Path) -> None:
-    root = tmp_path / "ImgEdit"
-    (root / "Singleturn").mkdir(parents=True)
-    (root / "Multiturn").mkdir(parents=True)
-    image_path = root / "source.png"
-    Image.new("RGB", (8, 8), (20, 30, 40)).save(image_path)
-    (root / "Singleturn" / "one.json").write_text(json.dumps({"image": "../source.png", "prompt": "one"}), encoding="utf-8")
-    (root / "Multiturn" / "two.json").write_text(
-        json.dumps([{"id": "two", "image": "../source.png", "turns": [{"instruction": "one"}, {"instruction": "two"}]}]), encoding="utf-8"
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            z = F.avg_pool2d(x, kernel_size=8, stride=8).repeat(1, 6, 1, 1)[:, :16].to(torch.bfloat16)
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: z))
+
+        def decode(self, z: torch.Tensor, return_dict: bool = False) -> tuple[torch.Tensor]:
+            up = F.interpolate(z[:, :3].float(), scale_factor=8, mode="nearest").clamp(-1.0, 1.0)
+            return (up.to(torch.bfloat16),)
+
+    class _StubVisual(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(12, 64, bias=False)
+            self.calls = 0
+
+        def forward(
+            self,
+            pixel_values: torch.Tensor,
+            grid_thw: torch.Tensor | None = None,
+            return_dict: bool = True,
+            output_hidden_states: bool = False,
+        ):
+            self.calls += 1
+            feat = self.proj(pixel_values.float())
+            assert grid_thw is not None
+            counts = (grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).tolist()
+            chunks = torch.split(feat, [int(c) for c in counts], dim=0)
+            pooled = torch.cat([ch.mean(dim=0, keepdim=True) for ch in chunks], dim=0)
+            if not return_dict:
+                return (feat, pooled)
+            return BaseModelOutputWithPooling(last_hidden_state=feat, pooler_output=pooled)
+
+    class _StubMLLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visual = _StubVisual()
+            self.emb = nn.Embedding(512, 64)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            pixel_values: torch.Tensor | None = None,
+            image_grid_thw: torch.Tensor | None = None,
+            output_hidden_states: bool = True,
+            use_cache: bool = False,
+        ):
+            hs = self.emb(input_ids % 512)
+            if pixel_values is not None and image_grid_thw is not None:
+                vis_out = self.visual(pixel_values, grid_thw=image_grid_thw, return_dict=True)
+                hs = hs + 0.05 * vis_out.pooler_output.mean(dim=0, keepdim=True).unsqueeze(1)
+            return SimpleNamespace(hidden_states=(hs,))
+
+    class _Batch(dict):
+        def to(self, dev: Any) -> "_Batch":
+            return _Batch({k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self.items()})
+
+        def __getattr__(self, item: str) -> Any:
+            return self[item]
+
+    class _StubTokenizer:
+        def __call__(
+            self,
+            txt: str,
+            *,
+            padding: str = "longest",
+            max_length: int = 512,
+            truncation: bool = True,
+            return_tensors: str = "pt",
+        ) -> _Batch:
+            # Make negative prompt longer (16 toks) than short positive prompt ("a") to test max_pos_seq.
+            toks = [((ord(ch) % 200) + 1) for ch in txt[:max_length]] or [1]
+            if len(toks) < 6:
+                n_len = 4
+            elif "deformed" in txt:
+                n_len = 16
+            else:
+                n_len = min(max_length, max(6, len(txt) // 3))
+            ids = torch.tensor([[(toks[i % len(toks)]) for i in range(n_len)]], dtype=torch.long)
+            mask = torch.ones((1, n_len), dtype=torch.bool)
+            return _Batch({"input_ids": ids, "attention_mask": mask})
+
+    class _StubProcessor:
+        def __init__(self) -> None:
+            self.tokenizer = _StubTokenizer()
+
+        def apply_chat_template(self, msgs: list[dict[str, Any]], tokenize: bool = False, add_generation_prompt: bool = False) -> str:
+            text_parts = [
+                str(c.get("text", ""))
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for c in m["content"]
+                if c.get("type") == "text"
+            ]
+            return "".join(text_parts)
+
+        def __call__(
+            self,
+            *,
+            text: list[str],
+            images: list[Image.Image] | None = None,
+            padding: bool = True,
+            return_tensors: str = "pt",
+        ) -> _Batch:
+            raw_txt = text[0]
+            # Short prompt trigger -> pos_len=4 < neg_len=16; longer prompt -> pos_len=24 > neg_len=16
+            n_len = 4 if raw_txt.strip() == "a" else 24
+            ids = torch.tensor([[((ord(raw_txt[i % max(1, len(raw_txt))]) % 200) + 1) for i in range(n_len)]], dtype=torch.long)
+            mask = torch.ones((1, n_len), dtype=torch.bool)
+            out: dict[str, Any] = {"input_ids": ids, "attention_mask": mask}
+            if images:
+                # 4 tokens per image (grid 1x2x2) -> 1 pooled token per image
+                pv = torch.stack(
+                    [torch.full((4, 12), float((idx + 1) * 0.1 + np.asarray(im).mean() / 255.0)) for idx, im in enumerate(images)],
+                    dim=0,
+                ).reshape(-1, 12)
+                grid = torch.tensor([[1, 2, 2] for _ in images], dtype=torch.long)
+                out["pixel_values"] = pv
+                out["image_grid_thw"] = grid
+            return _Batch(out)
+
+    bundle = OmniGen2Bundle(
+        transformer=tr,
+        vae=_StubVAE(),
+        mllm=_StubMLLM(),
+        processor=_StubProcessor(),
+        scheduler=scheduler,
+        freqs_cis=freqs_cis,
+        device=torch.device("cpu"),
+        transformer_mod=tr_mod,
     )
-    sessions = load_imgedit_sessions(root, max_sessions=10)
-    assert any(len(s.turns) >= 2 for s in sessions)
+    rt = PerRefOmniGen2SCARuntime(bundle, height=64, width=64, text_guidance_scale=3.0, image_guidance_scale=1.5)
+    img0 = Image.new("RGB", (64, 64), (210, 40, 40))
+    img1 = Image.new("RGB", (64, 64), (40, 210, 90))
+    imgs = [img0, img1]
+    hashes = ["h_ref0", "h_ref1"]
+    long_prompt = "Place the red cube cleanly beside the green cylinder in bright light"
+
+    orig_fwd = tr.forward
+    orig_blk_fwds = [blk.forward for blk in tr.layers]
+
+    # 1. Native vs Capture + Sketch Bank
+    n_steps = 6
+    im_nat, _, st_nat = rt.generate(
+        imgs, long_prompt, image_hashes=hashes, schedule=build_omnigen2_schedule("Native", 2, steps=n_steps),
+        num_inference_steps=n_steps, seed=3, uninstrumented=True,
+    )
+    cap_calls = tuple(c for s in range(3, n_steps) for b in range(2) for c in (s * 2 + b,))
+    im_cap, bank0, st_cap = rt.generate(
+        imgs, long_prompt, image_hashes=hashes, schedule=build_omnigen2_schedule("Native", 2, steps=n_steps),
+        num_inference_steps=n_steps, capture_cross_calls=cap_calls, capture_dtype="int8",
+        packed_int8=True, capture_sketch_step=1, capture_sketch_layers=(0, 2), seed=3,
+    )
+    assert im_nat is not None and im_cap is not None and bank0 is not None
+    assert int(np.max(np.abs(np.asarray(im_nat, dtype=np.int16) - np.asarray(im_cap, dtype=np.int16)))) <= 1
+    assert len(bank0.entries) > 0
+    assert st_cap["sketch_bank"] is not None
+    assert rt._active_ctx is None
+
+    # 2. Cross-WholeBundle with pos_len > neg_len AND ultra-short pos_len < neg_len (async_h2d_int8 + resident)
+    sched_cross = build_omnigen2_schedule("Cross-WholeBundle", 2, steps=n_steps)
+    for prompt_variant, mode_sup in ((long_prompt, "async_h2d_int8"), ("a", "resident"), ("a", "async_h2d_int8")):
+        im_cr, _, st_cr = rt.generate(
+            imgs, prompt_variant, image_hashes=hashes, schedule=sched_cross,
+            num_inference_steps=n_steps, supply_mode=mode_sup, cross_bank=bank0, packed_int8=True, seed=3,
+        )
+        assert im_cr is not None
+        assert st_cr["theoretical_macs_speedup"] > 1.0
+        assert rt._active_ctx is None
+
+    # 3. Strong-Within-PerRef
+    im_w, _, st_w = rt.generate(
+        imgs, long_prompt, image_hashes=hashes, schedule=build_omnigen2_schedule("Within-Late50", 2, steps=n_steps),
+        num_inference_steps=n_steps, seed=3,
+    )
+    assert im_w is not None and st_w["theoretical_macs_speedup"] > 1.0
+
+    # 4. Online-PerRef-FullSystem + OmniGen2ZeroDriftFrontendCache (C1 + C2 + _neg_embeds isolation)
+    cross_cfg = OnlineSelectorConfig(
+        model="omnigen2", mode="cross", probe_step=1, probe_layers=(0, 2),
+        tau_reuse=10.0, tau_fallback=100.0, always_keep_top1_fresh_if_hetero=None,
+        reuse_start_cross=3, within_anchor_step=2,
+    )
+    fe = OmniGen2ZeroDriftFrontendCache()
+    vis_calls_before = bundle.mllm.visual.calls
+    obs1 = GpuOnlineDriftObserver(cfg=cross_cfg, sketch_banks=[st_cap["sketch_bank"]], n_refs=2, device=torch.device("cpu"))
+    im_on1, _, st_on1 = rt.generate(
+        imgs, long_prompt, image_hashes=hashes, schedule=build_omnigen2_schedule("Native", 2, steps=n_steps),
+        num_inference_steps=n_steps, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, populate_frontend_cache=True,
+        online_observer=obs1, seed=3,
+    )
+    assert st_on1["online_decision"] is not None
+    assert fe.c1_misses == 2 and bundle.mllm.visual.calls > vis_calls_before
+    vis_calls_after_cold = bundle.mllm.visual.calls
+    assert OMNIGEN2_DEFAULT_NEG_PROMPT in fe._neg_embeds
+
+    obs2 = GpuOnlineDriftObserver(cfg=cross_cfg, sketch_banks=[st_cap["sketch_bank"]], n_refs=2, device=torch.device("cpu"))
+    im_on2, _, _ = rt.generate(
+        imgs, long_prompt, image_hashes=hashes, schedule=build_omnigen2_schedule("Native", 2, steps=n_steps),
+        num_inference_steps=n_steps, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, online_observer=obs2, seed=3,
+    )
+    assert fe.c1_hits == 2
+    assert fe._vit_delegate.vit_hits == 2
+    assert bundle.mllm.visual.calls == vis_calls_after_cold  # ViT fully skipped on the warm call
+    assert np.array_equal(np.asarray(im_on1), np.asarray(im_on2))
+
+    # Different negative prompt must NOT read cached default _neg_embeds
+    obs3 = GpuOnlineDriftObserver(cfg=cross_cfg, sketch_banks=[st_cap["sketch_bank"]], n_refs=2, device=torch.device("cpu"))
+    alt_neg = "custom alternative negative prompt"
+    rt.generate(
+        imgs, long_prompt, image_hashes=hashes, negative_prompt=alt_neg,
+        schedule=build_omnigen2_schedule("Native", 2, steps=n_steps),
+        num_inference_steps=n_steps, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, online_observer=obs3, seed=3,
+    )
+    assert alt_neg in fe._neg_embeds
+    assert not torch.equal(fe._neg_embeds[OMNIGEN2_DEFAULT_NEG_PROMPT], fe._neg_embeds[alt_neg])
+
+    # 5. Combined-Online+CacheDiT & all naive external baselines
+    dc_cfg = DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=1, max_continuous_cached_steps=2, residual_diff_threshold=0.5)
+    im_cb, st_cb = run_omnigen2_online_plus_cachedit(
+        rt, images=imgs, image_hashes=hashes, prompt=long_prompt, seed=3, cross_bank=bank0,
+        sketch_banks=[st_cap["sketch_bank"]], cross_cfg=cross_cfg, dbcache_cfg=dc_cfg,
+        frontend_cache=fe, num_inference_steps=n_steps,
+    )
+    assert im_cb is not None and "cachedit_stats" in st_cb and rt._dbcache_ctrl is None
+
+    im_tc, _ = run_omnigen2_teacache(
+        rt, images=imgs, image_hashes=hashes, prompt=long_prompt, seed=3,
+        rel_l1_thresh=0.1, coefficients=(1.0, 0.0), num_inference_steps=n_steps,
+    )
+    im_cd, _ = run_omnigen2_cachedit(
+        rt, images=imgs, image_hashes=hashes, prompt=long_prompt, seed=3, cfg_spec=dc_cfg, num_inference_steps=n_steps,
+    )
+    im_to, _ = run_omnigen2_toca(
+        rt, images=imgs, image_hashes=hashes, prompt=long_prompt, seed=3,
+        cfg_spec=ToCaConfig(num_steps=n_steps, num_layers=len(tr.layers), fresh_ratio=0.5, fresh_threshold=2),
+        num_inference_steps=n_steps,
+    )
+    im_re, st_re = run_omnigen2_naive_regione(
+        rt, images=imgs, image_hashes=hashes, prompt=long_prompt, seed=3,
+        cfg_spec=RegionEConfig(
+            num_inference_steps=n_steps, warmup_step=2, post_step=1, refresh_steps=(4,),
+            partition_threshold=0.8, cache_threshold=1.0, erosion_dilation=True, enable_avd=True,
+        ),
+    )
+    assert all(im is not None for im in (im_tc, im_cd, im_to, im_re))
+    assert st_re["regione_stats"]["avd_reuse_steps"] <= 2
+    assert tr.forward == orig_fwd
+    assert [blk.forward for blk in tr.layers] == orig_blk_fwds
 
 
-def test_h20_v2_cli_has_h6_options_and_force_shards() -> None:
-    args = parse_args(["--dry-run", "--shards", *ALL_V2_3_SHARDS, "--omnigen2-model", "/tmp/OmniGen2", "--skip-omnigen2", "--force-shards", "H4DF", "H2Q"])
-    assert args.omnigen2_model == "/tmp/OmniGen2"
-    assert args.skip_omnigen2 is True
-    assert args.force_shards == ["H4DF", "H2Q"]
-    assert set(ALL_V2_3_SHARDS) <= set(args.shards)
+def test_flux2_run_transformer_step_dbcache_and_active_sig_reset() -> None:
+    torch.manual_seed(9)
+    mf = Flux2Transformer2DModel(
+        patch_size=1,
+        in_channels=16,
+        out_channels=16,
+        num_layers=2,
+        num_single_layers=2,
+        attention_head_dim=16,
+        num_attention_heads=2,
+        joint_attention_dim=32,
+        timestep_guidance_channels=16,
+        mlp_ratio=2.0,
+        axes_dims_rope=(4, 4, 4, 4),
+        guidance_embeds=False,
+    )
+    mf.eval()
+    dual_p, single_p, orig_d, orig_s = install_sca_processors(mf)
+    try:
+        noisy = torch.randn((1, 4, 16))
+        lat_ids = torch.zeros((1, 4, 4), dtype=torch.long)
+        lat_ids[0, :, 1] = torch.tensor([0, 0, 1, 1])
+        lat_ids[0, :, 2] = torch.tensor([0, 1, 0, 1])
+        r0 = torch.randn((1, 4, 16))
+        r1 = torch.randn((1, 4, 16))
+        r0_ids = lat_ids.clone()
+        r0_ids[0, :, 0] = 10
+        r1_ids = lat_ids.clone()
+        r1_ids[0, :, 0] = 20
+        txt = torch.randn((1, 5, 32))
+        txt_ids = torch.zeros((1, 5, 4), dtype=torch.long)
+
+        with torch.no_grad():
+            rot_nat = {0: mf.pos_embed(r0_ids[0]), 1: mf.pos_embed(r1_ids[0])}
+            rot_f32 = {k: (v[0].float().contiguous(), v[1].float().contiguous()) for k, v in rot_nat.items()}
+            bank = Flux2PreRopeStepBank(payload_dtype="bf16", pin_memory=False)
+            # txt(5) + noisy(4) + ref0(4) + ref1(4) = 17 joint tokens; leave headroom
+            pool = LastReaderSlotPool((1, 32, 2, 16), n_slots=2, dtype=torch.float32, device="cpu")
+            db_cfg = DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=1, max_continuous_cached_steps=2, residual_diff_threshold=10.0)
+            db_stats = DBCacheStats(model="flux2-klein-4b", config=db_cfg, total_blocks=4)
+
+            # Step 0: both refs fresh/captured -> active_sig = ((0, 1), ())
+            plans_0 = {0: SCARefPlan(ref_idx=0), 1: SCARefPlan(ref_idx=1)}
+            out0, _ = _run_transformer_step(
+                mf, noisy_latents=noisy, latent_ids=lat_ids, ref_latents_list=[r0, r1], ref_ids_list=[r0_ids, r1_ids],
+                ref_rotary_native=rot_nat, ref_rotary_f32=rot_f32, prompt_embeds=txt, text_ids=txt_ids,
+                timestep=torch.tensor([1.0]), step_idx=0, plans=plans_0, cross_bank=None, within_kv_by_ref={},
+                capture_refs={0, 1}, within_capture_refs=set(), capture_bank=bank, capture_stream=None,
+                supply_mode="native", resident_gpu_bank={}, ring_buf=None, slot_pool=pool, use_triton=False,
+                    dual_procs=dual_p, single_procs=single_p, dbcache_cfg=db_cfg, dbcache_stats=db_stats, total_steps=4,
+            )
+            assert db_stats.branches["default"].last_active_sig == ((0, 1), ())
+
+            # Step 1: ref 0 switches to cross reuse -> active_sig changes to ((1,), ()) and must reset cache
+            plans_1 = {0: SCARefPlan(ref_idx=0, reuse_steps=(1, 2), anchor_step=0, source_round=0), 1: SCARefPlan(ref_idx=1)}
+            out1, _ = _run_transformer_step(
+                mf, noisy_latents=noisy, latent_ids=lat_ids, ref_latents_list=[r0, r1], ref_ids_list=[r0_ids, r1_ids],
+                ref_rotary_native=rot_nat, ref_rotary_f32=rot_f32, prompt_embeds=txt, text_ids=txt_ids,
+                timestep=torch.tensor([0.6]), step_idx=1, plans=plans_1, cross_bank=bank, within_kv_by_ref={},
+                capture_refs=set(), within_capture_refs=set(), capture_bank=None, capture_stream=None,
+                supply_mode="resident", resident_gpu_bank=dict(bank.entries), ring_buf=None, slot_pool=pool, use_triton=False,
+                    dual_procs=dual_p, single_procs=single_p, dbcache_cfg=db_cfg, dbcache_stats=db_stats, total_steps=4,
+            )
+            assert db_stats.branches["default"].last_active_sig == ((1,), ())
+            assert db_stats.branches["default"].continuous_cached == 0
+
+            # Step 2: same active_sig ((1,), ()) and high threshold -> DBCache skips middle/tail blocks cleanly
+            out2, _ = _run_transformer_step(
+                mf, noisy_latents=noisy, latent_ids=lat_ids, ref_latents_list=[r0, r1], ref_ids_list=[r0_ids, r1_ids],
+                ref_rotary_native=rot_nat, ref_rotary_f32=rot_f32, prompt_embeds=txt, text_ids=txt_ids,
+                timestep=torch.tensor([0.2]), step_idx=2, plans=plans_1, cross_bank=bank, within_kv_by_ref={},
+                capture_refs=set(), within_capture_refs=set(), capture_bank=None, capture_stream=None,
+                supply_mode="resident", resident_gpu_bank=dict(bank.entries), ring_buf=None, slot_pool=pool, use_triton=False,
+                    dual_procs=dual_p, single_procs=single_p, dbcache_cfg=db_cfg, dbcache_stats=db_stats, total_steps=4,
+            )
+            assert out0.shape == out1.shape == out2.shape == (1, 4, 16)
+            assert torch.isfinite(out2).all()
+            assert db_stats.skipped_calls >= 1
+    finally:
+        for b, p in zip(mf.transformer_blocks, orig_d):
+            b.attn.processor = p
+        for b, p in zip(mf.single_transformer_blocks, orig_s):
+            b.attn.processor = p
 
 
-def test_summarizer_writes_dense_matrix_and_aligns_final36(tmp_path: Path) -> None:
-    run = tmp_path / "run"
-    run.mkdir()
-    (run / "RUN_PLAN_V2.json").write_text(json.dumps({"host": "test", "mode": "formal"}), encoding="utf-8")
+def test_load_imgedit_sessions_singleturn_multiturn_and_flat_columns(tmp_path: Path) -> None:
+    ds_root = tmp_path / "ImgEdit"
+    mt_dir = ds_root / "Multiturn"
+    st_dir = ds_root / "Singleturn"
+    mt_dir.mkdir(parents=True)
+    st_dir.mkdir(parents=True)
 
-    def write(sid: str, payload: dict) -> None:
-        d = run / sid
-        d.mkdir()
-        (d / "result.json").write_text(json.dumps({"status": "ok", "shard": sid, "mode": "formal", "finished_at": "now", "rows": [], **payload}), encoding="utf-8")
-        (d / "SUMMARY.md").write_text("ok\n", encoding="utf-8")
+    img_a = mt_dir / "src_a.png"
+    img_b = st_dir / "src_b.png"
+    Image.new("RGB", (64, 64), (180, 60, 40)).save(img_a)
+    Image.new("RGB", (64, 64), (40, 120, 200)).save(img_b)
 
-    def dense_rows(prefix: str, n: int = 3) -> list[dict]:
-        rows = []
-        for i in range(n):
-            for round_idx in (1, 2, 3):
-                rows.append({"eval_id": f"{prefix}{i}_r{round_idx}", "case_id": f"{prefix}{i}", "round_idx": round_idx, "arm": "Native", "psnr": 999.0, "mse": 0.0, "lpips": 0.0, "e2e_speedup": 1.0, "mac_speedup": 1.0})
-        return rows
+    # Nested multi-turn JSONL + flat numbered multi-turn row (ori_img + prompt_1/prompt_2)
+    mt_rows = [
+        {
+            "id": "nested_1",
+            "ori_img": "src_a.png",
+            "category": "object",
+            "turns": [
+                {"turn_index": 1, "instruction": "Add a silver spoon"},
+                {"turn_index": 2, "instruction": "Change lighting to warm sunset"},
+            ],
+        },
+        {
+            "id": "flat_2",
+            "ori_img": "src_a.png",
+            "category": "style",
+            "prompt_1": "Turn the cup ceramic",
+            "prompt_2": "Place it on dark oak wood",
+        },
+    ]
+    (mt_dir / "multiturn.jsonl").write_text("\n".join(json.dumps(r) for r in mt_rows) + "\n", encoding="utf-8")
 
-    write("H3FQ_a", {"rows": dense_rows("qa")})
-    write("H3FQ_b", {"rows": dense_rows("qb")})
-    write("H3FF", {"rows": dense_rows("f")})
-    out = summarize_v2_run_directory(run)
-    assert out["main_matrix_md"].is_file()
-    assert out["main_matrix_tex"].is_file()
+    st_rows = [
+        {"id": "st_1", "image": "src_b.png", "prompt": "Add clouds in sky", "category": "env"},
+        {"id": "st_2", "image": "src_b.png", "prompt": "Make contrast higher", "category": "env"},
+    ]
+    (st_dir / "singleturn.jsonl").write_text("\n".join(json.dumps(r) for r in st_rows) + "\n", encoding="utf-8")
+
+    found = _first_existing_dataset_dir([ds_root])
+    assert found == ds_root
+
+    # With Multiturn/ present, nested + flat numbered rows are ingested as native_multiturn sessions.
+    sessions = load_imgedit_sessions(ds_root, max_sessions=10)
+    assert len(sessions) == 2
+    ids = {s.case_id for s in sessions}
+    assert "ie_nested_1" in ids
+    assert "ie_flat_2" in ids
+    flat_sess = next(s for s in sessions if s.case_id == "ie_flat_2")
+    assert [t["instruction"] for t in flat_sess.turns] == ["Turn the cup ceramic", "Place it on dark oak wood"]
+
+    # Without Multiturn/, Singleturn/ groups multiple instructions for the same source image into a multi-round session.
+    st_only_root = tmp_path / "ImgEditSingleOnly"
+    st_only_sub = st_only_root / "Singleturn"
+    st_only_sub.mkdir(parents=True)
+    Image.new("RGB", (64, 64), (40, 120, 200)).save(st_only_sub / "src_b.png")
+    (st_only_sub / "singleturn.jsonl").write_text("\n".join(json.dumps(r) for r in st_rows) + "\n", encoding="utf-8")
+    grp_sessions = load_imgedit_sessions(st_only_root, max_sessions=10)
+    assert len(grp_sessions) == 1
+    assert grp_sessions[0].session_type == "grouped_multiround"
+    assert [t["instruction"] for t in grp_sessions[0].turns] == ["Add clouds in sky", "Make contrast higher"]
+
+
+def test_run_h20_matrix_closure_sh_cli_and_idempotent_resume(tmp_path: Path) -> None:
+    script = REPO_ROOT / "scripts" / "run_h20_matrix_closure.sh"
+    bn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert bn.returncode == 0, bn.stderr
+
+    log_file = tmp_path / "invocations.log"
+    fake_py = tmp_path / "fake_python.sh"
+    fake_py.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [[ "${{1:-}}" == "-" ]]; then exec "{sys.executable}" "$@"; fi\n'
+        f'echo "$*" >> "{log_file}"\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_py, 0o755)
+
+    def _run_sh(*args: str) -> list[str]:
+        log_file.unlink(missing_ok=True)
+        res = subprocess.run(
+            ["bash", str(script), *args],
+            env={**os.environ, "PYTHON_BIN": str(fake_py)},
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        return log_file.read_text(encoding="utf-8").splitlines()
+
+    # 1. Custom --shards must appear only once
+    lines = _run_sh("--mode", "smoke", "--out-dir", str(tmp_path / "run_a"), "--shards", "H6O_cal", "H6O_val")
+    v2_cmd = lines[0].split()
+    assert v2_cmd.count("--shards") == 1
+    assert "H6O_cal" in v2_cmd and "H6O_val" in v2_cmd
+
+    # 2. Resume legacy H4DF missing Combined-Online+CacheDiT -> inject --force-shards H4DF once
+    res_dir = tmp_path / "resume_dir"
+    (res_dir / "H4DF").mkdir(parents=True)
+    (res_dir / "H4DF" / "result.json").write_text(
+        json.dumps({"status": "ok", "rows": [{"arm": "Native"}, {"arm": "TeaCache-Safe"}]}),
+        encoding="utf-8",
+    )
+    lines2 = _run_sh("--mode", "formal", "--resume", str(res_dir))
+    v2_cmd2 = lines2[0].split()
+    assert "--force-shards" in v2_cmd2
+    assert "H4DF" in v2_cmd2[v2_cmd2.index("--force-shards") + 1 :]
+
+    # 3. Resume with --shards H6O_cal MUST NOT auto-inject --force-shards H4DF
+    lines3 = _run_sh("--mode", "formal", "--resume", str(res_dir), "--shards", "H6O_cal")
+    assert "--force-shards" not in lines3[0].split()
+
+    # 4. Once H4DF already includes Combined-Online+CacheDiT -> idempotent (no --force-shards)
+    (res_dir / "H4DF" / "result.json").write_text(
+        json.dumps({"status": "ok", "rows": [{"arm": "Native"}, {"arm": "Combined-Online+CacheDiT"}]}),
+        encoding="utf-8",
+    )
+    lines4 = _run_sh("--mode", "formal", "--resume", str(res_dir))
+    assert "--force-shards" not in lines4[0].split()
+
+
+def test_summarize_h20_v2_main_matrix_dedup_exact_tables_and_latex(tmp_path: Path) -> None:
+    assert _normalise_arm("Cross-Fixed-Safe") == "Cross-Fixed-Safe"
+    assert _normalise_arm("Online-PerRef") == "Online-PerRef-FullSystem"
+    assert _normalise_arm("Online-PerRef-AsyncPackedINT8") == "Online-PerRef-FullSystem"
+
+    def _dump(shard_id: str, payload: dict[str, Any]) -> None:
+        sd = tmp_path / shard_id
+        sd.mkdir(parents=True, exist_ok=True)
+        (sd / "result.json").write_text(json.dumps({"shard": shard_id, "status": "ok", **payload}), encoding="utf-8")
+
+    # Overlapping Final36 rows across H3FQ_a, H4BQ_f36_a, H6Q_f36_ortho_a
+    eids = ["c1_r1", "c1_r2"]
+    _dump("H3FQ_a", {"rows": [
+        {"eval_id": eids[0], "case_id": "c1", "round_idx": 1, "arm": "Native", "psnr": 999.0, "mse": 0.0, "exact_match": True, "lpips": 0.0, "e2e_speedup": 1.0, "mac_speedup": 1.0},
+        {"eval_id": eids[1], "case_id": "c1", "round_idx": 2, "arm": "Native", "psnr": 999.0, "mse": 0.0, "exact_match": True, "lpips": 0.0, "e2e_speedup": 1.0, "mac_speedup": 1.0},
+        {"eval_id": eids[0], "case_id": "c1", "round_idx": 1, "arm": "Online-PerRef-AsyncPackedINT8", "psnr": 31.0, "mse": 0.00079, "exact_match": False, "lpips": 0.025, "e2e_speedup": 1.21, "mac_speedup": 1.32},
+    ]})
+    _dump("H4BQ_f36_a", {"rows": [
+        {"eval_id": eids[0], "case_id": "c1", "category": "multi_object", "round_idx": 1, "arm": "Native", "psnr": 999.0, "mse": 0.0, "exact_match": True, "lpips": 0.0, "denoise_s": 0.9, "total_request_s": 1.0, "e2e_speedup": 1.0, "mac_speedup": 1.0},
+        {"eval_id": eids[1], "case_id": "c1", "category": "multi_object", "round_idx": 2, "arm": "Native", "psnr": 999.0, "mse": 0.0, "exact_match": True, "lpips": 0.0, "denoise_s": 0.9, "total_request_s": 1.0, "e2e_speedup": 1.0, "mac_speedup": 1.0},
+        {"eval_id": eids[0], "case_id": "c1", "category": "multi_object", "round_idx": 1, "arm": "Online-PerRef-FullSystem", "psnr": 31.5, "mse": 0.00071, "exact_match": False, "lpips": 0.022, "denoise_s": 0.7, "total_request_s": 0.8, "e2e_speedup": 1.25, "mac_speedup": 1.34},
+    ]})
+    _dump("H6Q_f36_ortho_a", {
+        "rows": [
+            {"eval_id": eids[0], "case_id": "c1", "round_idx": 1, "arm": "Combined-Online+CacheDiT", "psnr": 30.2, "mse": 0.00095, "exact_match": False, "lpips": 0.031, "e2e_speedup": 1.55, "mac_speedup": 1.65},
+            {"eval_id": eids[0], "case_id": "c1", "round_idx": 1, "arm": "Cross-Fixed-Safe", "psnr": 28.0, "mse": 0.00158, "exact_match": False, "lpips": 0.055, "e2e_speedup": 1.15, "mac_speedup": 1.18},
+        ],
+        "r5_sessions": [
+            {"model": "qwen-2509", "case_id": "dev_mo2", "k_refs": 2, "rounds": 5, "arm": "Native", "cum_total_s": 140.0, "amortized_speedup": 1.0, "break_even_round": None, "mean_lpips": 0.0, "worst_lpips": 0.0, "fallback_rate": 0.0},
+            {"model": "qwen-2509", "case_id": "dev_mo2", "k_refs": 2, "rounds": 5, "arm": "Combined-Online+CacheDiT", "cum_total_s": 88.0, "amortized_speedup": 1.59, "break_even_round": 1, "mean_lpips": 0.028, "worst_lpips": 0.041, "fallback_rate": 0.0},
+        ],
+    })
+    _dump("H4BQ_val", {
+        "val12": {"rows": [], "arm_summary": []},
+        "r5_sessions": [
+            {"model": "qwen-2509", "case_id": "dev_mo2", "k_refs": 2, "rounds": 5, "arm": "Native", "cum_total_s": 140.0, "amortized_speedup": 1.0, "break_even_round": None, "mean_lpips": 0.0, "worst_lpips": 0.0, "fallback_rate": 0.0},
+        ],
+    })
+
+    # H4DF public multi-turn rows (MagicBrush + ImgEdit, both protocols, H4D-style mses/exact_flags + RegionE-4Step-NoAVD)
+    _dump("H4DF", {"rows": [
+        {"model": "flux2-klein-4b", "dataset": "MagicBrush", "case_id": "mb1", "protocol": "Chained-Anchored-MultiTurn", "arm": "Native", "mse_psnr": None, "finite_psnr": None, "exact_match_rate": 1.0, "mses": [0.0, 0.0], "exact_flags": [True, True], "mean_lpips": 0.0, "amortized_speedup": 1.0, "cum_total_s": 2.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0},
+        {"model": "flux2-klein-4b", "dataset": "MagicBrush", "case_id": "mb1", "protocol": "Chained-Anchored-MultiTurn", "arm": "RegionE-4Step-NoAVD", "mse_psnr": 21.5, "finite_psnr": 21.5, "exact_match_rate": 0.0, "mses": [0.007, 0.007], "exact_flags": [False, False], "mean_lpips": 0.11, "amortized_speedup": 1.32, "cum_total_s": 1.5, "fallback_rate": 0.0, "c1_hit_rate": 0.0},
+        {"model": "flux2-klein-4b", "dataset": "ImgEdit", "case_id": "ie1", "protocol": "FixedOrig-MultiRound", "arm": "RegionE-4Step-NoAVD", "mse_psnr": 25.0, "finite_psnr": 25.0, "exact_match_rate": 0.0, "mses": [0.003, 0.003], "exact_flags": [False, False], "mean_lpips": 0.06, "amortized_speedup": 1.28, "cum_total_s": 1.6, "fallback_rate": 0.0, "c1_hit_rate": 0.0},
+    ], "summary": []})
+
+    # Overlapping dense scaling rows across (512, 2) and (1024, 4)
+    _dump("H5F_scale", {"rows": [
+        {"model": "flux2-klein-4b", "case_id": "dev_mo2", "k_refs": 2, "resolution": 512, "arm": "Native", "psnr": 999.0, "mse": 0.0, "exact_match": True, "lpips": 0.0, "total_request_s": 1.6, "denoise_s": 1.4, "denoise_speedup": 1.0, "e2e_speedup": 1.0, "mac_speedup": 1.0, "fallback_mode": "full_fresh", "h2d_mib": 0.0},
+    ]})
+    _dump("H6F_scale_all", {"rows": [
+        {"model": "flux2-klein-4b", "case_id": "dev_mo2", "k_refs": 2, "resolution": 512, "arm": "Native", "psnr": 999.0, "mse": 0.0, "exact_match": True, "lpips": 0.0, "e2e_speedup": 1.0, "mac_speedup": 1.0},
+        {"model": "flux2-klein-4b", "case_id": "dev_mo2", "k_refs": 2, "resolution": 512, "arm": "RegionE-4Step-NoAVD", "psnr": 20.4, "mse": 0.0091, "exact_match": False, "lpips": 0.14, "e2e_speedup": 1.29, "mac_speedup": 1.20},
+        {"model": "flux2-klein-4b", "case_id": "dev_k4", "k_refs": 4, "resolution": 1024, "arm": "RegionE-4Step-NoAVD", "psnr": 22.1, "mse": 0.0061, "exact_match": False, "lpips": 0.09, "e2e_speedup": 1.48, "mac_speedup": 1.35},
+    ]})
+    _dump("H6O_val", {"val12": {"rows": [], "arm_summary": []}, "r5_sessions": []})
+
+    out = summarize_v2_run_directory(tmp_path)
     matrix = json.loads(out["main_matrix_json"].read_text(encoding="utf-8"))
-    assert len(matrix["tables"]) == 5
-    assert matrix["tables"][0]["aligned_points"] == 12
-    assert "Table 1" in out["main_matrix_md"].read_text(encoding="utf-8")
-    assert "\\begin{table*}" in out["main_matrix_tex"].read_text(encoding="utf-8")
+    md_summary = out["summary_md"].read_text(encoding="utf-8")
+    md_matrix = out["main_matrix_md"].read_text(encoding="utf-8")
+    tex_matrix = out["main_matrix_tex"].read_text(encoding="utf-8")
+
+    assert "## H6: OmniGen2 & Full Matrix Closure" in md_summary
+    t1 = matrix["tables"][0]
+    assert t1["aligned_points"] == 2
+    q_nat = next(r for r in t1["rows"] if r["model"] == "Qwen-Image-Edit-2509" and r["arm"] == "Native")
+    q_on = next(r for r in t1["rows"] if r["model"] == "Qwen-Image-Edit-2509" and r["arm"] == "Online-PerRef-FullSystem")
+    assert q_nat["n"] == 2  # deduplicated across H3FQ_a and H4BQ_f36_a
+    assert q_on["n"] == 1
+    assert next(r for r in t1["rows"] if r["model"] == "Qwen-Image-Edit-2509" and r["arm"] == "Cross-WholeBundle")["n"] == 0
+
+    # Native renders Exact, never 999.00
+    assert "| Qwen-Image-Edit-2509 | Native | Native | 2 | Exact |" in md_matrix
+    assert "999.00" not in md_matrix
+
+    # Table 3 separates Dataset x Protocol and retains RegionE-4Step-NoAVD + Exact Native
+    t3_rows = matrix["tables"][2]["rows"]
+    mb_chain_nat = next(
+        r for r in t3_rows
+        if r["model"] == "FLUX.2-klein-4B" and r["dataset"] == "MagicBrush" and r["protocol"] == "Chained-Anchored-MultiTurn" and r["arm"] == "Native"
+    )
+    mb_chain_reg = next(
+        r for r in t3_rows
+        if r["model"] == "FLUX.2-klein-4B" and r["dataset"] == "MagicBrush" and r["protocol"] == "Chained-Anchored-MultiTurn" and r["arm"] == "RegionE-4Step-NoAVD"
+    )
+    ie_fixed_reg = next(
+        r for r in t3_rows
+        if r["model"] == "FLUX.2-klein-4B" and r["dataset"] == "ImgEdit" and r["protocol"] == "FixedOrig-MultiRound" and r["arm"] == "RegionE-4Step-NoAVD"
+    )
+    assert mb_chain_nat["exact_match_rate"] == 1.0
+    assert abs(mb_chain_reg["lpips"] - 0.11) < 1e-4
+    assert abs(ie_fixed_reg["lpips"] - 0.06) < 1e-4
+
+    # Table 4 deduplicates R=5 Native
+    t4_nat = next(r for r in matrix["tables"][3]["rows"] if r["model"] == "Qwen-Image-Edit-2509" and r["arm"] == "Native")
+    assert t4_nat["n"] == 1
+
+    # Table 5 separates Model x Res x K and retains RegionE-4Step-NoAVD
+    t5_rows = matrix["tables"][4]["rows"]
+    f512 = next(r for r in t5_rows if r["model"] == "FLUX.2-klein-4B" and r["resolution"] == 512 and r["k_refs"] == 2 and r["arm"] == "RegionE-4Step-NoAVD")
+    f1024 = next(r for r in t5_rows if r["model"] == "FLUX.2-klein-4B" and r["resolution"] == 1024 and r["k_refs"] == 4 and r["arm"] == "RegionE-4Step-NoAVD")
+    f512_nat = next(r for r in t5_rows if r["model"] == "FLUX.2-klein-4B" and r["resolution"] == 512 and r["k_refs"] == 2 and r["arm"] == "Native")
+    assert f512_nat["n"] == 1
+    assert abs(f512["lpips"] - 0.14) < 1e-4
+    assert abs(f1024["lpips"] - 0.09) < 1e-4
+
+    # Valid LaTeX $\le$ escaping
+    assert r"$\\le$" not in tex_matrix
+    assert r"$\le$" in tex_matrix
