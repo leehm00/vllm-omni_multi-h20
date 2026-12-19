@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .env_paths import REPO_ROOT, default_results_root, discover_environment, list_gpus, select_idle_gpus, utc_now, verify_assets
+from .common import clear_stale_shard_markers, is_completed_shard_result
+from .env_paths import REPO_ROOT, default_results_root, discover_environment, list_gpus, select_idle_gpus, utc_now, verify_assets, wait_gpu_idle
 
 LONGEST_FIRST_ORDER = ("S2", "S6", "S7", "S3", "S5", "S4", "S1", "S0")
 
@@ -69,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
 
     gpu_req = args.gpu if args.gpu is not None else args.gpus
     gpu_inv = list_gpus()
-    idle_gpus = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, gpus_inventory=gpu_inv)
+    idle_gpus = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, gpus_inventory=gpu_inv, check_lock=True)
 
     if args.resume is not None:
         run_dir = args.resume.expanduser().resolve()
@@ -84,16 +85,14 @@ def main(argv: list[str] | None = None) -> int:
 
     todo_shards: list[str] = []
     skipped_resume: list[str] = []
+    resume_reasons: dict[str, str] = {}
     for sid in ordered_shards:
-        res_file = run_dir / sid / "result.json"
-        if args.resume is not None and res_file.is_file():
-            try:
-                existing = json.loads(res_file.read_text(encoding="utf-8"))
-                if existing.get("status") == "ok":
-                    skipped_resume.append(sid)
-                    continue
-            except Exception:
-                pass
+        if args.resume is not None:
+            done, reason = is_completed_shard_result(run_dir, sid, expected_mode=args.mode)
+            resume_reasons[sid] = reason
+            if done:
+                skipped_resume.append(sid)
+                continue
         todo_shards.append(sid)
 
     plan = {
@@ -106,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         "ordered_shards": ordered_shards,
         "todo_shards": todo_shards,
         "skipped_resume": skipped_resume,
+        "resume_details": resume_reasons,
         "env": env_info,
         "assets": asset_info,
     }
@@ -118,6 +118,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if not idle_gpus:
         raise RuntimeError(f"No idle GPUs available (request={gpu_req!r}, inventory={gpu_inv})")
+
+    if args.resume is not None:
+        requeue_map = {sid: resume_reasons[sid] for sid in todo_shards if sid in resume_reasons}
+        print(f"[RESUME] Skipping {len(skipped_resume)} completed shard(s): {skipped_resume}", flush=True)
+        print(f"[RESUME] Re-queuing {len(requeue_map)} shard(s): {requeue_map}", flush=True)
 
     run_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = run_dir / "logs"
@@ -141,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
                 sid = queue.popleft()
             shard_dir = run_dir / sid
             shard_dir.mkdir(parents=True, exist_ok=True)
+            clear_stale_shard_markers(shard_dir)
             cfg_path = shard_dir / "shard_config.json"
             cfg_obj = {
                 "shard": sid,
@@ -164,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             env["TRANSFORMERS_OFFLINE"] = "1"
             env["HF_DATASETS_OFFLINE"] = "1"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["MULTIH20_MAX_USED_MIB"] = str(args.max_used_mib)
             env["PYTHONPATH"] = str(REPO_ROOT) + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
 
             print(f"[START {sid} @ GPU {gpu_idx}] -> {log_path}", flush=True)
@@ -196,8 +203,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[DONE  {sid} @ GPU {gpu_idx}] status={st_lbl} wall={wall_s:.1f}s rc={proc.returncode}", flush=True)
             if proc.returncode != 0:
                 print(f"--- Tail of {log_path} ---\n{_tail_file(log_path, 15)}\n---", file=sys.stderr, flush=True)
+            with queue_lock:
+                has_more = bool(queue)
+            if has_more:
+                try:
+                    wait_gpu_idle(gpu_idx, max_used_mib=args.max_used_mib, timeout_s=15.0, poll_interval_s=1.0)
+                except Exception:
+                    pass
 
-    active_gpus = idle_gpus[: len(todo_shards)]
+    active_gpus = list(dict.fromkeys(idle_gpus))[: len(todo_shards)]
     with ThreadPoolExecutor(max_workers=len(active_gpus)) as pool:
         futs = [pool.submit(_gpu_worker, g) for g in active_gpus]
         for f in futs:

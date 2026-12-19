@@ -528,206 +528,221 @@ def _run_final36(cfg: dict[str, Any]) -> dict[str, Any]:
 
     lpips_m = OfflineLpipsMetric(enabled=True)
     clip_m = OfflineClipImageMetric(find_clip_model(cfg.get("clip_model")))
-    vlm_judge = OfflineVlmEditJudge(
-        cfg.get("vlm_judge_model") or env_info.get("vlm_judge_model"),
-        enabled=bool(cfg.get("enable_vlm_judge", False)),
-    )
+    vlm_judge_status: dict[str, Any] = {
+        "enabled": bool(cfg.get("enable_vlm_judge", False)),
+        "available": False,
+        "error": "not_initialized",
+    }
+    load_info: dict[str, Any] = {}
 
     rows: list[dict[str, Any]] = []
     with GpuLease(gpu_idx, out_dir) as lease:
         dev = torch.device(lease.torch_device)
-        if model == "flux2":
-            pipe_f, load_info = load_flux2_pipeline(str(model_path), device=lease.torch_device)
-            warmup_flux2_pipeline(pipe_f, cases[0], resolution=512)
-            for c in cases:
-                imgs, hashes, h, w = resize_case_images(c, resolution=512)
-                k_refs = len(imgs)
-                c1 = Flux2C1Cache()
-                cap0 = run_flux2_request(
-                    pipe_f, images=imgs, image_hashes=hashes, prompt=str(c["p1_prompt"]), height=h, width=w,
-                    num_inference_steps=4, seed=0, use_c1_cache=True, c1_cache=c1,
-                    capture_steps=FLUX2_REUSE_STEPS, capture_dtype="int8", packed_int8=True,
-                    capture_sketch_step=FLUX2_PROBE_STEP, capture_sketch_layers=FLUX2_PROBE_LAYERS,
-                )
-                bank0, sk0 = cap0["capture_bank"], cap0["sketch_bank"]
-                assert bank0 is not None and sk0 is not None
+        vlm_judge = OfflineVlmEditJudge(
+            cfg.get("vlm_judge_model") or env_info.get("vlm_judge_model"),
+            enabled=bool(cfg.get("enable_vlm_judge", False)),
+            device=lease.torch_device,
+        )
+        vlm_judge_status = {
+            "enabled": bool(cfg.get("enable_vlm_judge", False)),
+            "available": vlm_judge.available,
+            "error": vlm_judge.error,
+        }
+        try:
+            if model == "flux2":
+                pipe_f, load_info = load_flux2_pipeline(str(model_path), device=lease.torch_device)
+                warmup_flux2_pipeline(pipe_f, cases[0], resolution=512)
+                for c in cases:
+                    imgs, hashes, h, w = resize_case_images(c, resolution=512)
+                    k_refs = len(imgs)
+                    c1 = Flux2C1Cache()
+                    cap0 = run_flux2_request(
+                        pipe_f, images=imgs, image_hashes=hashes, prompt=str(c["p1_prompt"]), height=h, width=w,
+                        num_inference_steps=4, seed=0, use_c1_cache=True, c1_cache=c1,
+                        capture_steps=FLUX2_REUSE_STEPS, capture_dtype="int8", packed_int8=True,
+                        capture_sketch_step=FLUX2_PROBE_STEP, capture_sketch_layers=FLUX2_PROBE_LAYERS,
+                    )
+                    bank0, sk0 = cap0["capture_bank"], cap0["sketch_bank"]
+                    assert bank0 is not None and sk0 is not None
 
-                prompts = synthesize_r3_prompts(c)[:n_eval_rounds]
-                for r_i, pr in enumerate(prompts, start=1):
-                    eval_id = f"{c['id']}_r{r_i}"
-                    nat_r = run_flux2_request(
-                        pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
-                        num_inference_steps=4, seed=r_i, use_c1_cache=False, uninstrumented=True,
-                    )
-                    nat_tot = float(nat_r["timings"]["total_request_s"])
-                    nat_ct = clip_m.text_image_sim(nat_r["image"], pr) if clip_m.available else None
-                    nat_ci = clip_m.per_ref_subject_sims(nat_r["image"], imgs) if clip_m.available else None
-
-                    w_sk = GpuSketchBank(probe_step=0, probe_layers=within_cfg.probe_layers, pool_stride=within_cfg.pool_stride, n_refs=k_refs)
-                    obs_w = make_gpu_observer(within_cfg, [w_sk], k_refs, dev)
-                    w_r = run_flux2_request(
-                        pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
-                        num_inference_steps=4, seed=r_i, supply_mode="native",
-                        capture_sketch_step=0, capture_sketch_layers=within_cfg.probe_layers,
-                        capture_within_step=within_cfg.within_anchor_step, online_observer=obs_w,
-                    )
-                    w_sk.clear()
-
-                    tc_r = run_flux2_teacache(
-                        pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
-                        seed=r_i, rel_l1_thresh=tc_safe, coefficients=tc_coeffs,
-                    )
-                    pls_wb = build_selective_flux2_plans(hashes, list(range(k_refs)), reuse_steps=FLUX2_REUSE_STEPS, mode="cross")
-                    wb_r = run_flux2_request(
-                        pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
-                        num_inference_steps=4, seed=r_i, use_c1_cache=True, c1_cache=c1,
-                        plans=pls_wb, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
-                    )
-                    obs_on = make_gpu_observer(cross_cfg, [sk0], k_refs, dev)
-                    on_r = run_flux2_request(
-                        pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
-                        num_inference_steps=4, seed=r_i, use_c1_cache=True, c1_cache=c1,
-                        supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True, online_observer=obs_on,
-                    )
-
-                    for arm_lbl, rr in (
-                        ("Native", nat_r),
-                        ("Strong-Within-PerRef", w_r),
-                        ("TeaCache-Safe", tc_r),
-                        ("Cross-WholeBundle", wb_r),
-                        ("Online-PerRef-AsyncPackedINT8", on_r),
-                    ):
-                        qm = compute_full_quality_metrics(
-                            nat_r["image"], rr["image"], prompt=pr, ref_images=imgs,
-                            lpips_metric=lpips_m, clip_metric=clip_m,
-                            cached_native_clip_t=nat_ct, cached_native_ref_sims=nat_ci,
+                    prompts = synthesize_r3_prompts(c)[:n_eval_rounds]
+                    for r_i, pr in enumerate(prompts, start=1):
+                        eval_id = f"{c['id']}_r{r_i}"
+                        nat_r = run_flux2_request(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            num_inference_steps=4, seed=r_i, use_c1_cache=False, uninstrumented=True,
                         )
-                        dec = rr.get("online_decision") or {}
-                        judge_s = (
-                            vlm_judge.score(imgs, pr, rr["image"])
-                            if (vlm_judge.available and r_i == 1 and arm_lbl in ("Native", "Cross-WholeBundle", "Online-PerRef-AsyncPackedINT8"))
-                            else None
+                        nat_tot = float(nat_r["timings"]["total_request_s"])
+                        nat_ct = clip_m.text_image_sim(nat_r["image"], pr) if clip_m.available else None
+                        nat_ci = clip_m.per_ref_subject_sims(nat_r["image"], imgs) if clip_m.available else None
+
+                        w_sk = GpuSketchBank(probe_step=0, probe_layers=within_cfg.probe_layers, pool_stride=within_cfg.pool_stride, n_refs=k_refs)
+                        obs_w = make_gpu_observer(within_cfg, [w_sk], k_refs, dev)
+                        w_r = run_flux2_request(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            num_inference_steps=4, seed=r_i, supply_mode="native",
+                            capture_sketch_step=0, capture_sketch_layers=within_cfg.probe_layers,
+                            capture_within_step=within_cfg.within_anchor_step, online_observer=obs_w,
                         )
-                        rows.append(
-                            {
-                                "eval_id": eval_id, "case_id": c["id"], "category": c.get("task_type", ""),
-                                "k_refs": k_refs, "round_idx": r_i, "arm": arm_lbl,
-                                "reuse_refs": list(dec.get("reuse_refs", [])) if dec else [],
-                                "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
-                                "psnr": round(float(qm["psnr"]), 3),
-                                "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
-                                "delta_clip_t": qm["delta_clip_t"],
-                                "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
-                                "delta_min_ref_clip_i": qm["delta_min_ref_clip_i"],
-                                "mac_speedup": round(float(rr["theoretical_macs_speedup"]), 4),
-                                "total_request_s": round(float(rr["timings"]["total_request_s"]), 4),
-                                "e2e_speedup": round(nat_tot / max(1e-6, float(rr["timings"]["total_request_s"])), 4),
-                                "vlm_judge": judge_s,
-                            }
+                        w_sk.clear()
+
+                        tc_r = run_flux2_teacache(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            seed=r_i, rel_l1_thresh=tc_safe, coefficients=tc_coeffs,
                         )
+                        pls_wb = build_selective_flux2_plans(hashes, list(range(k_refs)), reuse_steps=FLUX2_REUSE_STEPS, mode="cross")
+                        wb_r = run_flux2_request(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            num_inference_steps=4, seed=r_i, use_c1_cache=True, c1_cache=c1,
+                            plans=pls_wb, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+                        )
+                        obs_on = make_gpu_observer(cross_cfg, [sk0], k_refs, dev)
+                        on_r = run_flux2_request(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            num_inference_steps=4, seed=r_i, use_c1_cache=True, c1_cache=c1,
+                            supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True, online_observer=obs_on,
+                        )
+
+                        for arm_lbl, rr in (
+                            ("Native", nat_r),
+                            ("Strong-Within-PerRef", w_r),
+                            ("TeaCache-Safe", tc_r),
+                            ("Cross-WholeBundle", wb_r),
+                            ("Online-PerRef-AsyncPackedINT8", on_r),
+                        ):
+                            qm = compute_full_quality_metrics(
+                                nat_r["image"], rr["image"], prompt=pr, ref_images=imgs,
+                                lpips_metric=lpips_m, clip_metric=clip_m,
+                                cached_native_clip_t=nat_ct, cached_native_ref_sims=nat_ci,
+                            )
+                            dec = rr.get("online_decision") or {}
+                            judge_s = (
+                                vlm_judge.score(imgs, pr, rr["image"])
+                                if (vlm_judge.available and r_i == 1 and arm_lbl in ("Native", "Cross-WholeBundle", "Online-PerRef-AsyncPackedINT8"))
+                                else None
+                            )
+                            rows.append(
+                                {
+                                    "eval_id": eval_id, "case_id": c["id"], "category": c.get("task_type", ""),
+                                    "k_refs": k_refs, "round_idx": r_i, "arm": arm_lbl,
+                                    "reuse_refs": list(dec.get("reuse_refs", [])) if dec else [],
+                                    "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
+                                    "psnr": round(float(qm["psnr"]), 3),
+                                    "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
+                                    "delta_clip_t": qm["delta_clip_t"],
+                                    "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
+                                    "delta_min_ref_clip_i": qm["delta_min_ref_clip_i"],
+                                    "mac_speedup": round(float(rr["theoretical_macs_speedup"]), 4),
+                                    "total_request_s": round(float(rr["timings"]["total_request_s"]), 4),
+                                    "e2e_speedup": round(nat_tot / max(1e-6, float(rr["timings"]["total_request_s"])), 4),
+                                    "vlm_judge": judge_s,
+                                }
+                            )
+                        clean_cuda(dev)
+                    bank0.clear()
+                    sk0.clear()
                     clean_cuda(dev)
-                bank0.clear()
-                sk0.clear()
-                clean_cuda(dev)
-            del pipe_f
-        else:
-            pipe_q, load_info = load_qwen_pipeline(str(model_path), device=lease.torch_device)
-            rt_q = PerRefQwenSCARuntime(pipe_q, height=512, width=512, cfg=4.0)
-            warmup_qwen_runtime(rt_q, cases[0])
-            for c in cases:
-                imgs, hashes, _, _ = resize_case_images(c, resolution=512)
-                k_refs = len(imgs)
-                nat_sched = build_qwen_schedule("Native", k_refs)
-                fe = QwenZeroDriftFrontendCache()
-                _, bank0, st0 = rt_q.generate(
-                    imgs, str(c["p1_prompt"]), image_hashes=hashes, schedule=nat_sched,
-                    capture_cross_calls=QWEN_LATE50_CALLS, capture_dtype="int8", packed_int8=True,
-                    frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, populate_frontend_cache=True,
-                    seed=0, capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
-                )
-                sk0 = st0["sketch_bank"]
-                assert bank0 is not None and sk0 is not None
+                del pipe_f
+            else:
+                pipe_q, load_info = load_qwen_pipeline(str(model_path), device=lease.torch_device)
+                rt_q = PerRefQwenSCARuntime(pipe_q, height=512, width=512, cfg=4.0)
+                warmup_qwen_runtime(rt_q, cases[0])
+                for c in cases:
+                    imgs, hashes, _, _ = resize_case_images(c, resolution=512)
+                    k_refs = len(imgs)
+                    nat_sched = build_qwen_schedule("Native", k_refs)
+                    fe = QwenZeroDriftFrontendCache()
+                    _, bank0, st0 = rt_q.generate(
+                        imgs, str(c["p1_prompt"]), image_hashes=hashes, schedule=nat_sched,
+                        capture_cross_calls=QWEN_LATE50_CALLS, capture_dtype="int8", packed_int8=True,
+                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, populate_frontend_cache=True,
+                        seed=0, capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
+                    )
+                    sk0 = st0["sketch_bank"]
+                    assert bank0 is not None and sk0 is not None
 
-                prompts = synthesize_r3_prompts(c)[:n_eval_rounds]
-                for r_i, pr in enumerate(prompts, start=1):
-                    eval_id = f"{c['id']}_r{r_i}"
-                    nat_im, _, nat_st = rt_q.generate(imgs, pr, image_hashes=hashes, schedule=nat_sched, seed=r_i, uninstrumented=True)
-                    assert nat_im is not None
-                    nat_tot = float(nat_st["timings"]["total_request_s"])
-                    nat_ct = clip_m.text_image_sim(nat_im, pr) if clip_m.available else None
-                    nat_ci = clip_m.per_ref_subject_sims(nat_im, imgs) if clip_m.available else None
+                    prompts = synthesize_r3_prompts(c)[:n_eval_rounds]
+                    for r_i, pr in enumerate(prompts, start=1):
+                        eval_id = f"{c['id']}_r{r_i}"
+                        nat_im, _, nat_st = rt_q.generate(imgs, pr, image_hashes=hashes, schedule=nat_sched, seed=r_i, uninstrumented=True)
+                        assert nat_im is not None
+                        nat_tot = float(nat_st["timings"]["total_request_s"])
+                        nat_ct = clip_m.text_image_sim(nat_im, pr) if clip_m.available else None
+                        nat_ci = clip_m.per_ref_subject_sims(nat_im, imgs) if clip_m.available else None
 
-                    w_sk = GpuSketchBank(probe_step=0, probe_layers=within_cfg.probe_layers, pool_stride=within_cfg.pool_stride, n_refs=k_refs)
-                    obs_w = make_gpu_observer(within_cfg, [w_sk], k_refs, dev)
-                    w_im, _, w_st = rt_q.generate(
-                        imgs, pr, image_hashes=hashes, schedule=nat_sched, supply_mode="native",
-                        capture_sketch_step=0, capture_sketch_layers=within_cfg.probe_layers, online_observer=obs_w, seed=r_i,
-                    )
-                    w_sk.clear()
-
-                    tc_im, tc_st = run_qwen_teacache(
-                        rt_q, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i, rel_l1_thresh=tc_safe, coefficients=tc_coeffs
-                    )
-                    l25_im, _, l25_st = rt_q.generate(
-                        imgs, pr, image_hashes=hashes, schedule=build_qwen_schedule("Cross-SameStep-Late25", k_refs),
-                        supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
-                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, seed=r_i,
-                    )
-                    wb_im, _, wb_st = rt_q.generate(
-                        imgs, pr, image_hashes=hashes, schedule=build_qwen_schedule("Cross-SameStep-Late50", k_refs),
-                        supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
-                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, seed=r_i,
-                    )
-                    obs_on = make_gpu_observer(cross_cfg, [sk0], k_refs, dev)
-                    on_im, _, on_st = rt_q.generate(
-                        imgs, pr, image_hashes=hashes, schedule=nat_sched,
-                        supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
-                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, online_observer=obs_on, seed=r_i,
-                    )
-
-                    for arm_lbl, im_r, st_r in (
-                        ("Native", nat_im, nat_st),
-                        ("Strong-Within-PerRef", w_im, w_st),
-                        ("TeaCache-Safe", tc_im, tc_st),
-                        ("Cross-Fixed-Safe", l25_im, l25_st),
-                        ("Cross-WholeBundle", wb_im, wb_st),
-                        ("Online-PerRef-AsyncPackedINT8", on_im, on_st),
-                    ):
-                        assert im_r is not None
-                        qm = compute_full_quality_metrics(
-                            nat_im, im_r, prompt=pr, ref_images=imgs,
-                            lpips_metric=lpips_m, clip_metric=clip_m,
-                            cached_native_clip_t=nat_ct, cached_native_ref_sims=nat_ci,
+                        w_sk = GpuSketchBank(probe_step=0, probe_layers=within_cfg.probe_layers, pool_stride=within_cfg.pool_stride, n_refs=k_refs)
+                        obs_w = make_gpu_observer(within_cfg, [w_sk], k_refs, dev)
+                        w_im, _, w_st = rt_q.generate(
+                            imgs, pr, image_hashes=hashes, schedule=nat_sched, supply_mode="native",
+                            capture_sketch_step=0, capture_sketch_layers=within_cfg.probe_layers, online_observer=obs_w, seed=r_i,
                         )
-                        dec = st_r.get("online_decision") or {}
-                        judge_s = (
-                            vlm_judge.score(imgs, pr, im_r)
-                            if (vlm_judge.available and r_i == 1 and arm_lbl in ("Native", "Cross-WholeBundle", "Online-PerRef-AsyncPackedINT8"))
-                            else None
+                        w_sk.clear()
+
+                        tc_im, tc_st = run_qwen_teacache(
+                            rt_q, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i, rel_l1_thresh=tc_safe, coefficients=tc_coeffs
                         )
-                        rows.append(
-                            {
-                                "eval_id": eval_id, "case_id": c["id"], "category": c.get("task_type", ""),
-                                "k_refs": k_refs, "round_idx": r_i, "arm": arm_lbl,
-                                "reuse_refs": list(dec.get("reuse_refs", [])) if dec else [],
-                                "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
-                                "psnr": round(float(qm["psnr"]), 3),
-                                "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
-                                "delta_clip_t": qm["delta_clip_t"],
-                                "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
-                                "delta_min_ref_clip_i": qm["delta_min_ref_clip_i"],
-                                "mac_speedup": round(float(st_r["theoretical_macs_speedup"]), 4),
-                                "total_request_s": round(float(st_r["timings"]["total_request_s"]), 4),
-                                "e2e_speedup": round(nat_tot / max(1e-6, float(st_r["timings"]["total_request_s"])), 4),
-                                "vlm_judge": judge_s,
-                            }
+                        l25_im, _, l25_st = rt_q.generate(
+                            imgs, pr, image_hashes=hashes, schedule=build_qwen_schedule("Cross-SameStep-Late25", k_refs),
+                            supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+                            frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, seed=r_i,
                         )
+                        wb_im, _, wb_st = rt_q.generate(
+                            imgs, pr, image_hashes=hashes, schedule=build_qwen_schedule("Cross-SameStep-Late50", k_refs),
+                            supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+                            frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, seed=r_i,
+                        )
+                        obs_on = make_gpu_observer(cross_cfg, [sk0], k_refs, dev)
+                        on_im, _, on_st = rt_q.generate(
+                            imgs, pr, image_hashes=hashes, schedule=nat_sched,
+                            supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+                            frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, online_observer=obs_on, seed=r_i,
+                        )
+
+                        for arm_lbl, im_r, st_r in (
+                            ("Native", nat_im, nat_st),
+                            ("Strong-Within-PerRef", w_im, w_st),
+                            ("TeaCache-Safe", tc_im, tc_st),
+                            ("Cross-Fixed-Safe", l25_im, l25_st),
+                            ("Cross-WholeBundle", wb_im, wb_st),
+                            ("Online-PerRef-AsyncPackedINT8", on_im, on_st),
+                        ):
+                            assert im_r is not None
+                            qm = compute_full_quality_metrics(
+                                nat_im, im_r, prompt=pr, ref_images=imgs,
+                                lpips_metric=lpips_m, clip_metric=clip_m,
+                                cached_native_clip_t=nat_ct, cached_native_ref_sims=nat_ci,
+                            )
+                            dec = st_r.get("online_decision") or {}
+                            judge_s = (
+                                vlm_judge.score(imgs, pr, im_r)
+                                if (vlm_judge.available and r_i == 1 and arm_lbl in ("Native", "Cross-WholeBundle", "Online-PerRef-AsyncPackedINT8"))
+                                else None
+                            )
+                            rows.append(
+                                {
+                                    "eval_id": eval_id, "case_id": c["id"], "category": c.get("task_type", ""),
+                                    "k_refs": k_refs, "round_idx": r_i, "arm": arm_lbl,
+                                    "reuse_refs": list(dec.get("reuse_refs", [])) if dec else [],
+                                    "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
+                                    "psnr": round(float(qm["psnr"]), 3),
+                                    "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
+                                    "delta_clip_t": qm["delta_clip_t"],
+                                    "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
+                                    "delta_min_ref_clip_i": qm["delta_min_ref_clip_i"],
+                                    "mac_speedup": round(float(st_r["theoretical_macs_speedup"]), 4),
+                                    "total_request_s": round(float(st_r["timings"]["total_request_s"]), 4),
+                                    "e2e_speedup": round(nat_tot / max(1e-6, float(st_r["timings"]["total_request_s"])), 4),
+                                    "vlm_judge": judge_s,
+                                }
+                            )
+                        clean_cuda(dev)
+                    bank0.clear()
+                    sk0.clear()
                     clean_cuda(dev)
-                bank0.clear()
-                sk0.clear()
-                clean_cuda(dev)
-            del pipe_q, rt_q
-        clean_cuda(dev)
+                del pipe_q, rt_q
+        finally:
+            vlm_judge.close()
+            clean_cuda(dev)
 
     model_lbl = "flux2-klein-4b" if model == "flux2" else "qwen-2509"
     agg = aggregate_final36_rows(rows, model_label=model_lbl)
@@ -740,7 +755,7 @@ def _run_final36(cfg: dict[str, Any]) -> dict[str, Any]:
         "gpu_idx": gpu_idx,
         "model": model,
         "case_slice": sl,
-        "vlm_judge_status": {"enabled": bool(cfg.get("enable_vlm_judge", False)), "available": vlm_judge.available, "error": vlm_judge.error},
+        "vlm_judge_status": vlm_judge_status,
         "load_info": load_info,
         "rows": rows,
         **agg,

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -419,12 +420,53 @@ def list_gpus() -> list[dict[str, Any]]:
     return gpus
 
 
+def gpu_lock_path(gpu_idx: int) -> Path:
+    tmp_dir = Path(os.environ.get("TMPDIR", "/tmp"))
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    return tmp_dir / f"multiref-h20-{os.getuid()}-gpu{int(gpu_idx)}.lock"
+
+
+def is_gpu_lock_free(gpu_idx: int) -> bool:
+    lock_path = str(gpu_lock_path(gpu_idx))
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(fd)
+
+
+def wait_gpu_idle(
+    gpu_idx: int,
+    *,
+    max_used_mib: int = 1024,
+    timeout_s: float = 15.0,
+    poll_interval_s: float = 1.0,
+) -> dict[str, Any]:
+    """Wait briefly for post-exit CUDA driver VRAM reclamation before starting the next shard."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    interval = max(0.05, float(poll_interval_s))
+    info = nvidia_smi_query(gpu_idx)
+    while int(info["memory_used_mib"]) >= int(max_used_mib):
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        time.sleep(min(interval, rem))
+        info = nvidia_smi_query(gpu_idx)
+    return info
+
+
 def select_idle_gpus(
     requested: str | None = None,
     *,
     max_used_mib: int = 1024,
     gpus_inventory: list[dict[str, Any]] | None = None,
     env: dict[str, str] | None = None,
+    check_lock: bool | None = None,
 ) -> list[int]:
     """Select idle physical GPU indices, honoring explicit indices/UUIDs or CUDA_VISIBLE_DEVICES."""
     inv = gpus_inventory if gpus_inventory is not None else list_gpus()
@@ -467,7 +509,13 @@ def select_idle_gpus(
         else:
             candidates = sorted(by_idx)
 
-    return [idx for idx in candidates if int(by_idx[idx]["memory_used_mib"]) < int(max_used_mib)]
+    effective_check_lock = (gpus_inventory is None) if check_lock is None else bool(check_lock)
+    return [
+        idx
+        for idx in candidates
+        if int(by_idx[idx]["memory_used_mib"]) < int(max_used_mib)
+        and (not effective_check_lock or is_gpu_lock_free(idx))
+    ]
 
 
 class GpuLease:
@@ -478,13 +526,17 @@ class GpuLease:
         gpu_idx: int,
         out_dir: Path,
         *,
-        max_used_mib: int = 1024,
+        max_used_mib: int | None = None,
         strict_cuda_visible: bool = True,
+        wait_timeout_s: float = 30.0,
+        poll_interval_s: float = 1.0,
     ) -> None:
         self.gpu_idx = int(gpu_idx)
         self.out_dir = Path(out_dir)
-        self.max_used_mib = int(max_used_mib)
+        self.max_used_mib = int(os.environ.get("MULTIH20_MAX_USED_MIB", "1024")) if max_used_mib is None else int(max_used_mib)
         self.strict_cuda_visible = bool(strict_cuda_visible)
+        self.wait_timeout_s = max(0.0, float(wait_timeout_s))
+        self.poll_interval_s = max(0.05, float(poll_interval_s))
         self.host = os.uname().nodename
         self.info_before: dict[str, Any] = {}
         self.fd: int | None = None
@@ -512,21 +564,42 @@ class GpuLease:
         else:
             self.torch_device = f"cuda:{self.gpu_idx}"
 
-        if info["memory_used_mib"] >= self.max_used_mib:
-            raise RuntimeError(
-                f"GPU {self.host}:{self.gpu_idx} ({info['name']}) busy: "
-                f"{info['memory_used_mib']} MiB >= {self.max_used_mib} MiB"
-            )
-
-        tmp_dir = Path(os.environ.get("TMPDIR", "/tmp"))
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = str(tmp_dir / f"multiref-h20-{os.getuid()}-gpu{self.gpu_idx}.lock")
+        t_start = time.monotonic()
+        deadline = t_start + self.wait_timeout_s
+        lock_path = str(gpu_lock_path(self.gpu_idx))
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    os.close(fd)
+                    raise RuntimeError(
+                        f"Could not acquire GPU lock {lock_path} within {self.wait_timeout_s:.1f}s"
+                    ) from exc
+                time.sleep(min(self.poll_interval_s, rem))
+
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise RuntimeError(f"Could not acquire non-blocking GPU lock {lock_path}") from exc
+            info = nvidia_smi_query(self.gpu_idx)
+            while int(info["memory_used_mib"]) >= self.max_used_mib:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    waited = time.monotonic() - t_start
+                    raise RuntimeError(
+                        f"GPU {self.host}:{self.gpu_idx} ({info['name']}) busy: "
+                        f"{info['memory_used_mib']} MiB >= {self.max_used_mib} MiB (waited {waited:.1f}s)"
+                    )
+                time.sleep(min(self.poll_interval_s, rem))
+                info = nvidia_smi_query(self.gpu_idx)
+        except Exception:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+            raise
+
         self.fd = fd
         self.info_before = info
 

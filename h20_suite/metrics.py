@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import math
 import os
@@ -414,15 +415,34 @@ class OfflineVlmEditJudge:
         try:
             from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
+            dev_str = str(self._device)
             self._processor = AutoProcessor.from_pretrained(str(resolved), local_files_only=True)
-            self._model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                str(resolved), torch_dtype=torch.bfloat16, local_files_only=True, device_map="auto"
-            ).eval()
+            if dev_str.startswith("cuda"):
+                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    str(resolved),
+                    torch_dtype=torch.bfloat16,
+                    local_files_only=True,
+                    device_map={"": dev_str},
+                )
+            else:
+                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    str(resolved),
+                    torch_dtype=torch.bfloat16,
+                    local_files_only=True,
+                ).to(dev_str)
+            self._model = model.eval()
             self.available = True
         except Exception as exc:  # pragma: no cover
             self.error = repr(exc)
             self._model = None
             self._processor = None
+
+    def close(self) -> None:
+        self._model = None
+        self._processor = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def score(self, ref_images: list[Image.Image], prompt: str, result_img: Image.Image) -> dict[str, Any] | None:
         if not self.available or self._model is None or self._processor is None:
@@ -430,20 +450,29 @@ class OfflineVlmEditJudge:
         import json as _json
         import re as _re
 
-        content: list[dict[str, Any]] = [{"type": "image", "image": im.convert("RGB")} for im in ref_images]
-        content.append({"type": "image", "image": result_img.convert("RGB")})
-        content.append({"type": "text", "text": f"{self.RUBRIC_PROMPT}\nInstruction: {prompt}"})
-        messages = [{"role": "user", "content": content}]
-        text = self._processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = self._processor(text=[text], images=[*[im.convert("RGB") for im in ref_images], result_img.convert("RGB")], padding=True, return_tensors="pt")
-        inputs = inputs.to(self._model.device)
-        with torch.inference_mode():
-            out_ids = self._model.generate(**inputs, max_new_tokens=96, do_sample=False)
-        gen = self._processor.batch_decode(out_ids[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)[0]
-        m = _re.search(r"\{.*\}", gen, flags=_re.DOTALL)
-        if not m:
-            return {"raw": gen}
         try:
-            return _json.loads(m.group(0))
-        except Exception:
-            return {"raw": gen}
+            content: list[dict[str, Any]] = [{"type": "image", "image": im.convert("RGB")} for im in ref_images]
+            content.append({"type": "image", "image": result_img.convert("RGB")})
+            content.append({"type": "text", "text": f"{self.RUBRIC_PROMPT}\nInstruction: {prompt}"})
+            messages = [{"role": "user", "content": content}]
+            text = self._processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            inputs = self._processor(
+                text=[text],
+                images=[*[im.convert("RGB") for im in ref_images], result_img.convert("RGB")],
+                padding=True,
+                return_tensors="pt",
+            )
+            target_dev = getattr(self._model, "device", None) or next(self._model.parameters()).device
+            inputs = inputs.to(target_dev)
+            with torch.inference_mode():
+                out_ids = self._model.generate(**inputs, max_new_tokens=96, do_sample=False)
+            gen = self._processor.batch_decode(out_ids[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)[0]
+            m = _re.search(r"\{.*\}", gen, flags=_re.DOTALL)
+            if not m:
+                return {"raw": gen}
+            try:
+                return _json.loads(m.group(0))
+            except Exception:
+                return {"raw": gen}
+        except Exception as exc:  # pragma: no cover
+            return {"error": repr(exc)}

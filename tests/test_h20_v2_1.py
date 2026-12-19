@@ -604,3 +604,198 @@ def test_psnr_mse_cluster_ci_and_ortho_hook_features(tmp_path: Path) -> None:
     md_txt = sum_out["summary_md"].read_text(encoding="utf-8")
     assert "999.0" not in md_txt
     assert "H5Q_probe" in md_txt and "H5F_scale" in md_txt and "MSE-PSNR" in md_txt
+
+
+def test_resume_never_skips_incomplete_or_interrupted_shard_dirs(tmp_path: Path, monkeypatch, capsys) -> None:
+    import h20_suite.run_h20_v2 as run_h20_v2
+    from h20_suite.common import clear_stale_shard_markers, is_completed_shard_result, write_shard_outputs
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "locks"))
+    run_dir = tmp_path / "run"
+
+    # H0: properly completed atomic shard output -> skipped on resume
+    write_shard_outputs(
+        run_dir / "H0",
+        {"shard": "H0", "status": "ok", "mode": "formal", "wall_seconds": 12.5, "finished_at": "2026-12-19T00:00:00Z"},
+        "# H0 Done\n",
+    )
+    # H3FF: directory exists from interrupted/failed run without result.json -> must re-run
+    h3ff_dir = run_dir / "H3FF"
+    h3ff_dir.mkdir(parents=True)
+    (h3ff_dir / "shard_config.json").write_text('{"shard": "H3FF"}\n', encoding="utf-8")
+    (h3ff_dir / "DEVICE.json").write_text('{"gpu_index": 4}\n', encoding="utf-8")
+    (h3ff_dir / "RESOURCE_RELEASE.json").write_text('{"status": "error"}\n', encoding="utf-8")
+
+    # H3FQ_a: truncated/corrupt result.json -> must re-run
+    (run_dir / "H3FQ_a").mkdir(parents=True)
+    (run_dir / "H3FQ_a" / "result.json").write_text('{"shard": "H3FQ_a", "status":', encoding="utf-8")
+
+    # H1Q: failed result.json -> must re-run
+    (run_dir / "H1Q").mkdir(parents=True)
+    (run_dir / "H1Q" / "result.json").write_text(
+        json.dumps({"shard": "H1Q", "status": "failed", "mode": "formal", "finished_at": "2026-12-19T00:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    # H2Q: smoke run cannot satisfy formal resume -> must re-run
+    write_shard_outputs(
+        run_dir / "H2Q",
+        {"shard": "H2Q", "status": "ok", "mode": "smoke", "wall_seconds": 1.0, "finished_at": "2026-12-19T00:00:00Z"},
+        "# H2Q Smoke\n",
+    )
+
+    # H1F: status=ok but missing SUMMARY.md -> must re-run
+    (run_dir / "H1F").mkdir(parents=True)
+    (run_dir / "H1F" / "result.json").write_text(
+        json.dumps({"shard": "H1F", "status": "ok", "mode": "formal", "finished_at": "2026-12-19T00:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    # H2F: mismatched declared shard ID -> must re-run
+    write_shard_outputs(
+        run_dir / "H2F",
+        {"shard": "WRONG", "status": "ok", "mode": "formal", "wall_seconds": 1.0, "finished_at": "2026-12-19T00:00:00Z"},
+        "# H2F\n",
+    )
+
+    assert is_completed_shard_result(run_dir, "H0", expected_mode="formal") == (True, "completed_ok")
+    assert is_completed_shard_result(run_dir, "H3FF", expected_mode="formal") == (False, "incomplete_dir_no_result_json")
+    assert is_completed_shard_result(run_dir, "H3FQ_a", expected_mode="formal") == (False, "corrupt_result_json")
+    assert is_completed_shard_result(run_dir, "H1Q", expected_mode="formal") == (False, "status='failed'")
+    assert is_completed_shard_result(run_dir, "H2Q", expected_mode="formal")[0] is False
+    assert is_completed_shard_result(run_dir, "H1F", expected_mode="formal") == (False, "missing_summary_md")
+    assert is_completed_shard_result(run_dir, "H2F", expected_mode="formal")[0] is False
+
+    monkeypatch.setattr(
+        run_h20_v2,
+        "list_gpus",
+        lambda: [{"index": 0, "name": "H20", "uuid": "GPU-0000", "memory_used_mib": 10, "memory_total_mib": 96000}],
+    )
+    rc = run_h20_v2.main(
+        [
+            "--dry-run",
+            "--mode",
+            "formal",
+            "--resume",
+            str(run_dir),
+            "--shards",
+            "H0",
+            "H3FF",
+            "H3FQ_a",
+            "H1Q",
+            "H2Q",
+            "H1F",
+            "H2F",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["skipped_resume"] == ["H0"]
+    assert plan["stage1_todo"] == []
+    assert plan["stage2_todo"] == ["H3FQ_a", "H2Q", "H1Q", "H3FF", "H2F", "H1F"]
+
+    clear_stale_shard_markers(h3ff_dir)
+    assert (h3ff_dir / "shard_config.json").is_file()
+    assert not (h3ff_dir / "RESOURCE_RELEASE.json").exists()
+    assert not (h3ff_dir / "result.json").exists()
+
+
+def test_final36_acquires_gpulease_before_vlm_judge_and_closes_inside_lease(tmp_path: Path, monkeypatch) -> None:
+    import h20_suite.h3_system_ortho_finaltest as h3
+
+    events: list[str] = []
+
+    class FakeLease:
+        def __init__(self, gpu_idx: int, out_dir: Path, **kwargs) -> None:
+            self.gpu_idx = gpu_idx
+            self.torch_device = "cpu"
+
+        def __enter__(self) -> FakeLease:
+            events.append("lease_enter")
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+            events.append("lease_exit")
+
+    class FakeJudge:
+        def __init__(self, model_dir=None, *, enabled: bool = False, device: str = "cuda:0") -> None:
+            events.append(f"vlm_init:{device}")
+            self.available = bool(enabled)
+            self.error = None
+
+        def close(self) -> None:
+            events.append("vlm_close")
+
+    cal_path = tmp_path / "frozen_calibration_flux2.json"
+    cal_path.write_text(
+        json.dumps(
+            {
+                "online_cross": {"model": "flux2", "probe_step": 1, "probe_layers": [0, 4], "tau_reuse": 0.25, "tau_fallback": 0.5},
+                "strong_within": {"model": "flux2", "mode": "within", "probe_step": 1, "probe_layers": [0, 4], "tau_reuse": 0.25, "tau_fallback": 0.5},
+                "teacache": {"safe_thresh": 0.15, "fast_thresh": 0.3, "coefficients": [1.0, 0.0]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(h3, "GpuLease", FakeLease)
+    monkeypatch.setattr(h3, "OfflineVlmEditJudge", FakeJudge)
+    monkeypatch.setattr(h3, "find_flux2_model", lambda *_a, **_k: tmp_path)
+    monkeypatch.setattr(h3, "load_multiref_bundle", lambda *_a, **_k: {"cases": [{"id": "c0", "p1_prompt": "p1"}]})
+    monkeypatch.setattr(h3, "OfflineLpipsMetric", lambda *a, **k: None)
+    monkeypatch.setattr(h3, "OfflineClipImageMetric", lambda *a, **k: None)
+    monkeypatch.setattr(h3, "clean_cuda", lambda *_a, **_k: None)
+
+    def _stop_after_vlm_load(*_a, **_k):
+        raise RuntimeError("stop_after_vlm_load")
+
+    monkeypatch.setattr(h3, "load_flux2_pipeline", _stop_after_vlm_load)
+
+    with pytest.raises(RuntimeError, match="stop_after_vlm_load"):
+        h3._run_final36(
+            {
+                "shard_id": "H3FF",
+                "model": "flux2",
+                "out_dir": str(tmp_path / "H3FF"),
+                "results_root": str(tmp_path),
+                "calibration_path": str(cal_path),
+                "gpu_idx": 0,
+                "mode": "smoke",
+                "enable_vlm_judge": True,
+            }
+        )
+
+    assert events == ["lease_enter", "vlm_init:cpu", "vlm_close", "lease_exit"]
+
+
+def test_gpulease_lock_first_retry_and_select_idle_gpus_lock_check(tmp_path: Path, monkeypatch) -> None:
+    import h20_suite.env_paths as env_paths
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+    readings = iter(
+        [
+            {"index": 0, "name": "H20", "uuid": "GPU-0", "memory_used_mib": 10, "memory_total_mib": 96000},
+            {"index": 0, "name": "H20", "uuid": "GPU-0", "memory_used_mib": 16148, "memory_total_mib": 96000},
+            {"index": 0, "name": "H20", "uuid": "GPU-0", "memory_used_mib": 10, "memory_total_mib": 96000},
+            {"index": 0, "name": "H20", "uuid": "GPU-0", "memory_used_mib": 10, "memory_total_mib": 96000},
+            {"index": 0, "name": "H20", "uuid": "GPU-0", "memory_used_mib": 10, "memory_total_mib": 96000},
+        ]
+    )
+    monkeypatch.setattr(env_paths, "nvidia_smi_query", lambda idx: next(readings))
+
+    inv = [
+        {"index": 0, "name": "H20", "uuid": "GPU-0", "memory_used_mib": 0},
+        {"index": 1, "name": "H20", "uuid": "GPU-1", "memory_used_mib": 0},
+    ]
+
+    with env_paths.GpuLease(0, tmp_path / "out1", wait_timeout_s=2.0, poll_interval_s=0.05) as lease:
+        assert lease.info_before["memory_used_mib"] == 10
+        assert env_paths.is_gpu_lock_free(0) is False
+        assert env_paths.select_idle_gpus("auto", max_used_mib=1024, gpus_inventory=inv, check_lock=True, env={}) == [1]
+        with pytest.raises(RuntimeError, match="GPU lock"):
+            with env_paths.GpuLease(0, tmp_path / "out2", wait_timeout_s=0.0):
+                pass
+
+    assert env_paths.is_gpu_lock_free(0) is True

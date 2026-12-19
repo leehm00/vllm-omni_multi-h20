@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import os
 import statistics
 from pathlib import Path
 from typing import Any
@@ -130,10 +131,70 @@ def aggregate_drift_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
 def write_shard_outputs(out_dir: Path, payload: dict[str, Any], md_text: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    (out_dir / "SUMMARY.md").write_text(md_text.rstrip() + "\n", encoding="utf-8")
+    _atomic_write_text(out_dir / "SUMMARY.md", md_text.rstrip() + "\n")
+    _atomic_write_text(out_dir / "result.json", json.dumps(payload, indent=2) + "\n")
+
+
+def clear_stale_shard_markers(shard_dir: Path) -> None:
+    for fname in ("result.json", "SUMMARY.md", "RESOURCE_RELEASE.json"):
+        (shard_dir / fname).unlink(missing_ok=True)
+
+
+def is_completed_shard_result(
+    run_dir: Path,
+    sid: str,
+    *,
+    expected_mode: str | None = None,
+) -> tuple[bool, str]:
+    """Strictly verify a shard finished cleanly before skipping it on --resume."""
+    shard_dir = run_dir / sid
+    if not shard_dir.exists():
+        return False, "not_started"
+    rf = shard_dir / "result.json"
+    if not rf.is_file() or rf.stat().st_size == 0:
+        return False, "incomplete_dir_no_result_json"
+    try:
+        data = json.loads(rf.read_text(encoding="utf-8"))
+    except Exception:
+        return False, "corrupt_result_json"
+    if not isinstance(data, dict):
+        return False, "corrupt_result_json"
+    status = data.get("status")
+    if status != "ok":
+        return False, f"status={status!r}"
+    declared = data.get("shard") or data.get("shard_id")
+    if declared is not None and str(declared) != sid:
+        return False, f"shard_mismatch={declared!r}"
+    has_completion = bool(data.get("finished_at")) or (
+        isinstance(data.get("wall_seconds"), (int, float)) and float(data["wall_seconds"]) >= 0.0
+    )
+    if not has_completion:
+        return False, "missing_completion_metadata"
+    if expected_mode is not None and data.get("mode") is not None and str(data.get("mode")) != str(expected_mode):
+        return False, f"mode_mismatch={data.get('mode')!r}_vs_{expected_mode!r}"
+    sf = shard_dir / "SUMMARY.md"
+    if not sf.is_file() or sf.stat().st_size == 0:
+        return False, "missing_summary_md"
+    return True, "completed_ok"
 
 
 def skipped_shard_result(shard_id: str, reason: str, out_dir: Path, env_info: dict[str, Any]) -> dict[str, Any]:

@@ -18,7 +18,8 @@ from typing import Any
 from uuid import uuid4
 
 from ._worker_v2 import SHARD_SPECS
-from .env_paths import REPO_ROOT, default_results_root, discover_environment, list_gpus, select_idle_gpus, utc_now, verify_v2_assets
+from .common import clear_stale_shard_markers, is_completed_shard_result
+from .env_paths import REPO_ROOT, default_results_root, discover_environment, list_gpus, select_idle_gpus, utc_now, verify_v2_assets, wait_gpu_idle
 
 STAGE1_SHARDS = ("H1Q_cal", "H1F_cal", "H0")
 STAGE2_SHARDS = ("H3FQ_a", "H3FQ_b", "H2Q", "H1Q", "H3FF", "H3S", "H2F", "H1F")
@@ -99,6 +100,7 @@ def _run_stage(
                 sid = queue.popleft()
             shard_dir = run_dir / sid
             shard_dir.mkdir(parents=True, exist_ok=True)
+            clear_stale_shard_markers(shard_dir)
             cfg_path = shard_dir / "shard_config.json"
             _, defaults = SHARD_SPECS[sid]
             cfg_obj = {
@@ -131,6 +133,7 @@ def _run_stage(
             env["HF_DATASETS_OFFLINE"] = "1"
             env["TOKENIZERS_PARALLELISM"] = "false"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["MULTIH20_MAX_USED_MIB"] = str(args.max_used_mib)
             env["PYTHONPATH"] = str(REPO_ROOT) + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
 
             print(f"[START {sid} ({stage_name}) @ GPU {gpu_idx}] -> {log_path}", flush=True)
@@ -164,8 +167,15 @@ def _run_stage(
             print(f"[DONE  {sid} ({stage_name}) @ GPU {gpu_idx}] status={st_lbl} wall={wall_s:.1f}s rc={proc.returncode}", flush=True)
             if proc.returncode != 0:
                 print(f"--- Tail of {log_path} ---\n{_tail_file(log_path, 20)}\n---", file=sys.stderr, flush=True)
+            with queue_lock:
+                has_more = bool(queue)
+            if has_more:
+                try:
+                    wait_gpu_idle(gpu_idx, max_used_mib=args.max_used_mib, timeout_s=15.0, poll_interval_s=1.0)
+                except Exception:
+                    pass
 
-    active_gpus = idle_gpus[: len(stage_shards)]
+    active_gpus = list(dict.fromkeys(idle_gpus))[: len(stage_shards)]
     with ThreadPoolExecutor(max_workers=len(active_gpus)) as pool:
         for f in [pool.submit(_worker, g) for g in active_gpus]:
             f.result()
@@ -191,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
 
     gpu_req = args.gpu if args.gpu is not None else args.gpus
     gpu_inv = list_gpus()
-    idle_gpus = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, gpus_inventory=gpu_inv)
+    idle_gpus = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, gpus_inventory=gpu_inv, check_lock=True)
 
     if args.resume is not None:
         run_dir = args.resume.expanduser().resolve()
@@ -205,17 +215,17 @@ def main(argv: list[str] | None = None) -> int:
     s1_all = [s for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS) if s in req_set]
     s2_all = [s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS, *V2_2_PROBE_SHARDS) if s in req_set]
 
+    resume_reasons: dict[str, str] = {}
+
     def _filter_resume(sids: list[str]) -> tuple[list[str], list[str]]:
         todo, skipped = [], []
         for sid in sids:
-            rf = run_dir / sid / "result.json"
-            if args.resume is not None and rf.is_file():
-                try:
-                    if json.loads(rf.read_text(encoding="utf-8")).get("status") == "ok":
-                        skipped.append(sid)
-                        continue
-                except Exception:
-                    pass
+            if args.resume is not None:
+                done, reason = is_completed_shard_result(run_dir, sid, expected_mode=args.mode)
+                resume_reasons[sid] = reason
+                if done:
+                    skipped.append(sid)
+                    continue
             todo.append(sid)
         return todo, skipped
 
@@ -235,6 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         "stage1_todo": s1_todo,
         "stage2_todo": s2_todo,
         "skipped_resume": s1_skip + s2_skip,
+        "resume_details": resume_reasons,
         "skip_qwen": bool(args.skip_qwen),
         "skip_flux2": bool(args.skip_flux2),
         "enable_vlm_judge": bool(args.enable_vlm_judge),
@@ -250,6 +261,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if not idle_gpus:
         raise RuntimeError(f"No idle GPUs available (request={gpu_req!r}, inventory={gpu_inv})")
+
+    if args.resume is not None:
+        all_skipped = s1_skip + s2_skip
+        all_requeue = {sid: resume_reasons[sid] for sid in (s1_todo + s2_todo) if sid in resume_reasons}
+        print(f"[RESUME] Skipping {len(all_skipped)} completed shard(s): {all_skipped}", flush=True)
+        print(f"[RESUME] Re-queuing {len(all_requeue)} shard(s): {all_requeue}", flush=True)
 
     run_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = run_dir / "logs"
@@ -268,7 +285,19 @@ def main(argv: list[str] | None = None) -> int:
         print("Stage 1 failed; aborting Stage 2.", file=sys.stderr, flush=True)
         return 1
 
-    s2_res, s2_fail = _run_stage("Stage2", s2_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=idle_gpus, args=args)
+    s2_gpus = idle_gpus
+    if s1_todo and s2_todo:
+        deadline = time.monotonic() + 15.0
+        refreshed = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, check_lock=True)
+        while not refreshed and time.monotonic() < deadline:
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+            refreshed = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, check_lock=True)
+        if not refreshed:
+            raise RuntimeError(f"No idle GPUs remaining before Stage 2 (request={gpu_req!r})")
+        s2_gpus = refreshed
+        print(f"[Stage2] Refreshed idle GPUs: {s2_gpus}", flush=True)
+
+    s2_res, s2_fail = _run_stage("Stage2", s2_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=s2_gpus, args=args)
     all_status.update(s2_res)
 
     sum_out = _load_v2_summarizer().summarize_v2_run_directory(run_dir)
