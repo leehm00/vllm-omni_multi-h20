@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from h20_suite.h4_naive_baselines import aggregate_h4_eval_rows
 from h20_suite.h4_public_datasets import _aggregate_public_rows
 from h20_suite.h6_matrix_closure import aggregate_dense_eval_rows
 from h20_suite.metrics import cluster_bootstrap_ci, summarize_psnr_mse
-from h20_suite.run_h20_v2 import ALL_V2_1_SHARDS, ALL_V2_3_SHARDS, ALL_V2_SHARDS, V2_2_PROBE_SHARDS
+from h20_suite.run_h20_v2 import ALL_V2_1_SHARDS, ALL_V2_3_SHARDS, ALL_V2_SHARDS, V2_2_PROBE_SHARDS, V2_4_SUPP_SHARDS
 
 
 MAIN_TABLE_ARMS = (
@@ -51,6 +52,15 @@ MAIN_TABLE_MODELS = ("Qwen-Image-Edit-2509", "FLUX.2-klein-4B", "OmniGen2")
 CANONICAL_PUBLIC_DATASETS = ("MagicBrush", "ImgEdit")
 CANONICAL_PUBLIC_PROTOCOLS = ("Chained-Anchored-MultiTurn", "FixedOrig-MultiRound")
 CANONICAL_SCALE_PAIRS = tuple((res, k) for res in (512, 1024) for k in (1, 2, 3, 4))
+STRUCTURALLY_NA_MODEL_ARMS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("FLUX.2-klein-4B", "Combined-Online+CacheDiT"),
+        ("FLUX.2-klein-4B", "TeaCache-Conservative"),
+        ("FLUX.2-klein-4B", "RegionE-Safe"),
+        ("Qwen-Image-Edit-2509", "RegionE-4Step-NoAVD"),
+        ("OmniGen2", "RegionE-4Step-NoAVD"),
+    }
+)
 
 
 def _normalise_arm(arm: Any) -> str:
@@ -81,12 +91,21 @@ def _rows_from_obj(obj: dict[str, Any] | None, *paths: str) -> list[dict[str, An
     return []
 
 
+def _infer_round_idx(row: dict[str, Any]) -> int | None:
+    r_idx = _coerce_round(row.get("round_idx"))
+    if r_idx is not None:
+        return r_idx
+    eid = str(row.get("eval_id") or "")
+    m = re.search(r"_r(\d+)$", eid)
+    return int(m.group(1)) if m else None
+
+
 def _aligned_final_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep the common two-round Final36 evaluation points when round metadata exists."""
-    with_round = [r for r in rows if r.get("round_idx") is not None]
+    with_round = [r for r in rows if _infer_round_idx(r) is not None]
     if not with_round:
         return list(rows)
-    return [r for r in rows if _coerce_round(r.get("round_idx")) in (1, 2)]
+    return [r for r in rows if _infer_round_idx(r) in (1, 2)]
 
 
 def _merge_dedup_rows(
@@ -147,6 +166,30 @@ def _aggregate_matrix_arm(
     arm: str,
     extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if (model, arm) in STRUCTURALLY_NA_MODEL_ARMS:
+        na_row: dict[str, Any] = {
+            "model": model,
+            "method": arm,
+            "arm": arm,
+            "type": "Native" if arm == "Native" else ("Online" if arm.startswith("Online") or arm.startswith("Combined") else "Baseline"),
+            "n": 0,
+            "na": True,
+            "mse_psnr": None,
+            "finite_psnr": None,
+            "exact_match_rate": None,
+            "lpips": None,
+            "lpips_ci": {"mean": None, "ci_low": None, "ci_high": None},
+            "lpips_pass_05": "N/A",
+            "delta_clip_t": None,
+            "delta_clip_i": None,
+            "mac_speedup": None,
+            "e2e_speedup": None,
+            "e2e_speedup_ci": {"mean": None, "ci_low": None, "ci_high": None},
+            "fallback_pct": None,
+        }
+        if extra_fields:
+            na_row.update(extra_fields)
+        return na_row
     items = [r for r in rows if _normalise_arm(r.get("arm")) == arm]
     psnr_values: list[float] = []
     mse_values: list[float] = []
@@ -295,12 +338,22 @@ def _render_matrix_md(
     sep_cells = ["---", *extra_align, "---", "---", "---:", "---:", "---:", "---", "---:", "---:", "---:", "---:", "---", "---:"]
     out = [f"## {title}", "", "| " + " | ".join(hdr_cells) + " |", "|" + "|".join(sep_cells) + "|"]
     for r in rows:
+        extra_vals = [str(r.get(k, "—")) for _, k in extra_cols]
+        if r.get("na"):
+            cells = [
+                str(r["model"]),
+                *extra_vals,
+                str(r["method"]),
+                str(r["type"]),
+                "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A",
+            ]
+            out.append("| " + " | ".join(cells) + " |")
+            continue
         lp_ci = r.get("lpips_ci") or {}
         e_ci = r.get("e2e_speedup_ci") or {}
         lp_s = "—" if lp_ci.get("mean") is None else f"{lp_ci['mean']:.4f} [{lp_ci.get('ci_low', lp_ci['mean']):.4f}, {lp_ci.get('ci_high', lp_ci['mean']):.4f}]"
         e_s = "—" if e_ci.get("mean") is None else f"{e_ci['mean']:.3f}x [{e_ci.get('ci_low', e_ci['mean']):.3f}x, {e_ci.get('ci_high', e_ci['mean']):.3f}x]"
         mse_s, fin_s = _fmt_matrix_psnr_cells(r)
-        extra_vals = [str(r.get(k, "—")) for _, k in extra_cols]
         cells = [
             str(r["model"]),
             *extra_vals,
@@ -348,12 +401,22 @@ def _render_matrix_tex(
         r"\midrule",
     ]
     for r in rows:
+        extra_vals = [r.get(k, "--") for _, k in extra_cols]
+        if r.get("na"):
+            cells = [
+                r["model"],
+                *extra_vals,
+                r["method"],
+                r["type"],
+                "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A",
+            ]
+            out.append(" & ".join(_tex_escape(v) for v in cells) + r" \\")
+            continue
         lp_ci = r.get("lpips_ci") or {}
         e_ci = r.get("e2e_speedup_ci") or {}
         lp_s = "--" if lp_ci.get("mean") is None else f"{lp_ci['mean']:.4f} [{lp_ci.get('ci_low', lp_ci['mean']):.4f}, {lp_ci.get('ci_high', lp_ci['mean']):.4f}]"
         e_s = "--" if e_ci.get("mean") is None else f"{e_ci['mean']:.3f}x [{e_ci.get('ci_low', e_ci['mean']):.3f}x, {e_ci.get('ci_high', e_ci['mean']):.3f}x]"
         mse_s, fin_s = _fmt_matrix_psnr_cells(r)
-        extra_vals = [r.get(k, "--") for _, k in extra_cols]
         cells = [
             r["model"],
             *extra_vals,
@@ -375,7 +438,9 @@ def _render_matrix_tex(
     return out
 
 
-def _write_main_matrix(run_dir: Path, shards: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _write_main_matrix(
+    run_dir: Path, shards: dict[str, dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     q_final = _aligned_final_rows(
         _merge_dedup_rows(
             [
@@ -472,14 +537,18 @@ def _write_main_matrix(run_dir: Path, shards: dict[str, dict[str, Any]]) -> dict
     def _r5_key(row: dict[str, Any]) -> tuple[Any, str]:
         return (row.get("case_id"), _normalise_arm(row.get("arm")))
 
+    h6q_r5 = _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "r5_sessions")
+    h6f_r5 = _rows_from_obj(shards.get("H6F_ortho"), "r5_sessions")
     r5_rows = {
-        "Qwen-Image-Edit-2509": _merge_dedup_rows(
-            [_rows_from_obj(shards.get("H4BQ_val"), "r5_sessions"), _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "r5_sessions")],
-            _r5_key,
+        "Qwen-Image-Edit-2509": (
+            _merge_dedup_rows([h6q_r5], _r5_key)
+            if len({_normalise_arm(r.get("arm")) for r in h6q_r5}) >= 8
+            else _merge_dedup_rows([_rows_from_obj(shards.get("H4BQ_val"), "r5_sessions"), h6q_r5], _r5_key)
         ),
-        "FLUX.2-klein-4B": _merge_dedup_rows(
-            [_rows_from_obj(shards.get("H4BF"), "r5_sessions"), _rows_from_obj(shards.get("H6F_ortho"), "r5_sessions")],
-            _r5_key,
+        "FLUX.2-klein-4B": (
+            _merge_dedup_rows([h6f_r5], _r5_key)
+            if len({_normalise_arm(r.get("arm")) for r in h6f_r5}) >= 8
+            else _merge_dedup_rows([_rows_from_obj(shards.get("H4BF"), "r5_sessions"), h6f_r5], _r5_key)
         ),
         "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_val"), "r5_sessions")], _r5_key),
     }
@@ -493,14 +562,18 @@ def _write_main_matrix(run_dir: Path, shards: dict[str, dict[str, Any]]) -> dict
             _normalise_arm(row.get("arm")),
         )
 
+    h6q_sc = _rows_from_obj(shards.get("H6Q_scale_all"), "rows")
+    h6f_sc = _rows_from_obj(shards.get("H6F_scale_all"), "rows")
     scale_rows = {
-        "Qwen-Image-Edit-2509": _merge_dedup_rows(
-            [_rows_from_obj(shards.get("H5Q_scale"), "rows"), _rows_from_obj(shards.get("H6Q_scale_all"), "rows")],
-            _scale_key,
+        "Qwen-Image-Edit-2509": (
+            _merge_dedup_rows([h6q_sc], _scale_key)
+            if h6q_sc
+            else _merge_dedup_rows([_rows_from_obj(shards.get("H5Q_scale"), "rows")], _scale_key)
         ),
-        "FLUX.2-klein-4B": _merge_dedup_rows(
-            [_rows_from_obj(shards.get("H5F_scale"), "rows"), _rows_from_obj(shards.get("H6F_scale_all"), "rows")],
-            _scale_key,
+        "FLUX.2-klein-4B": (
+            _merge_dedup_rows([h6f_sc], _scale_key)
+            if h6f_sc
+            else _merge_dedup_rows([_rows_from_obj(shards.get("H5F_scale"), "rows")], _scale_key)
         ),
         "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_scale"), "rows")], _scale_key),
     }
@@ -555,7 +628,12 @@ def _write_main_matrix(run_dir: Path, shards: dict[str, dict[str, Any]]) -> dict
             "extra_cols": [("Res", "resolution"), ("K", "k_refs")],
         },
     ]
-    md_lines = ["# MAIN_TABLE_MATRIX", "", "This matrix retains every registered model, dataset block, and baseline arm. Missing results are shown as `—`.", ""]
+    md_lines = [
+        "# MAIN_TABLE_MATRIX",
+        "",
+        "This matrix retains every registered model, dataset block, and baseline arm. Missing results are shown as `—`; structurally inapplicable model/method combinations (e.g., 4-step FLUX.2 `Combined-Online+CacheDiT` / `TeaCache-Conservative` / `RegionE-Safe`, and 28-step `RegionE-4Step-NoAVD`) are shown as `N/A`.",
+        "",
+    ]
     tex_lines: list[str] = []
     for table in tables:
         ex_cols = tuple((a, b) for a, b in table.get("extra_cols", []))
@@ -565,7 +643,470 @@ def _write_main_matrix(run_dir: Path, shards: dict[str, dict[str, Any]]) -> dict
     (run_dir / "MAIN_TABLE_MATRIX.md").write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8")
     (run_dir / "MAIN_TABLE_MATRIX.tex").write_text("\n".join(tex_lines).rstrip() + "\n", encoding="utf-8")
     (run_dir / "MAIN_TABLE_MATRIX.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
-    return matrix
+    return matrix, final_by_model, scale_rows
+
+
+def _binomial_sign_test_p(wins: int, losses: int) -> float | None:
+    """Exact two-sided binomial sign-test p-value over non-tied paired differences."""
+    n = int(wins) + int(losses)
+    if n <= 0:
+        return None
+    k = min(int(wins), int(losses))
+    tail = sum(math.comb(n, i) for i in range(k + 1)) * (0.5**n)
+    return min(1.0, 2.0 * tail)
+
+
+def _fmt_p(p_val: float | None) -> str:
+    if p_val is None:
+        return "—"
+    if p_val < 1e-4:
+        return "<0.0001"
+    return f"{p_val:.4f}"
+
+
+def _render_simple_md_table(title: str, headers: list[str], rows: list[list[Any]], alignments: list[str] | None = None) -> list[str]:
+    seps = alignments if (alignments and len(alignments) == len(headers)) else ["---"] * len(headers)
+    out = [f"## {title}", "", "| " + " | ".join(headers) + " |", "|" + "|".join(seps) + "|"]
+    for row in rows:
+        out.append("| " + " | ".join("—" if v is None else str(v) for v in row) + " |")
+    out.append("")
+    return out
+
+
+def _render_simple_tex_table(title: str, headers: list[str], rows: list[list[Any]], col_spec: str | None = None) -> list[str]:
+    spec = col_spec if col_spec else ("l" + "r" * max(0, len(headers) - 1))
+    out = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        f"\\caption{{{_tex_escape(title)}}}",
+        f"\\begin{{tabular}}{{{spec}}}",
+        r"\toprule",
+        " & ".join(_tex_escape(h) for h in headers) + r" \\",
+        r"\midrule",
+    ]
+    for row in rows:
+        out.append(" & ".join(_tex_escape("--" if v is None else v) for v in row) + r" \\")
+    out.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
+    return out
+
+
+def _write_supplementary_tables(
+    run_dir: Path,
+    shards: dict[str, dict[str, Any]],
+    final_by_model: dict[str, list[dict[str, Any]]],
+    scale_rows: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Generate SUPPLEMENTARY_TABLES.{md,tex,json} covering Tables S1-S9 and visual grids."""
+    md: list[str] = [
+        "# SUPPLEMENTARY_TABLES",
+        "",
+        "Comprehensive supplementary tables spanning Final36 breakdowns, paired statistical significance, "
+        "3-model system audits, dynamic lifecycles, Val12 ablations, Pareto frontiers, multi-seed stability, "
+        "memory footprint scaling, and qualitative visual grid paths.",
+        "",
+    ]
+    tex: list[str] = []
+    tables_json: dict[str, Any] = {}
+
+    def _emit_table(key: str, title: str, headers: list[str], rows: list[list[Any]], col_spec: str | None = None, align: list[str] | None = None) -> None:
+        tables_json[key] = {"title": title, "headers": headers, "rows": rows}
+        md.extend(_render_simple_md_table(title, headers, rows, alignments=align))
+        tex.extend(_render_simple_tex_table(title, headers, rows, col_spec=col_spec))
+
+    # Table S1: Final36 Per-Category & Per-K Breakdown (3 models)
+    s1_rows: list[list[Any]] = []
+    for model in MAIN_TABLE_MODELS:
+        m_rows = final_by_model.get(model, [])
+        if not m_rows:
+            continue
+        for axis_lbl, axis_key in (("Category", "category"), ("K", "k_refs")):
+            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for r in m_rows:
+                arm = _normalise_arm(r.get("arm"))
+                if (model, arm) in STRUCTURALLY_NA_MODEL_ARMS:
+                    continue
+                gv = r.get(axis_key)
+                if gv is None or str(gv) == "":
+                    continue
+                groups.setdefault((str(gv), arm), []).append(r)
+            for (gv, arm), items in sorted(groups.items()):
+                lps = [float(x["lpips"]) for x in items if _numeric(x, "lpips") is not None]
+                spds = [float(x["e2e_speedup"]) for x in items if _numeric(x, "e2e_speedup") is not None]
+                macs = [float(x["mac_speedup"]) for x in items if _numeric(x, "mac_speedup") is not None]
+                pass05 = f"{sum(1 for v in lps if v <= 0.05)}/{len(lps)}" if lps else "—"
+                fbs = sum(1 for x in items if x.get("fallback_mode") in ("late25", "full_fresh"))
+                s1_rows.append(
+                    [
+                        model,
+                        axis_lbl,
+                        gv,
+                        arm,
+                        len(items),
+                        f"{(sum(lps) / len(lps)):.4f}" if lps else "—",
+                        pass05,
+                        f"{(sum(macs) / len(macs)):.3f}x" if macs else "—",
+                        f"{(sum(spds) / len(spds)):.3f}x" if spds else "—",
+                        f"{(100.0 * fbs / max(1, len(items))):.1f}%",
+                    ]
+                )
+    _emit_table(
+        "S1_final36_breakdown",
+        "Table S1. Final36 Per-Category and Per-K Breakdown (3 Models)",
+        ["Model", "Axis", "Group", "Method", "N", "Mean LPIPS", "<=0.05", "MAC Spd", "E2E Spd", "FB%"],
+        s1_rows,
+        col_spec="llllrrrrrr",
+    )
+
+    # Table S2: Final36 Paired Statistical Significance (cluster-bootstrap 95% CI + exact sign test)
+    s2_rows: list[list[Any]] = []
+    cmp_baselines = (
+        "Cross-WholeBundle",
+        "TeaCache-Safe",
+        "TeaCache-Conservative",
+        "CacheDiT-Safe",
+        "ToCa-Safe",
+        "RegionE-Safe",
+        "RegionE-4Step-NoAVD",
+    )
+    for model in MAIN_TABLE_MODELS:
+        m_rows = final_by_model.get(model, [])
+        if not m_rows:
+            continue
+        by_pt_arm: dict[tuple[Any, str], dict[str, Any]] = {}
+        eval_ids: set[Any] = set()
+        for r in m_rows:
+            pt = r.get("eval_id")
+            if pt is None:
+                pt = (r.get("case_id"), _infer_round_idx(r))
+            arm = _normalise_arm(r.get("arm"))
+            by_pt_arm[(pt, arm)] = r
+            eval_ids.add(pt)
+        for ours in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+            if (model, ours) in STRUCTURALLY_NA_MODEL_ARMS:
+                continue
+            for base in cmp_baselines:
+                if (model, base) in STRUCTURALLY_NA_MODEL_ARMS:
+                    continue
+                dlp_c: dict[str, list[float]] = {}
+                dsp_c: dict[str, list[float]] = {}
+                lp_w = lp_l = sp_w = sp_l = 0
+                for pt in sorted(eval_ids, key=str):
+                    ro = by_pt_arm.get((pt, ours))
+                    rb = by_pt_arm.get((pt, base))
+                    if ro is None or rb is None:
+                        continue
+                    cid = str(ro.get("case_id", pt))
+                    lo, lb = _numeric(ro, "lpips"), _numeric(rb, "lpips")
+                    if lo is not None and lb is not None:
+                        d_lp = lo - lb
+                        dlp_c.setdefault(cid, []).append(d_lp)
+                        if d_lp < -1e-6:
+                            lp_w += 1
+                        elif d_lp > 1e-6:
+                            lp_l += 1
+                    so, sb = _numeric(ro, "e2e_speedup"), _numeric(rb, "e2e_speedup")
+                    if so is not None and sb is not None:
+                        d_sp = so - sb
+                        dsp_c.setdefault(cid, []).append(d_sp)
+                        if d_sp > 1e-6:
+                            sp_w += 1
+                        elif d_sp < -1e-6:
+                            sp_l += 1
+                n_pairs = sum(len(v) for v in dsp_c.values())
+                n_lp_pairs = sum(len(v) for v in dlp_c.values())
+                if n_pairs <= 0:
+                    continue
+                lp_tot = lp_w + lp_l
+                lp_ties = max(0, n_lp_pairs - lp_tot)
+                sp_tot = sp_w + sp_l
+                sp_ties = max(0, n_pairs - sp_tot)
+                s2_rows.append(
+                    [
+                        model,
+                        f"{ours} vs {base}",
+                        n_pairs,
+                        _fmt_ci(cluster_bootstrap_ci(dlp_c), digits=4),
+                        f"{100.0 * lp_w / lp_tot:.1f}% ({lp_w}/{lp_l}/{lp_ties})" if lp_tot else f"— (0/0/{lp_ties})",
+                        _fmt_p(_binomial_sign_test_p(lp_w, lp_l)),
+                        _fmt_ci(cluster_bootstrap_ci(dsp_c), digits=3, suffix="x"),
+                        f"{100.0 * sp_w / sp_tot:.1f}% ({sp_w}/{sp_l}/{sp_ties})" if sp_tot else f"— (0/0/{sp_ties})",
+                        _fmt_p(_binomial_sign_test_p(sp_w, sp_l)),
+                    ]
+                )
+    _emit_table(
+        "S2_paired_significance",
+        "Table S2. Final36 Paired Statistical Significance (Cluster-Bootstrap 95% CI & Exact Sign Test; W/L/T)",
+        ["Model", "Comparison", "N", "dLPIPS [95% CI]", "LPIPS Win% (W/L/T)", "p(LPIPS)", "dE2E [95% CI]", "E2E Win% (W/L/T)", "p(E2E)"],
+        s2_rows,
+        col_spec="llrlrrlrr",
+    )
+
+    # Table S3: 3-Model System Audit (H0 + H7O_audit)
+    s3_rows: list[list[Any]] = []
+    for sid in ("H0", "H7O_audit"):
+        obj = shards.get(sid)
+        if not (obj and obj.get("status") == "ok"):
+            continue
+        for r in obj.get("audit1_fair_timing", []):
+            s3_rows.append(
+                [
+                    "Audit1-Timing", r.get("model"), r.get("resolution"), r.get("arm"),
+                    f"{float(r['denoise_s']):.4f}s", f"{float(r['total_request_s']):.4f}s",
+                    f"ovh={float(r['overhead_vs_uninst_ms']):.2f}ms", "—",
+                ]
+            )
+        for r in obj.get("audit2_int8_transfer", []):
+            lp_s = "—" if r.get("lpips_to_native") is None else f"{float(r['lpips_to_native']):.4f}"
+            s3_rows.append(
+                [
+                    "Audit2-DMA", r.get("model"), r.get("resolution"), r.get("arm"),
+                    f"{float(r['denoise_s']):.4f}s", f"{float(r['total_request_s']):.4f}s",
+                    f"H2D={float(r['h2d_mib']):.1f}MiB, DMAs={r.get('n_dma_calls')}, wait={float(r['wait_event_ms']):.1f}ms",
+                    f"LPIPS={lp_s}",
+                ]
+            )
+        for r in obj.get("audit3_online_parity", []):
+            s3_rows.append(
+                [
+                    "Audit3-Parity", r.get("model"), r.get("resolution"), f"Live/Static ({r.get('fallback_mode')})",
+                    f"probe={float(r['total_probe_ms']):.2f}ms", f"reuse={r.get('reuse_refs')}",
+                    f"PSNR={float(r['psnr_live_vs_static']):.2f}", f"exact={r.get('exact_rgb_match')}, pass={r.get('passed')}",
+                ]
+            )
+    _emit_table(
+        "S3_system_audit",
+        "Table S3. 3-Model System Audit (Fair Timing, Single-DMA INT8 Breakdown & Online Parity)",
+        ["Section", "Model", "Res", "Arm", "Col1", "Col2", "Detail", "Parity/LPIPS"],
+        s3_rows,
+        col_spec="llrlllll",
+    )
+
+    # Table S4: 3-Model Dynamic Lifecycle (H2F + H2Q + H7O_lifecycle)
+    s4_rows: list[list[Any]] = []
+    for sid, m_lbl in (("H2F", "FLUX.2-klein-4B"), ("H2Q", "Qwen-Image-Edit-2509"), ("H7O_lifecycle", "OmniGen2")):
+        h2 = shards.get(sid)
+        if not (h2 and h2.get("status") == "ok"):
+            continue
+        for r in h2.get("s12_sessions", []):
+            s4_rows.append(
+                [
+                    m_lbl, f"R{r.get('rounds')}-S12", f"{r.get('case_id')}@{r.get('resolution')}", r.get("arm"),
+                    f"{float(r['amortized_speedup']):.3f}x", "—" if r.get("mean_lpips") is None else f"{float(r['mean_lpips']):.4f}",
+                    f"BE={r.get('break_even_round')}, FB={100.0 * float(r.get('fallback_rate', 0.0)):.1f}%",
+                ]
+            )
+        for r in h2.get("s3_swap", []):
+            s4_rows.append(
+                [
+                    m_lbl, f"S3-{r.get('direction')}", str(r.get("swap_id")), r.get("arm"),
+                    f"{float(r['e2e_speedup']):.3f}x", "—" if r.get("lpips") is None else f"{float(r['lpips']):.4f}",
+                    f"ghost={r.get('ghost_dclip')}, reuse={r.get('reuse_refs')}",
+                ]
+            )
+        for r in h2.get("s4_dynamic", []):
+            s4_rows.append(
+                [
+                    m_lbl, "S4-Dyn", str(r.get("op")), r.get("arm"),
+                    f"{float(r['e2e_speedup']):.3f}x", "—" if r.get("lpips") is None else f"{float(r['lpips']):.4f}",
+                    f"ghostB={r.get('ghost_b_dclip')}, reuse={r.get('reuse_refs')}",
+                ]
+            )
+        for r in h2.get("r10_pool", []):
+            s4_rows.append(
+                [
+                    m_lbl, f"R{r.get('rounds')}-Pool", str(r.get("case_id")), r.get("arm"),
+                    f"{float(r['amortized_speedup']):.3f}x", f"{float(r['mean_lpips']):.4f}",
+                    f"worst={float(r['worst_lpips']):.4f}, promo={r.get('anchor_promotions')}",
+                ]
+            )
+    _emit_table(
+        "S4_dynamic_lifecycle",
+        "Table S4. 3-Model Dynamic Lifecycle (R=5 512/1024, S3 Swap, S4 Add/Drop, R=10 CleanAnchorPool)",
+        ["Model", "Stage", "Case/Op", "Arm", "Spd", "Mean LPIPS", "Notes"],
+        s4_rows,
+        col_spec="llllrrl",
+    )
+
+    # Table S5: 3-Model Progressive Component Ablation Ladder (Val12)
+    s5_rows: list[list[Any]] = []
+    for sid in ("H7Q_ablation", "H7F_ablation", "H7O_ablation"):
+        obj = shards.get(sid)
+        if not (obj and obj.get("status") == "ok"):
+            continue
+        for a in obj.get("ladder_summary", []):
+            ps_s, _, _ = _fmt_psnr_cols(a)
+            s5_rows.append(
+                [
+                    a.get("model"), a.get("arm"), a.get("n"), ps_s,
+                    _fmt_ci(a.get("lpips_ci")), a.get("lpips_pass_05", "—"),
+                    f"{float(a.get('mac_speedup_mean', 1.0)):.3f}x",
+                    _fmt_ci(a.get("e2e_speedup_ci"), digits=3, suffix="x"),
+                    f"{float(a.get('fallback_pct', 0.0)):.1f}%",
+                ]
+            )
+    _emit_table(
+        "S5_component_ladder",
+        "Table S5. 3-Model Progressive Component Ablation Ladder (Val12)",
+        ["Model", "Step", "N", "MSE-PSNR", "LPIPS [95% CI]", "<=0.05", "MAC Spd", "E2E Spd [95% CI]", "FB%"],
+        s5_rows,
+        col_spec="llrrlrrlr",
+    )
+
+    # Table S6: 3-Model Selector Scorecard + Hyperparameter Sensitivity (Val12)
+    s6_rows: list[list[Any]] = []
+    for sid, m_lbl in (("H1Q", "qwen-2509"), ("H1F", "flux2-klein-4b"), ("H7O_ablation", "omnigen2")):
+        obj = shards.get(sid)
+        if not (obj and obj.get("status") == "ok"):
+            continue
+        sc = obj.get("selector_scorecard") if sid == "H7O_ablation" else obj.get("scorecard")
+        arms = obj.get("selector_arm_summary") if sid == "H7O_ablation" else obj.get("arm_summary")
+        sc = sc or {}
+        arms = list(arms or [])
+        if sid == "H7O_ablation" and not any(a.get("arm") == "Strong-Within-PerRef" for a in arms):
+            h6o_v = shards.get("H6O_val")
+            steps_match = (
+                h6o_v is not None
+                and (
+                    h6o_v.get("steps") is None
+                    or obj.get("steps") is None
+                    or int(h6o_v["steps"]) == int(obj["steps"])
+                )
+            )
+            if h6o_v and h6o_v.get("status") == "ok" and steps_match:
+                for a in (h6o_v.get("val12") or {}).get("arm_summary", []):
+                    if a.get("arm") == "Strong-Within-PerRef":
+                        arms.append(a)
+        top1_s = f"{sc.get('sensitive_ref_top1_acc')} ({sc.get('sensitive_ref_top1_counts')})"
+        for a in arms:
+            if a.get("arm") not in ("Native", "Strong-Within-PerRef", "Cross-WholeBundle", "Fixed-Ref0", "Random-PerRef", "Online-PerRef", "Oracle-PerRef"):
+                continue
+            s6_rows.append(
+                [
+                    m_lbl, "Scorecard", a.get("arm"), a.get("n"),
+                    _fmt_ci(a.get("lpips_ci")), f"{float(a.get('mac_speedup_mean', 1.0)):.3f}x",
+                    _fmt_ci(a.get("e2e_speedup_ci"), digits=3, suffix="x"),
+                    f"{100.0 * float(a.get('fallback_rate', 0.0)):.1f}%",
+                    top1_s if a.get("arm") == "Online-PerRef" else "—",
+                ]
+            )
+    for sid in ("H7Q_ablation", "H7F_ablation", "H7O_ablation"):
+        obj = shards.get(sid)
+        if not (obj and obj.get("status") == "ok"):
+            continue
+        for a in obj.get("sensitivity_summary", []):
+            s6_rows.append(
+                [
+                    a.get("model"), f"Sens:{a.get('axis')}", a.get("setting"), a.get("n"),
+                    _fmt_ci(a.get("lpips_ci")), f"{float(a.get('mac_speedup_mean', 1.0)):.3f}x",
+                    _fmt_ci(a.get("e2e_speedup_ci"), digits=3, suffix="x"),
+                    f"{float(a.get('fallback_pct', 0.0)):.1f}%", "—",
+                ]
+            )
+    _emit_table(
+        "S6_selector_and_sensitivity",
+        "Table S6. 3-Model Selector Scorecard (Oracle/Random/Fixed-Ref0/Top-1) and Sensitivity Sweep (Val12)",
+        ["Model", "Axis", "Arm / Setting", "N", "LPIPS [95% CI]", "MAC Spd", "E2E Spd [95% CI]", "FB%", "Top-1 Acc"],
+        s6_rows,
+        col_spec="lllrlrlrr",
+    )
+
+    # Table S7: 3-Model Speedup-vs-LPIPS Pareto Frontier (Val12)
+    s7_rows: list[list[Any]] = []
+    for sid in ("H7Q_ablation", "H7F_ablation", "H7O_ablation"):
+        obj = shards.get(sid)
+        if not (obj and obj.get("status") == "ok"):
+            continue
+        for a in obj.get("pareto_summary", []):
+            ps_s, _, _ = _fmt_psnr_cols(a)
+            s7_rows.append(
+                [
+                    a.get("model"), a.get("family"), a.get("operating_point"), a.get("n"), ps_s,
+                    _fmt_ci(a.get("lpips_ci")), a.get("lpips_pass_05", "—"),
+                    f"{float(a.get('mac_speedup_mean', 1.0)):.3f}x",
+                    _fmt_ci(a.get("e2e_speedup_ci"), digits=3, suffix="x"),
+                ]
+            )
+    _emit_table(
+        "S7_pareto_frontier",
+        "Table S7. 3-Model Speedup-vs-LPIPS Pareto Frontier (Val12)",
+        ["Model", "Family", "Operating Point", "N", "MSE-PSNR", "LPIPS [95% CI]", "<=0.05", "MAC Spd", "E2E Spd [95% CI]"],
+        s7_rows,
+        col_spec="lllrrlrrl",
+    )
+
+    # Table S8: 3-Model Multi-Seed Stability (Val12)
+    s8_rows: list[list[Any]] = []
+    for sid in ("H7Q_ablation", "H7F_ablation", "H7O_ablation"):
+        obj = shards.get(sid)
+        if not (obj and obj.get("status") == "ok"):
+            continue
+        for a in obj.get("multiseed_summary", []):
+            lp_ms = "—" if a.get("lpips_mean") is None else f"{float(a['lpips_mean']):.4f} +/- {float(a.get('lpips_std', 0.0)):.4f}"
+            sp_ms = f"{float(a['e2e_speedup_mean']):.3f}x +/- {float(a.get('e2e_speedup_std', 0.0)):.3f}x"
+            ag_s = "—" if a.get("decision_agreement_rate") is None else f"{100.0 * float(a['decision_agreement_rate']):.1f}%"
+            s8_rows.append(
+                [
+                    a.get("model"), a.get("arm"), a.get("n_cases"), a.get("n_seeds"),
+                    lp_ms, sp_ms, f"{float(a.get('mac_speedup_mean', 1.0)):.3f}x",
+                    f"{float(a.get('fallback_pct', 0.0)):.1f}%", ag_s,
+                ]
+            )
+    _emit_table(
+        "S8_multiseed_stability",
+        "Table S8. 3-Model Multi-Seed Stability (Val12, 4 Seeds)",
+        ["Model", "Arm", "Cases", "Seeds", "LPIPS (mean +/- std)", "E2E Spd (mean +/- std)", "MAC Spd", "FB%", "Decision Agree%"],
+        s8_rows,
+        col_spec="llrrllrrr",
+    )
+
+    # Table S9: 3-Model Memory Footprint Scaling (K=1..4 x {512^2, 1024^2})
+    s9_rows: list[list[Any]] = []
+    for model in MAIN_TABLE_MODELS:
+        m_sc = [r for r in scale_rows.get(model, []) if _normalise_arm(r.get("arm")) == "Online-PerRef-FullSystem"]
+        m_sc.sort(key=lambda r: (int(_coerce_round(r.get("resolution")) or 0), int(_coerce_round(r.get("k_refs")) or 0)))
+        for r in m_sc:
+            bf = _numeric(r, "bank_bf16_mib")
+            i8 = _numeric(r, "bank_int8_mib")
+            comp = f"{(bf / i8):.2f}x" if (bf is not None and i8 is not None and i8 > 0) else "—"
+            h2d = _numeric(r, "h2d_mib")
+            vram = _numeric(r, "peak_vram_mib")
+            s9_rows.append(
+                [
+                    model,
+                    _coerce_round(r.get("resolution")),
+                    _coerce_round(r.get("k_refs")),
+                    f"{bf:.2f}" if bf is not None else "—",
+                    f"{i8:.2f}" if i8 is not None else "—",
+                    comp,
+                    f"{h2d:.2f}" if h2d is not None else "—",
+                    f"{vram:.1f}" if vram is not None else "—",
+                ]
+            )
+    _emit_table(
+        "S9_memory_footprint",
+        "Table S9. 3-Model Memory Footprint Scaling (K=1..4 x {512^2, 1024^2})",
+        ["Model", "Res", "K", "BF16 Bank (MiB)", "INT8 Bank (MiB)", "Comp Ratio", "H2D (MiB)", "Peak VRAM (MiB)"],
+        s9_rows,
+        col_spec="lrrrrrrr",
+    )
+
+    # Qualitative Visual Grids Index
+    grid_rows: list[list[Any]] = []
+    for sid in ("H7Q_ablation", "H7F_ablation", "H7O_ablation"):
+        obj = shards.get(sid)
+        if not (obj and obj.get("status") == "ok"):
+            continue
+        for g in obj.get("visual_grids", []):
+            grid_rows.append([obj.get("model"), g.get("case_id"), len(g.get("panels", [])), g.get("grid_path")])
+    if grid_rows:
+        tables_json["visual_grids"] = {"title": "Qualitative Visual Grids", "rows": grid_rows}
+        md.extend(_render_simple_md_table("Appendix. Qualitative Visual Comparison Grids", ["Model", "Case", "Panels", "Grid Path"], grid_rows))
+
+    supp = {"run_dir": str(run_dir), "tables": tables_json}
+    (run_dir / "SUPPLEMENTARY_TABLES.md").write_text("\n".join(md).rstrip() + "\n", encoding="utf-8")
+    (run_dir / "SUPPLEMENTARY_TABLES.tex").write_text("\n".join(tex).rstrip() + "\n", encoding="utf-8")
+    (run_dir / "SUPPLEMENTARY_TABLES.json").write_text(json.dumps(supp, indent=2) + "\n", encoding="utf-8")
+    return supp
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -676,7 +1217,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     run_dir = Path(run_dir).expanduser().resolve()
     plan = _read_json(run_dir / "RUN_PLAN_V2.json") or {}
     shards: dict[str, dict[str, Any]] = {}
-    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS, *V2_2_PROBE_SHARDS, *ALL_V2_3_SHARDS):
+    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS, *V2_2_PROBE_SHARDS, *ALL_V2_3_SHARDS, *V2_4_SUPP_SHARDS):
         obj = _read_json(run_dir / sid / "result.json")
         if obj is not None:
             shards[sid] = obj
@@ -698,13 +1239,15 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     final36_qwen_h4b_merged = (
         aggregate_h4_eval_rows(q_h4_rows, model_label="qwen-2509", split_label="Final36") if q_h4_rows else None
     )
-    main_matrix = _write_main_matrix(run_dir, shards)
+    main_matrix, final_by_model, scale_rows = _write_main_matrix(run_dir, shards)
+    supp_tables = _write_supplementary_tables(run_dir, shards, final_by_model, scale_rows)
 
     show_sids = (
         list(ALL_V2_SHARDS)
         + (list(ALL_V2_1_SHARDS) if any(s in shards for s in ALL_V2_1_SHARDS) else [])
         + (list(V2_2_PROBE_SHARDS) if any(s in shards for s in V2_2_PROBE_SHARDS) else [])
         + (list(ALL_V2_3_SHARDS) if any(s in shards for s in ALL_V2_3_SHARDS) else [])
+        + (list(V2_4_SUPP_SHARDS) if any(s in shards for s in V2_4_SUPP_SHARDS) else [])
     )
 
     md: list[str] = [
@@ -713,6 +1256,8 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         "## Unified SparseEdit-Style Main Matrix",
         "",
         f"The dense five-table matrix is available in [`MAIN_TABLE_MATRIX.md`](MAIN_TABLE_MATRIX.md), [`MAIN_TABLE_MATRIX.tex`](MAIN_TABLE_MATRIX.tex), and [`MAIN_TABLE_MATRIX.json`](MAIN_TABLE_MATRIX.json). Final36 aligned points are `{main_matrix['tables'][0].get('aligned_points', 0)}`.",
+        "",
+        "Comprehensive supplementary tables (Tables S1–S9 and visual grid index) are available in [`SUPPLEMENTARY_TABLES.md`](SUPPLEMENTARY_TABLES.md), [`SUPPLEMENTARY_TABLES.tex`](SUPPLEMENTARY_TABLES.tex), and [`SUPPLEMENTARY_TABLES.json`](SUPPLEMENTARY_TABLES.json).",
         "",
         f"- **Run Dir**: `{run_dir}`",
         f"- **Host**: `{plan.get('host', 'unknown')}` | **Mode**: `{plan.get('mode', 'unknown')}`",
@@ -1012,7 +1557,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
 
     # H6: OmniGen2 & Matrix Closure Extension
     h6_shards = [
-        "H6O_cal", "H6O_val", "H6O_f36_a", "H6O_f36_b", "H6O_pub", "H6O_scale",
+        "H6O_cal", "H6Q_cal_ortho", "H6O_val", "H6O_f36_a", "H6O_f36_b", "H6O_pub", "H6O_scale",
         "H6Q_f36_ortho_a", "H6Q_f36_ortho_b", "H6Q_scale_all",
         "H6F_ortho", "H6F_scale_all",
     ]
@@ -1040,14 +1585,14 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         if (h6o_a and h6o_a.get("status") == "ok") or (h6o_b and h6o_b.get("status") == "ok"):
             o_rows = _aligned_final_rows(_rows_from_obj(h6o_a, "rows") + _rows_from_obj(h6o_b, "rows"))
             if o_rows:
-                md.extend(_render_h4_section("OmniGen2 (Final36 Merged H6O_f36_a+H6O_f36_b)", aggregate_h4_eval_rows(o_rows, model_label="omnigen2", split_label="Final36")))
+                md.extend(_render_h4_section("OmniGen2 (Final36 Merged H6O_f36_a+H6O_f36_b)", aggregate_dense_eval_rows(o_rows, model_label="omnigen2", split_label="Final36")))
 
         h6q_a = shards.get("H6Q_f36_ortho_a")
         h6q_b = shards.get("H6Q_f36_ortho_b")
         if (h6q_a and h6q_a.get("status") == "ok") or (h6q_b and h6q_b.get("status") == "ok"):
             q_o_rows = _aligned_final_rows(_rows_from_obj(h6q_a, "rows") + _rows_from_obj(h6q_b, "rows"))
             if q_o_rows:
-                md.extend(_render_h4_section("Qwen-2509 (Final36 Ortho H6Q_f36_ortho_a+b)", aggregate_h4_eval_rows(q_o_rows, model_label="qwen-2509", split_label="Final36-Ortho")))
+                md.extend(_render_h4_section("Qwen-2509 (Final36 Ortho H6Q_f36_ortho_a+b)", aggregate_dense_eval_rows(q_o_rows, model_label="qwen-2509", split_label="Final36-Ortho")))
 
         h6f_o = shards.get("H6F_ortho")
         if h6f_o and h6f_o.get("status") == "ok":
@@ -1091,6 +1636,23 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                 md.append(f"- `{s_id}`: `{len(s_obj.get('rows', []))}` scaling rows recorded (see Table 5 in `MAIN_TABLE_MATRIX.md`).")
         md.append("")
 
+    if any(shards.get(s) and shards[s].get("status") == "ok" for s in V2_4_SUPP_SHARDS):
+        md.extend(["## H7: Comprehensive Supplementary Audits & Val12 Ablations", ""])
+        for s_id in V2_4_SUPP_SHARDS:
+            s_obj = shards.get(s_id)
+            if not (s_obj and s_obj.get("status") == "ok"):
+                continue
+            if s_id == "H7O_audit":
+                md.append(f"- `{s_id}`: Audit1={len(s_obj.get('audit1_fair_timing', []))}, Audit2={len(s_obj.get('audit2_int8_transfer', []))}, Audit3={len(s_obj.get('audit3_online_parity', []))}")
+            elif s_id == "H7O_lifecycle":
+                md.append(f"- `{s_id}`: S12={len(s_obj.get('s12_sessions', []))}, S3={len(s_obj.get('s3_swap', []))}, S4={len(s_obj.get('s4_dynamic', []))}, R10={len(s_obj.get('r10_pool', []))}")
+            else:
+                md.append(
+                    f"- `{s_id}`: Ladder={len(s_obj.get('component_ladder', []))}, Sens={len(s_obj.get('sensitivity', []))}, "
+                    f"Pareto={len(s_obj.get('pareto', []))}, MultiSeed={len(s_obj.get('multiseed', []))}, Grids={len(s_obj.get('visual_grids', []))}"
+                )
+        md.append("")
+
     summary_json = {
         "run_dir": str(run_dir),
         "plan": plan,
@@ -1098,6 +1660,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         "final36_qwen_merged": final36_qwen_merged,
         "final36_qwen_h4b_merged": final36_qwen_h4b_merged,
         "main_matrix": main_matrix,
+        "supplementary_tables": supp_tables,
     }
     json_path = run_dir / "h20_v2_summary.json"
     md_path = run_dir / "h20_v2_summary.md"
@@ -1109,6 +1672,9 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         "main_matrix_json": run_dir / "MAIN_TABLE_MATRIX.json",
         "main_matrix_md": run_dir / "MAIN_TABLE_MATRIX.md",
         "main_matrix_tex": run_dir / "MAIN_TABLE_MATRIX.tex",
+        "supplementary_json": run_dir / "SUPPLEMENTARY_TABLES.json",
+        "supplementary_md": run_dir / "SUPPLEMENTARY_TABLES.md",
+        "supplementary_tex": run_dir / "SUPPLEMENTARY_TABLES.tex",
     }
 
 

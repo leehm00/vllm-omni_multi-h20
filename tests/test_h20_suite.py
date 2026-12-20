@@ -376,11 +376,11 @@ def test_qwen_vit_hook_transformers_v5_model_output() -> None:
     assert isinstance(ref_out, BaseModelOutputWithPooling)
     ref_splits = torch.split(ref_out.pooler_output, split_sizes)
 
-    # 1. Populate pass (2 misses)
+    # 1. Populate pass (2 misses executed in 1 batched visual call)
     vis.calls = 0
     with install_vit_cache_hook(vis, fe, active_image_hashes=["imgA", "imgB"], populate=True):
         out_pop = vis(hs, grid_thw=thw, return_dict=True)
-    assert vis.calls == 2
+    assert vis.calls == 1
     assert isinstance(out_pop, BaseModelOutputWithPooling)
     assert tensor_parity(ref_out.last_hidden_state, out_pop.last_hidden_state)["max_abs_diff"] == 0.0
     assert tensor_parity(ref_out.pooler_output, out_pop.pooler_output)["max_abs_diff"] == 0.0
@@ -409,7 +409,7 @@ def test_qwen_vit_hook_transformers_v5_model_output() -> None:
     vis.calls = 0
     with install_vit_cache_hook(vis, fe, active_image_hashes=["imgA", "imgB"], populate=True):
         out_tup_pop = vis(hs, grid_thw=thw, return_dict=False, output_hidden_states=True)
-    assert vis.calls == 2
+    assert vis.calls == 1
     assert isinstance(out_tup_pop, tuple)
     assert tensor_parity(ref_tup[1], out_tup_pop[1])["max_abs_diff"] == 0.0
     assert tensor_parity(ref_tup[2][1], out_tup_pop[2][1])["max_abs_diff"] == 0.0

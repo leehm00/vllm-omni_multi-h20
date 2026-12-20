@@ -48,8 +48,9 @@ ALL_SHARDS=(
   H1Q_cal H1F_cal H0 H3FQ_a H3FQ_b H2Q H1Q H3FF H3S H2F H1F
   H4B_cal_Q H4B_cal_F H4BQ_f36_a H4BQ_f36_b H4BQ_val H4BF H4DQ H4DF
   H5Q_probe H5Q_scale H5F_scale
-  H6O_cal H6Q_f36_ortho_a H6Q_f36_ortho_b H6F_ortho H6Q_scale_all H6F_scale_all
+  H6O_cal H6Q_cal_ortho H6Q_f36_ortho_a H6Q_f36_ortho_b H6F_ortho H6Q_scale_all H6F_scale_all
   H6O_val H6O_f36_a H6O_f36_b H6O_pub H6O_scale
+  H7O_ablation H7Q_ablation H7O_lifecycle H7O_audit H7F_ablation
 )
 
 while (($#)); do
@@ -154,6 +155,7 @@ fi
 if [[ -n "$SUMMARY_DIR" && -d "$SUMMARY_DIR" ]]; then
   "$PYTHON_BIN" scripts/summarize_h20_v2.py "$SUMMARY_DIR"
   echo "MAIN_TABLE_MATRIX.md: $SUMMARY_DIR/MAIN_TABLE_MATRIX.md"
+  echo "SUPPLEMENTARY_TABLES.md: $SUMMARY_DIR/SUPPLEMENTARY_TABLES.md"
 else
   echo "Unable to locate the run directory for summarization" >&2
 fi

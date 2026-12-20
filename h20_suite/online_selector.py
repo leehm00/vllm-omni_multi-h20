@@ -111,10 +111,10 @@ class OnlineSelectorConfig:
             ),
             qwen_fallback_mode=data.get("qwen_fallback_mode", "late25"),
             reuse_start_cross=int(
-                data.get("reuse_start_cross", 2 if data["model"] == "flux2" else (25 if data["model"] == "omnigen2" else 15))
+                data.get("reuse_start_cross", 2 if data["model"] == "flux2" else (14 if data["model"] == "omnigen2" else 15))
             ),
             within_anchor_step=int(
-                data.get("within_anchor_step", 1 if data["model"] == "flux2" else (24 if data["model"] == "omnigen2" else 14))
+                data.get("within_anchor_step", 1 if data["model"] == "flux2" else (13 if data["model"] == "omnigen2" else 14))
             ),
         )
 

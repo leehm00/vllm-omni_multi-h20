@@ -624,13 +624,15 @@ def _flux2_eval_split(
             prompts = synthesize_r3_prompts(c)[:n_prompts]
             seeds = [1 + i for i in range(len(prompts))]
             eids = [f"{c['id']}_r{i + 1}" for i in range(len(prompts))]
+            r_nums: list[int | None] = [i + 1 for i in range(len(prompts))]
         else:
             pkeys = ["s1_prompt"] if n_prompts == 1 else ["s1_prompt", "s2_prompt"]
             prompts = [str(c[k]) for k in pkeys]
             seeds = [1 + i for i in range(len(prompts))]
             eids = [f"{c['id']}_p{i + 1}" for i in range(len(prompts))]
+            r_nums = [None for _ in prompts]
 
-        for eval_id, pr, ev_seed in zip(eids, prompts, seeds):
+        for eval_id, pr, ev_seed, round_num in zip(eids, prompts, seeds, r_nums):
             nat_r = run_flux2_request(
                 pipe, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
                 num_inference_steps=4, seed=ev_seed, use_c1_cache=False, uninstrumented=True,
@@ -650,6 +652,7 @@ def _flux2_eval_split(
                 rows.append(
                     {
                         "eval_id": eval_id,
+                        "round_idx": round_num,
                         "case_id": c["id"],
                         "category": c.get("task_type", ""),
                         "k_refs": k_refs,
@@ -888,13 +891,15 @@ def _qwen_eval_split(
             prompts = synthesize_r3_prompts(c)[:n_prompts]
             seeds = [1 + i for i in range(len(prompts))]
             eids = [f"{c['id']}_r{i + 1}" for i in range(len(prompts))]
+            r_nums_q: list[int | None] = [i + 1 for i in range(len(prompts))]
         else:
             pkeys = ["s1_prompt"] if n_prompts == 1 else ["s1_prompt", "s2_prompt"]
             prompts = [str(c[k]) for k in pkeys]
             seeds = [1 + i for i in range(len(prompts))]
             eids = [f"{c['id']}_p{i + 1}" for i in range(len(prompts))]
+            r_nums_q = [None for _ in prompts]
 
-        for eval_id, pr, ev_seed in zip(eids, prompts, seeds):
+        for eval_id, pr, ev_seed, round_num in zip(eids, prompts, seeds, r_nums_q):
             nat_im, _, nat_st = rt.generate(imgs, pr, image_hashes=hashes, schedule=nat_sched, seed=ev_seed, uninstrumented=True)
             assert nat_im is not None
             nat_tot = float(nat_st["timings"]["total_request_s"])
@@ -911,7 +916,7 @@ def _qwen_eval_split(
                 tot_s = float(st_r["timings"]["total_request_s"])
                 rows.append(
                     {
-                        "eval_id": eval_id, "case_id": c["id"], "category": c.get("task_type", ""),
+                        "eval_id": eval_id, "round_idx": round_num, "case_id": c["id"], "category": c.get("task_type", ""),
                         "k_refs": k_refs, "seed": ev_seed, "arm": arm_lbl,
                         "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                         "mse": float(qm["mse"]),

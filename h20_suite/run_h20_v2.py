@@ -31,12 +31,47 @@ ALL_V2_1_SHARDS = (*V2_1_STAGE1_SHARDS, *V2_1_STAGE2_SHARDS)
 
 V2_2_PROBE_SHARDS = ("H5Q_probe", "H5Q_scale", "H5F_scale")
 
-V2_3_STAGE1_SHARDS = ("H6O_cal",)
+V2_3_STAGE1_SHARDS = ("H6O_cal", "H6Q_cal_ortho")
 V2_3_STAGE2_SHARDS = (
     "H6Q_f36_ortho_a", "H6Q_f36_ortho_b", "H6F_ortho", "H6Q_scale_all", "H6F_scale_all",
     "H6O_val", "H6O_f36_a", "H6O_f36_b", "H6O_pub", "H6O_scale",
 )
 ALL_V2_3_SHARDS = (*V2_3_STAGE1_SHARDS, *V2_3_STAGE2_SHARDS)
+
+V2_4_SUPP_SHARDS = ("H7O_ablation", "H7Q_ablation", "H7O_lifecycle", "H7O_audit", "H7F_ablation")
+
+STAGE2_LPT_WEIGHT: dict[str, int] = {
+    "H6O_f36_a": 100,
+    "H6O_f36_b": 100,
+    "H7O_ablation": 95,
+    "H7Q_ablation": 90,
+    "H6Q_f36_ortho_a": 85,
+    "H6Q_f36_ortho_b": 85,
+    "H3FQ_a": 80,
+    "H3FQ_b": 80,
+    "H4BQ_f36_a": 80,
+    "H4BQ_f36_b": 80,
+    "H6O_val": 75,
+    "H7O_lifecycle": 70,
+    "H2Q": 65,
+    "H6Q_scale_all": 60,
+    "H6O_scale": 60,
+    "H1Q": 55,
+    "H4BQ_val": 55,
+    "H5Q_probe": 50,
+    "H4DQ": 45,
+    "H6O_pub": 45,
+    "H7O_audit": 35,
+    "H3S": 30,
+    "H3FF": 25,
+    "H4BF": 25,
+    "H6F_ortho": 20,
+    "H6F_scale_all": 20,
+    "H7F_ablation": 20,
+    "H2F": 15,
+    "H1F": 15,
+    "H4DF": 15,
+}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -48,7 +83,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--shards",
         nargs="+",
         default=list(ALL_V2_SHARDS),
-        choices=list(ALL_V2_SHARDS) + list(ALL_V2_1_SHARDS) + list(V2_2_PROBE_SHARDS) + list(ALL_V2_3_SHARDS),
+        choices=(
+            list(ALL_V2_SHARDS)
+            + list(ALL_V2_1_SHARDS)
+            + list(V2_2_PROBE_SHARDS)
+            + list(ALL_V2_3_SHARDS)
+            + list(V2_4_SUPP_SHARDS)
+        ),
     )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
@@ -226,7 +267,10 @@ def main(argv: list[str] | None = None) -> int:
 
     req_set = list(dict.fromkeys(args.shards))
     s1_all = [s for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS, *V2_3_STAGE1_SHARDS) if s in req_set]
-    s2_all = [s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS, *V2_2_PROBE_SHARDS, *V2_3_STAGE2_SHARDS) if s in req_set]
+    s2_raw = [
+        s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS, *V2_2_PROBE_SHARDS, *V2_3_STAGE2_SHARDS, *V2_4_SUPP_SHARDS) if s in req_set
+    ]
+    s2_all = [sid for _, sid in sorted(enumerate(s2_raw), key=lambda p: (-STAGE2_LPT_WEIGHT.get(p[1], 10), p[0]))]
 
     resume_reasons: dict[str, str] = {}
 

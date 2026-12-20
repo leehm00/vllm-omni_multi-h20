@@ -153,12 +153,20 @@ def test_repo_symtable_lexical_scope_and_kwarg_audit() -> None:
 
 
 def test_h6_step_layout_calibration_and_r5_targets(tmp_path: Path) -> None:
+    lay28 = h6_mod._step_layout(28, 32)
+    assert lay28["probe_step"] == 7
+    assert lay28["within_anchor_step"] == 13
+    assert lay28["reuse_start_cross"] == 14
+    assert lay28["late25_start"] == 21
+    assert lay28["reg_warmup"] == 6
+    assert lay28["reg_post"] == 2
+    assert lay28["reg_refresh"] == (16,)
+    assert lay28["db_warmup"] == 4
+    assert lay28["toca_refresh"] == 4
+    assert lay28["probe_layers"] == OMNIGEN2_PROBE_LAYERS
+
     lay50 = h6_mod._step_layout(50, 32)
-    assert lay50["probe_step"] == 12
-    assert lay50["within_anchor_step"] == 24
-    assert lay50["reuse_start_cross"] == 25
-    assert lay50["late25_start"] == 37
-    assert lay50["probe_layers"] == OMNIGEN2_PROBE_LAYERS
+    assert 0 <= lay50["probe_step"] <= lay50["within_anchor_step"] < lay50["reuse_start_cross"] < lay50["late25_start"] < 50
 
     lay10 = h6_mod._step_layout(10, 32)
     assert 0 <= lay10["probe_step"] <= lay10["within_anchor_step"] < lay10["reuse_start_cross"] < lay10["late25_start"] < 10
@@ -171,7 +179,7 @@ def test_h6_step_layout_calibration_and_r5_targets(tmp_path: Path) -> None:
 
     o_cal = h6_mod._load_omnigen2_cal({"model_type": "omnigen2"}, tmp_path / "H6O_scale", mode="formal", n_layers=32)
     assert {"online_cross", "strong_within", "teacache", "cache_dit", "toca", "regione"}.issubset(o_cal.keys())
-    assert o_cal["steps"] == 50
+    assert o_cal["steps"] == 28
 
     dev6_ids = {c["id"] for c in load_multiref_bundle("multiref_dev6")["cases"]}
     assert {"dev_mo2", "dev_mc1", "dev_sco1"}.issubset(dev6_ids)
@@ -840,3 +848,569 @@ def test_summarize_h20_v2_main_matrix_dedup_exact_tables_and_latex(tmp_path: Pat
     # Valid LaTeX $\le$ escaping
     assert r"$\\le$" not in tex_matrix
     assert r"$\le$" in tex_matrix
+
+
+def test_aligned_final_rows_infers_round_idx_and_structural_na_rendering(tmp_path: Path) -> None:
+    from scripts.summarize_h20_v2 import STRUCTURALLY_NA_MODEL_ARMS, _aligned_final_rows, _infer_round_idx
+
+    rows = [
+        {"eval_id": "c1_r1", "arm": "TeaCache-Safe"},
+        {"eval_id": "c1_r2", "arm": "TeaCache-Safe"},
+        {"eval_id": "c1_r3", "arm": "TeaCache-Safe"},
+        {"eval_id": "c2_p1", "round_idx": 1, "arm": "TeaCache-Safe"},
+    ]
+    assert [_infer_round_idx(r) for r in rows] == [1, 2, 3, 1]
+    aligned = _aligned_final_rows(rows)
+    assert [r["eval_id"] for r in aligned] == ["c1_r1", "c1_r2", "c2_p1"]
+
+    sd = tmp_path / "H4BF"
+    sd.mkdir(parents=True, exist_ok=True)
+    (sd / "result.json").write_text(
+        json.dumps(
+            {
+                "shard": "H4BF",
+                "status": "ok",
+                "val12": {"rows": []},
+                "final36": {
+                    "rows": [
+                        {"eval_id": "c1_r1", "case_id": "c1", "arm": "TeaCache-Safe", "psnr": 25.0, "mse": 0.003, "lpips": 0.04, "total_request_s": 0.8, "e2e_speedup": 1.2, "mac_speedup": 1.3},
+                        {"eval_id": "c1_r2", "case_id": "c1", "arm": "TeaCache-Safe", "psnr": 26.0, "mse": 0.0025, "lpips": 0.03, "total_request_s": 0.78, "e2e_speedup": 1.25, "mac_speedup": 1.33},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = summarize_v2_run_directory(tmp_path)
+    matrix = json.loads(out["main_matrix_json"].read_text(encoding="utf-8"))
+    md_matrix = out["main_matrix_md"].read_text(encoding="utf-8")
+    tex_matrix = out["main_matrix_tex"].read_text(encoding="utf-8")
+
+    t1 = matrix["tables"][0]["rows"]
+    f_tc = next(r for r in t1 if r["model"] == "FLUX.2-klein-4B" and r["arm"] == "TeaCache-Safe")
+    assert f_tc["n"] == 2
+    for model_name, arm_name in STRUCTURALLY_NA_MODEL_ARMS:
+        na_r = next(r for r in t1 if r["model"] == model_name and r["arm"] == arm_name)
+        assert na_r.get("na") is True
+        assert na_r["n"] == 0
+        assert na_r["lpips_pass_05"] == "N/A"
+    assert "| FLUX.2-klein-4B | Combined-Online+CacheDiT | Online | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |" in md_matrix
+    assert "N/A & N/A & N/A" in tex_matrix
+
+
+def test_qwen_within_sketch_bank_binding_and_h6q_cal_ortho(tmp_path: Path) -> None:
+    from h20_suite import _worker_v2, run_h20_v2
+    from h20_suite.h5_ortho_scaling_probe import load_qwen_ortho_cal
+    from h20_suite.qwen_runtime import PerRefQwenSCARuntime
+
+    assert "H6Q_cal_ortho" in _worker_v2.SHARD_SPECS
+    assert "H6Q_cal_ortho" in run_h20_v2.V2_3_STAGE1_SHARDS
+
+    ortho_file = tmp_path / "frozen_calibration_qwen_ortho.json"
+    ortho_file.write_text(
+        json.dumps(
+            {
+                "teacache_conservative": {"conservative_thresh": 0.055},
+                "combined_cache_dit": {
+                    "base": {"fn_blocks": 2, "bn_blocks": 1, "max_warmup_steps": 4, "max_continuous_cached_steps": 1},
+                    "residual_diff_threshold": 0.041,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    base_cal = {
+        "teacache": {"safe_thresh": 0.16},
+        "cache_dit": {
+            "base": {"fn_blocks": 2, "bn_blocks": 1, "max_warmup_steps": 4, "max_continuous_cached_steps": 3},
+            "safe_thresh": 0.08,
+        },
+    }
+    tc_thr, dc_comb, ortho_obj = load_qwen_ortho_cal({}, tmp_path / "H6Q_f36_ortho_a", base_cal)
+    assert abs(tc_thr - 0.055) < 1e-6
+    assert abs(dc_comb.residual_diff_threshold - 0.041) < 1e-6
+    assert dc_comb.max_continuous_cached_steps == 1
+    assert ortho_obj is not None
+
+    # Verify PerRefQwenSCARuntime.generate binds capture_sketch_bank into online_observer.sketch_banks[0]
+    src = inspect.getsource(PerRefQwenSCARuntime.generate)
+    assert "online_observer.sketch_banks[0] = capture_sketch_bank" in src
+
+
+def _make_tiny_omnigen2_toca_transformer(dim: int = 16) -> nn.Module:
+    class _CountingAttn(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.calls = 0
+            self.proj = nn.Linear(d, d, bias=False)
+
+        def forward(self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor, attention_mask: Any = None, image_rotary_emb: Any = None) -> torch.Tensor:
+            self.calls += 1
+            return self.proj(hidden_states)
+
+    class _DummyNorm1(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.silu = nn.SiLU()
+            self.linear = nn.Linear(d, 4 * d, bias=True)
+            self.norm = nn.LayerNorm(d)
+
+        def forward(self, x: torch.Tensor, emb: torch.Tensor):
+            scale_msa, gate_msa, scale_mlp, gate_mlp = self.linear(self.silu(emb)).chunk(4, dim=1)
+            return self.norm(x) * (1 + scale_msa[:, None]), gate_msa, scale_mlp, gate_mlp
+
+    class _DummyBlock(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.modulation = True
+            self.norm1 = _DummyNorm1(d)
+            self.attn = _CountingAttn(d)
+            self.norm2 = nn.LayerNorm(d)
+            self.ffn_norm1 = nn.LayerNorm(d)
+            self.feed_forward = nn.Linear(d, d, bias=False)
+            self.ffn_norm2 = nn.LayerNorm(d)
+
+        def forward(self, hidden_states: torch.Tensor, attention_mask: Any, image_rotary_emb: Any, temb: torch.Tensor | None = None) -> torch.Tensor:
+            assert temb is not None
+            norm_hs, gate_msa, scale_mlp, gate_mlp = self.norm1(hidden_states, temb)
+            attn_out = self.attn(hidden_states=norm_hs, encoder_hidden_states=norm_hs, attention_mask=attention_mask, image_rotary_emb=image_rotary_emb)
+            hs = hidden_states + gate_msa.unsqueeze(1).tanh() * self.norm2(attn_out)
+            mlp_out = self.feed_forward(self.ffn_norm1(hs) * (1 + scale_mlp.unsqueeze(1)))
+            return hs + gate_mlp.unsqueeze(1).tanh() * self.ffn_norm2(mlp_out)
+
+    class _DummyOmniTr(nn.Module):
+        def __init__(self, d: int = 16) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_DummyBlock(d)])
+
+        def forward(self, hidden_states: Any, timestep: torch.Tensor, text_hidden_states: torch.Tensor, freqs_cis: Any, text_attention_mask: torch.Tensor, ref_image_hidden_states: Any = None, attention_kwargs: Any = None, return_dict: bool = False):
+            return self.layers[0](hidden_states, text_attention_mask, freqs_cis, text_hidden_states)
+
+    return _DummyOmniTr(dim)
+
+
+def test_omnigen2_toca_skips_attention_and_matches_summary() -> None:
+    from h20_suite.omnigen2_runtime import install_omnigen2_toca
+
+    torch.manual_seed(7)
+    tr = _make_tiny_omnigen2_toca_transformer(dim=16)
+    x = torch.randn(1, 10, 16)
+    temb = torch.randn(1, 16)
+    ref_full = tr(x, torch.tensor([0.0]), temb, None, torch.ones(1, 10))
+    tr.layers[0].attn.calls = 0
+
+    cfg = ToCaConfig(num_steps=4, num_layers=1, fresh_ratio=0.4, fresh_threshold=2)
+    with install_omnigen2_toca(tr, None, cfg_spec=cfg, branches_per_step=1) as stats:
+        out0 = tr(x, torch.tensor([0.0]), temb, None, torch.ones(1, 10))
+        out1 = tr(x, torch.tensor([1.0]), temb, None, torch.ones(1, 10))
+        out2 = tr(x, torch.tensor([2.0]), temb, None, torch.ones(1, 10))
+        out3 = tr(x, torch.tensor([3.0]), temb, None, torch.ones(1, 10))
+
+    assert torch.allclose(out0, ref_full, atol=1e-6)
+    assert out1.shape == x.shape and out2.shape == x.shape and out3.shape == x.shape
+    assert tr.layers[0].attn.calls == 3  # step 0 (full), step 2 (full), step 3 (last full); step 1 skipped attn!
+    summ = stats.summary()
+    assert summ["full_steps"] == 3 and summ["toca_steps"] == 1
+    expected_spd = round(4.0 / (3.0 + 0.55 * summ["mean_fresh_ratio"]), 4)
+    assert abs(summ["effective_mac_speedup"] - expected_spd) < 1e-4
+    assert summ["effective_mac_speedup"] > 1.10
+
+
+def test_omnigen2_toca_text_fresh_invariance() -> None:
+    from h20_suite.omnigen2_runtime import install_omnigen2_toca
+
+    torch.manual_seed(11)
+    tr = _make_tiny_omnigen2_toca_transformer(dim=16)
+    batch_sz, n_txt, seq_len, dim = 2, 4, 10, 16
+    x0 = torch.randn(batch_sz, seq_len, dim)
+    temb0 = torch.randn(batch_sz, dim)
+    mask = torch.ones(batch_sz, n_txt, dtype=torch.long)
+
+    # 1) fresh_threshold=1 is bit-for-bit exact vs unhooked forward
+    refs = [
+        tr(x0, torch.tensor([float(s)]), temb0, None, mask)
+        for s in range(3)
+    ]
+    cfg_exact = ToCaConfig(num_steps=3, num_layers=1, fresh_ratio=0.0, fresh_threshold=1)
+    with install_omnigen2_toca(tr, None, cfg_spec=cfg_exact, branches_per_step=1) as stats_exact:
+        outs_exact = [
+            tr(x0, torch.tensor([float(s)]), temb0, None, mask)
+            for s in range(3)
+        ]
+    for o, r in zip(outs_exact, refs):
+        assert torch.equal(o, r)
+    assert stats_exact.full_steps == 3 and stats_exact.toca_steps == 0
+
+    # 2) Cached step (fresh_threshold=2, step 1, fresh_ratio=0.0 -> 0 image tokens fresh):
+    # text tokens [0:n_txt] stay fresh while image tokens [n_txt:] reuse cached FFN output
+    blk = tr.layers[0]
+    blk.attn.calls = 0
+    ffn_input_shapes: list[tuple[int, ...]] = []
+    ffn_outputs: list[torch.Tensor] = []
+
+    def _ffn_spy(_mod: nn.Module, inp: tuple[torch.Tensor, ...], out: torch.Tensor) -> None:
+        ffn_input_shapes.append(tuple(inp[0].shape))
+        ffn_outputs.append(out.detach().clone())
+
+    hook = blk.feed_forward.register_forward_hook(_ffn_spy)
+    try:
+        x1 = x0.clone()
+        x1[:, :n_txt] = x0[:, :n_txt] + 0.75
+        temb1 = temb0 + 0.25
+        cfg_cached = ToCaConfig(num_steps=4, num_layers=1, fresh_ratio=0.0, fresh_threshold=2)
+        with install_omnigen2_toca(tr, None, cfg_spec=cfg_cached, branches_per_step=1) as stats_cached:
+            out0 = tr(x0, torch.tensor([0.0]), temb0, None, mask)
+            out1 = tr(x1, torch.tensor([1.0]), temb1, None, mask)
+    finally:
+        hook.remove()
+
+    assert out0.shape == x0.shape and out1.shape == x1.shape
+    assert blk.attn.calls == 1  # step 0 full, step 1 cached (attn skipped)
+    assert stats_cached.full_steps == 1 and stats_cached.toca_steps == 1
+    assert ffn_input_shapes[0] == (batch_sz, seq_len, dim)
+    assert ffn_input_shapes[1] == (batch_sz, n_txt, dim)
+    assert ffn_input_shapes[1][0] * ffn_input_shapes[1][1] == batch_sz * n_txt
+
+    # Verify image tokens [n_txt:] reused cached FFN output from step 0 while text tokens [:n_txt] used fresh FFN output
+    with torch.no_grad():
+        norm_hs0, gate_msa0, _, _ = blk.norm1(x0, temb0)
+        attn0 = blk.attn(hidden_states=norm_hs0, encoder_hidden_states=norm_hs0, attention_mask=mask, image_rotary_emb=None)
+        norm2_attn0 = blk.norm2(attn0)
+        mlp_cache_step0 = blk.ffn_norm2(ffn_outputs[0])
+
+        _, gate_msa1, _, gate_mlp1 = blk.norm1(x1, temb1)
+        hs_mid1 = x1 + gate_msa1.unsqueeze(1).tanh() * norm2_attn0
+        expected_img_out1 = hs_mid1[:, n_txt:] + gate_mlp1.unsqueeze(1).tanh() * mlp_cache_step0[:, n_txt:]
+        stale_txt_out1 = hs_mid1[:, :n_txt] + gate_mlp1.unsqueeze(1).tanh() * mlp_cache_step0[:, :n_txt]
+
+    assert torch.equal(out1[:, n_txt:], expected_img_out1)
+    assert not torch.allclose(out1[:, :n_txt], stale_txt_out1)
+
+
+def test_runtime_sketch_pool_stride_and_omnigen2_async_h2d_bf16_annotation() -> None:
+    from typing import get_args, get_type_hints
+
+    from h20_suite.flux2_runtime import run_flux2_request
+    from h20_suite.qwen_runtime import PerRefQwenSCARuntime
+
+    for fn in (run_flux2_request, PerRefQwenSCARuntime.generate, PerRefOmniGen2SCARuntime.generate):
+        sig = inspect.signature(fn)
+        assert "capture_sketch_pool_stride" in sig.parameters
+        assert sig.parameters["capture_sketch_pool_stride"].default == 4
+
+    hints = get_type_hints(PerRefOmniGen2SCARuntime.generate)
+    assert "supply_mode" in hints
+    assert "async_h2d_bf16" in get_args(hints["supply_mode"])
+
+
+def test_save_comparison_grid_writes_pngs_and_json_serializable_meta(tmp_path: Path) -> None:
+    from h20_suite.h7_supplementary_ablations import save_comparison_grid
+
+    panels = [
+        {"arm": "Native", "image": Image.new("RGB", (32, 32), (10, 20, 30)), "psnr": 999.0, "lpips": 0.0, "e2e_speedup": 1.0},
+        {"arm": "Online-PerRef-FullSystem", "image": Image.new("RGB", (32, 32), (40, 50, 60)), "psnr": 31.2, "lpips": 0.025, "e2e_speedup": 1.42},
+        {"arm": "Cross-WholeBundle", "image": Image.new("RGB", (32, 32), (70, 80, 90)), "psnr": 28.4, "lpips": 0.048, "e2e_speedup": 1.21},
+    ]
+    out_dir = tmp_path / "grids" / "case1"
+    meta = save_comparison_grid(out_dir, case_id="case1", prompt="a tiny synthetic edit", panels=panels, thumb_size=48)
+
+    for slug in ("native", "online-perref-fullsystem", "cross-wholebundle"):
+        assert (out_dir / f"{slug}.png").is_file()
+    assert (out_dir / "grid.png").is_file()
+    assert Path(meta["grid_path"]) == out_dir / "grid.png"
+    assert len(meta["panels"]) == 3
+    encoded = json.dumps(meta)
+    assert "grid.png" in encoded
+
+
+def test_binomial_sign_test_p_exact_values() -> None:
+    from scripts.summarize_h20_v2 import _binomial_sign_test_p
+
+    p_10_0 = _binomial_sign_test_p(10, 0)
+    assert p_10_0 is not None
+    assert p_10_0 == pytest.approx(2.0 / 1024.0, abs=1e-12)
+    assert _binomial_sign_test_p(5, 5) == pytest.approx(1.0, abs=1e-12)
+    assert _binomial_sign_test_p(0, 0) is None
+
+
+def test_summarize_v2_run_directory_generates_supplementary_tables(tmp_path: Path) -> None:
+    def _dump(sid: str, payload: dict[str, Any]) -> None:
+        sd = tmp_path / sid
+        sd.mkdir(parents=True, exist_ok=True)
+        (sd / "result.json").write_text(json.dumps({"shard": sid, "status": "ok", **payload}), encoding="utf-8")
+
+    def _ci(m: float, lo: float | None = None, hi: float | None = None) -> dict[str, float]:
+        return {"mean": m, "ci_low": m - 0.002 if lo is None else lo, "ci_high": m + 0.002 if hi is None else hi}
+
+    def _summary_arm(arm: str, lp: float, spd: float, mac: float = 1.35) -> dict[str, Any]:
+        return {
+            "arm": arm,
+            "n": 4,
+            "mse_psnr": 999.0 if arm == "Native" else 31.2,
+            "finite_psnr": None if arm == "Native" else 31.2,
+            "exact_match_rate": 1.0 if arm == "Native" else 0.0,
+            "lpips_ci": _ci(lp),
+            "lpips_pass_05": "4/4",
+            "mac_speedup_mean": mac,
+            "e2e_speedup_ci": _ci(spd, spd - 0.05, spd + 0.05),
+            "fallback_rate": 0.0,
+            "fallback_pct": 0.0,
+        }
+
+    def _final_row(eid: str, cid: str, arm: str, lp: float, spd: float, mac: float) -> dict[str, Any]:
+        return {
+            "eval_id": eid,
+            "case_id": cid,
+            "category": "multi_object",
+            "k_refs": 2,
+            "round_idx": 1 if eid.endswith("_r1") else 2,
+            "arm": arm,
+            "psnr": 999.0 if arm == "Native" else 31.5,
+            "mse": 0.0 if arm == "Native" else 0.0007,
+            "exact_match": arm == "Native",
+            "lpips": lp,
+            "e2e_speedup": spd,
+            "mac_speedup": mac,
+            "delta_clip_t": 0.0 if arm == "Native" else -0.001,
+            "delta_mean_ref_clip_i": 0.0 if arm == "Native" else -0.002,
+            "delta_min_ref_clip_i": 0.0 if arm == "Native" else -0.003,
+            "fallback_mode": "none",
+        }
+
+    _dump(
+        "H0",
+        {
+            "audit1_fair_timing": [
+                {"model": "qwen-2509", "resolution": 512, "arm": "Native", "denoise_s": 1.0, "total_request_s": 1.2, "resident_preload_s": 0.0, "overhead_vs_uninst_ms": 0.4},
+            ],
+            "audit2_int8_transfer": [
+                {"model": "qwen-2509", "resolution": 512, "arm": "AsyncPackedINT8", "denoise_s": 0.8, "total_request_s": 0.9, "h2d_mib": 32.0, "n_dma_calls": 1, "cpu_stage_ms": 0.5, "dma_launch_ms": 0.1, "wait_event_ms": 0.2, "lpips_to_native": 0.015},
+            ],
+            "audit3_online_parity": [
+                {"model": "qwen-2509", "resolution": 512, "reuse_refs": [1], "fallback_mode": "none", "total_probe_ms": 1.1, "psnr_live_vs_static": 45.0, "exact_rgb_match": True, "passed": True},
+            ],
+        },
+    )
+    _dump(
+        "H1Q",
+        {
+            "n_cases": 2,
+            "n_eval_points": 4,
+            "scorecard": {"sensitive_ref_top1_acc": 1.0, "sensitive_ref_top1_counts": "2/2"},
+            "arm_summary": [_summary_arm("Native", 0.0, 1.0, 1.0), _summary_arm("Online-PerRef", 0.021, 1.38, 1.45)],
+            "val12": {"rows": [_final_row("v1_r1", "v1", "Online-PerRef-FullSystem", 0.021, 1.38, 1.45)]},
+        },
+    )
+    _dump(
+        "H1F",
+        {
+            "n_cases": 2,
+            "n_eval_points": 4,
+            "scorecard": {"sensitive_ref_top1_acc": 0.9, "sensitive_ref_top1_counts": "9/10"},
+            "arm_summary": [_summary_arm("Native", 0.0, 1.0, 1.0), _summary_arm("Online-PerRef", 0.024, 1.31, 1.40)],
+            "val12": {"rows": [_final_row("v1_r1", "v1", "Online-PerRef-FullSystem", 0.024, 1.31, 1.40)]},
+        },
+    )
+    _dump(
+        "H2Q",
+        {
+            "s12_sessions": [{"case_id": "s1", "resolution": 512, "k_refs": 2, "rounds": 5, "arm": "Online-PerRef-FullSystem", "bank_mib": 42.0, "cum_total_s": 10.0, "amortized_speedup": 1.45, "break_even_round": 1, "mean_lpips": 0.021, "worst_lpips": 0.029, "fallback_rate": 0.0}],
+            "s3_swap": [{"swap_id": "sw1", "direction": "A->B", "arm": "Online-PerRef-FullSystem", "reuse_refs": [0], "fallback_mode": "none", "psnr": 31.4, "lpips": 0.022, "ghost_dclip": 0.001, "e2e_speedup": 1.32}],
+            "s4_dynamic": [{"op": "add_ref", "arm": "Online-PerRef-FullSystem", "reuse_refs": [0], "fallback_mode": "none", "psnr": 31.8, "lpips": 0.020, "ghost_b_dclip": 0.001, "e2e_speedup": 1.28}],
+            "r10_pool": [{"case_id": "p1", "rounds": 10, "arm": "CleanAnchorPool", "cum_total_s": 18.0, "amortized_speedup": 1.62, "mean_lpips": 0.025, "worst_lpips": 0.036, "anchor_promotions": 1}],
+        },
+    )
+    _dump(
+        "H2F",
+        {
+            "s12_sessions": [{"case_id": "s1", "resolution": 512, "k_refs": 2, "rounds": 5, "arm": "Online-PerRef-FullSystem", "bank_mib": 24.0, "cum_total_s": 4.0, "amortized_speedup": 1.35, "break_even_round": 1, "mean_lpips": 0.026, "worst_lpips": 0.033, "fallback_rate": 0.0}],
+            "s3_swap": [],
+            "s4_dynamic": [],
+            "r10_pool": [],
+        },
+    )
+    q_f36_rows = [
+        _final_row("c1_r1", "c1", "Native", 0.0, 1.0, 1.0),
+        _final_row("c1_r1", "c1", "Online-PerRef-AsyncPackedINT8", 0.020, 1.45, 1.50),
+        _final_row("c1_r1", "c1", "Cross-WholeBundle", 0.045, 1.15, 1.20),
+        _final_row("c1_r2", "c1", "Online-PerRef-AsyncPackedINT8", 0.022, 1.48, 1.52),
+        _final_row("c1_r2", "c1", "Cross-WholeBundle", 0.048, 1.18, 1.22),
+    ]
+    _dump("H3FQ_a", {"rows": q_f36_rows})
+    _dump(
+        "H3FF",
+        {
+            "n_cases": 1,
+            "n_eval_points": 2,
+            "rows": [
+                _final_row("c1_r1", "c1", "Native", 0.0, 1.0, 1.0),
+                _final_row("c1_r1", "c1", "Online-PerRef-AsyncPackedINT8", 0.023, 1.33, 1.40),
+                _final_row("c1_r1", "c1", "Cross-WholeBundle", 0.052, 1.12, 1.18),
+                _final_row("c1_r2", "c1", "Online-PerRef-AsyncPackedINT8", 0.025, 1.35, 1.41),
+                _final_row("c1_r2", "c1", "Cross-WholeBundle", 0.054, 1.14, 1.19),
+            ],
+            "arm_summary": [_summary_arm("Native", 0.0, 1.0, 1.0), _summary_arm("Online-PerRef-AsyncPackedINT8", 0.024, 1.34, 1.405)],
+        },
+    )
+    _dump(
+        "H6O_val",
+        {
+            "val12": {
+                "rows": [_final_row("v1_r1", "v1", "Strong-Within-PerRef", 0.032, 1.18, 1.22)],
+                "arm_summary": [_summary_arm("Strong-Within-PerRef", 0.032, 1.18, 1.22)],
+            },
+            "r5_sessions": [],
+        },
+    )
+    _dump(
+        "H6O_f36_a",
+        {
+            "rows": [
+                _final_row("c1_r1", "c1", "Online-PerRef-FullSystem", 0.021, 1.41, 1.48),
+                _final_row("c1_r1", "c1", "Cross-WholeBundle", 0.044, 1.16, 1.21),
+                _final_row("c1_r2", "c1", "Online-PerRef-FullSystem", 0.022, 1.43, 1.49),
+                _final_row("c1_r2", "c1", "Cross-WholeBundle", 0.046, 1.17, 1.22),
+            ]
+        },
+    )
+    _dump(
+        "H6Q_scale_all",
+        {
+            "rows": [
+                {"model": "qwen-2509", "case_id": "sc1", "resolution": 512, "k_refs": 2, "arm": "Online-PerRef-FullSystem", "psnr": 31.2, "mse": 0.00075, "lpips": 0.021, "e2e_speedup": 1.40, "mac_speedup": 1.45, "bank_bf16_mib": 128.0, "bank_int8_mib": 64.0, "h2d_mib": 32.0, "peak_vram_mib": 24000.0},
+            ]
+        },
+    )
+    _dump(
+        "H6F_scale_all",
+        {
+            "rows": [
+                {"model": "flux2-klein-4b", "case_id": "sc1", "resolution": 512, "k_refs": 2, "arm": "Online-PerRef-FullSystem", "psnr": 30.8, "mse": 0.00083, "lpips": 0.024, "e2e_speedup": 1.32, "mac_speedup": 1.39, "bank_bf16_mib": 96.0, "bank_int8_mib": 48.0, "h2d_mib": 24.0, "peak_vram_mib": 16000.0},
+            ]
+        },
+    )
+    _dump(
+        "H6O_scale",
+        {
+            "rows": [
+                {"model": "omnigen2", "case_id": "sc1", "resolution": 1024, "k_refs": 4, "arm": "Online-PerRef-FullSystem", "psnr": 31.6, "mse": 0.00069, "lpips": 0.020, "e2e_speedup": 1.55, "mac_speedup": 1.62, "bank_bf16_mib": 200.0, "bank_int8_mib": 100.0, "h2d_mib": 50.0, "peak_vram_mib": 22000.0},
+            ]
+        },
+    )
+    _dump(
+        "H7O_audit",
+        {
+            "audit1_fair_timing": [
+                {"model": "omnigen2", "resolution": 512, "arm": "Native", "denoise_s": 1.1, "total_request_s": 1.3, "overhead_vs_uninst_ms": 0.3},
+            ],
+            "audit2_int8_transfer": [
+                {"model": "omnigen2", "resolution": 512, "arm": "AsyncPackedINT8", "denoise_s": 0.9, "total_request_s": 1.0, "h2d_mib": 28.0, "n_dma_calls": 1, "wait_event_ms": 0.2, "lpips_to_native": 0.016},
+            ],
+            "audit3_online_parity": [
+                {"model": "omnigen2", "resolution": 512, "reuse_refs": [0], "fallback_mode": "none", "total_probe_ms": 0.9, "psnr_live_vs_static": 46.0, "exact_rgb_match": True, "passed": True},
+            ],
+        },
+    )
+    _dump(
+        "H7O_lifecycle",
+        {
+            "s12_sessions": [{"case_id": "o1", "resolution": 512, "k_refs": 2, "rounds": 5, "arm": "Online-PerRef-FullSystem", "amortized_speedup": 1.44, "mean_lpips": 0.021, "break_even_round": 1, "fallback_rate": 0.0}],
+            "s3_swap": [],
+            "s4_dynamic": [],
+            "r10_pool": [],
+        },
+    )
+
+    def _ablation_payload(model: str, *, include_selector: bool = False) -> dict[str, Any]:
+        obj: dict[str, Any] = {
+            "model": model,
+            "component_ladder": [{}],
+            "sensitivity": [{}],
+            "pareto": [{}],
+            "multiseed": [{}],
+            "ladder_summary": [
+                {"model": model, "arm": "FullSystem", "n": 4, "mse_psnr": 31.2, "lpips_ci": _ci(0.021), "lpips_pass_05": "4/4", "mac_speedup_mean": 1.42, "e2e_speedup_ci": _ci(1.36, 1.31, 1.41), "fallback_pct": 0.0},
+            ],
+            "sensitivity_summary": [
+                {"model": model, "axis": "tau_reuse", "setting": "0.18", "n": 4, "lpips_ci": _ci(0.022), "mac_speedup_mean": 1.40, "e2e_speedup_ci": _ci(1.34, 1.29, 1.39), "fallback_pct": 0.0},
+            ],
+            "pareto_summary": [
+                {"model": model, "family": "SCA", "operating_point": "Safe", "n": 4, "mse_psnr": 31.2, "lpips_ci": _ci(0.021), "lpips_pass_05": "4/4", "mac_speedup_mean": 1.42, "e2e_speedup_ci": _ci(1.36, 1.31, 1.41)},
+            ],
+            "multiseed_summary": [
+                {"model": model, "arm": "Online-PerRef-FullSystem", "n_cases": 2, "n_seeds": 4, "lpips_mean": 0.021, "lpips_std": 0.001, "e2e_speedup_mean": 1.36, "e2e_speedup_std": 0.02, "mac_speedup_mean": 1.42, "fallback_pct": 0.0, "decision_agreement_rate": 1.0},
+            ],
+            "visual_grids": [
+                {"case_id": "g1", "panels": [{"arm": "Native"}], "grid_path": str(tmp_path / "grids" / "g1" / "grid.png")},
+            ],
+        }
+        if include_selector:
+            # Deliberately omit Strong-Within-PerRef so Table S6 merges it from H6O_val
+            obj["selector_scorecard"] = {"sensitive_ref_top1_acc": 0.95, "sensitive_ref_top1_counts": "19/20"}
+            obj["selector_arm_summary"] = [_summary_arm("Online-PerRef", 0.020, 1.40, 1.46)]
+        return obj
+
+    _dump("H7Q_ablation", _ablation_payload("qwen-2509"))
+    _dump("H7F_ablation", _ablation_payload("flux2-klein-4b"))
+    _dump("H7O_ablation", _ablation_payload("omnigen2", include_selector=True))
+
+    out = summarize_v2_run_directory(tmp_path)
+    for key in ("supplementary_json", "supplementary_md", "supplementary_tex"):
+        assert out[key].is_file()
+
+    supp = json.loads(out["supplementary_json"].read_text(encoding="utf-8"))
+    expected_keys = [
+        "S1_final36_breakdown",
+        "S2_paired_significance",
+        "S3_system_audit",
+        "S4_dynamic_lifecycle",
+        "S5_component_ladder",
+        "S6_selector_and_sensitivity",
+        "S7_pareto_frontier",
+        "S8_multiseed_stability",
+        "S9_memory_footprint",
+    ]
+    for k in expected_keys:
+        assert k in supp["tables"]
+
+    # Table S2 has sign-test p-value cells (columns 5 and 8)
+    s2_rows = supp["tables"]["S2_paired_significance"]["rows"]
+    assert len(s2_rows) >= 1
+    assert any(r[5] not in ("—", None, "") and r[8] not in ("—", None, "") for r in s2_rows)
+
+    # Table S6 merges H6O_val's Strong-Within-PerRef for OmniGen2
+    s6_rows = supp["tables"]["S6_selector_and_sensitivity"]["rows"]
+    assert any(r[0] == "omnigen2" and r[1] == "Scorecard" and r[2] == "Strong-Within-PerRef" for r in s6_rows)
+
+    # Table S9 computes compression ratio (bf16 / int8)
+    s9_rows = supp["tables"]["S9_memory_footprint"]["rows"]
+    assert len(s9_rows) == 3
+    assert all(r[5] == "2.00x" for r in s9_rows)
+
+
+def test_run_h20_v2_dry_run_all_39_shards_orders_h7_and_omnigen2_first(capsys: pytest.CaptureFixture[str]) -> None:
+    from h20_suite import run_h20_v2
+
+    all_39_shards = [
+        *run_h20_v2.ALL_V2_SHARDS,
+        *run_h20_v2.ALL_V2_1_SHARDS,
+        *run_h20_v2.V2_2_PROBE_SHARDS,
+        *run_h20_v2.ALL_V2_3_SHARDS,
+        *run_h20_v2.V2_4_SUPP_SHARDS,
+    ]
+    assert len(all_39_shards) == 39
+
+    rc = run_h20_v2.main(["--dry-run", "--shards", *all_39_shards])
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    plan = json.loads(captured.out)
+    s2_todo = plan["stage2_todo"]
+    for h7_sid in run_h20_v2.V2_4_SUPP_SHARDS:
+        assert h7_sid in s2_todo
+
+    idx = {sid: i for i, sid in enumerate(s2_todo)}
+    assert idx["H6O_f36_a"] < idx["H7F_ablation"]
+    assert idx["H6O_f36_a"] < idx["H4DF"]
+    assert idx["H7O_ablation"] < idx["H7F_ablation"]
+    assert idx["H7O_ablation"] < idx["H4DF"]

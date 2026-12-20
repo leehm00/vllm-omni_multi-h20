@@ -22,6 +22,7 @@ from .env_paths import (
     utc_now,
 )
 from .flux2_runtime import Flux2C1Cache, load_flux2_pipeline, run_flux2_request
+from .h5_ortho_scaling_probe import load_qwen_ortho_cal
 from .metrics import OfflineClipImageMetric, OfflineLpipsMetric, compute_full_quality_metrics, rgb_sha256, summarize_psnr_mse
 from .naive_baselines import (
     DBCacheConfig,
@@ -134,8 +135,8 @@ def _eval_sessions_flux2(
     rows: list[dict[str, Any]] = []
     arms = (
         "Native",
+        "Online-PerRef-AlgoOnly",
         "Online-PerRef-FullSystem",
-        "Combined-Online+CacheDiT",
         "TeaCache-Safe",
         "CacheDiT-Safe",
         "ToCa-Safe",
@@ -178,7 +179,7 @@ def _eval_sessions_flux2(
                     "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                     "arm": "Native", "cum_total_s": round(cum_nat, 3), "amortized_speedup": 1.0,
                     "break_even_round": None, "mse_psnr": None, "finite_psnr": None, "mean_psnr": None,
-                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0,
+                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0, "mac_speedup": 1.0,
                     "psnrs": [999.0] * len(turns), "mses": [0.0] * len(turns), "exact_flags": [True] * len(turns),
                     "mean_lpips": 0.0, "worst_lpips": 0.0,
                     "mean_delta_clip_t": 0.0, "mean_delta_clip_i": 0.0,
@@ -187,6 +188,8 @@ def _eval_sessions_flux2(
 
             for arm in arms[1:]:
                 arm_times: list[float] = []
+                mac_spds: list[float] = []
+                turn_weights: list[float] = []
                 lps: list[float] = []
                 psnrs: list[float] = []
                 mses: list[float] = []
@@ -208,7 +211,28 @@ def _eval_sessions_flux2(
                         cur_imgs = [src_img, prev_arm_img]
                         cur_hashes = [src_hash, rgb_sha256(prev_arm_img)]
 
-                    if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+                    if arm == "Online-PerRef-AlgoOnly":
+                        if t_i == 0:
+                            res = run_flux2_request(
+                                pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w,
+                                num_inference_steps=4, seed=0, use_c1_cache=False,
+                                capture_steps=FLUX2_REUSE_STEPS, capture_dtype="bf16", packed_int8=False,
+                                capture_sketch_step=FLUX2_PROBE_STEP, capture_sketch_layers=FLUX2_PROBE_LAYERS,
+                            )
+                            bank0 = res["capture_bank"]
+                            sk0 = res["sketch_bank"]
+                        else:
+                            assert bank0 is not None and sk0 is not None
+                            obs = make_gpu_observer(cross_cfg, [sk0], len(cur_imgs), dev)
+                            res = run_flux2_request(
+                                pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w,
+                                num_inference_steps=4, seed=t_i, use_c1_cache=False,
+                                supply_mode="resident", cross_bank=bank0, packed_int8=False, online_observer=obs,
+                            )
+                            dec = res.get("online_decision") or {}
+                            if dec.get("fallback_mode") in ("late25", "full_fresh"):
+                                fb_cnt += 1
+                    elif arm == "Online-PerRef-FullSystem":
                         if t_i == 0:
                             res = run_flux2_request(
                                 pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w,
@@ -218,16 +242,6 @@ def _eval_sessions_flux2(
                             )
                             bank0 = res["capture_bank"]
                             sk0 = res["sketch_bank"]
-                        elif arm == "Combined-Online+CacheDiT":
-                            assert bank0 is not None and sk0 is not None
-                            res = run_flux2_online_plus_cachedit(
-                                pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w,
-                                seed=t_i, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg,
-                                dbcache_cfg=dc_safe, c1_cache=c1, use_c1_cache=True, packed_int8=True,
-                            )
-                            dec = res.get("online_decision") or {}
-                            if dec.get("fallback_mode") in ("late25", "full_fresh"):
-                                fb_cnt += 1
                         else:
                             assert bank0 is not None and sk0 is not None
                             obs = make_gpu_observer(cross_cfg, [sk0], len(cur_imgs), dev)
@@ -249,6 +263,8 @@ def _eval_sessions_flux2(
                         res = run_flux2_naive_regione(pipe, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, height=h, width=w, seed=t_i, partition_threshold=reg_pth, erosion_dilation=True)
 
                     arm_times.append(float(res["timings"]["total_request_s"]))
+                    mac_spds.append(1.0 if (arm in ("Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem") and t_i == 0) else float(res.get("theoretical_macs_speedup", 1.0)))
+                    turn_weights.append(float(1 + len(cur_imgs)))
                     prev_arm_img = res["image"]
                     qm = compute_full_quality_metrics(
                         nat_outs[t_i], res["image"], prompt=pr, ref_images=cur_imgs,
@@ -272,14 +288,16 @@ def _eval_sessions_flux2(
                     sk0.clear()
                 cum_a = float(sum(arm_times))
                 p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
-                c1_rate = round(float(c1.stats()["hit_rate"]), 4) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
-                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
+                c1_rate = round(float(c1.stats()["hit_rate"]), 4) if arm == "Online-PerRef-FullSystem" else 0.0
+                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem") else 0.0
+                mac_spd = round(sum(turn_weights) / max(1e-6, sum(wt / max(1e-6, sp) for wt, sp in zip(turn_weights, mac_spds))), 4) if mac_spds else 1.0
                 rows.append(
                     {
                         "model": "flux2-klein-4b", "dataset": sess.dataset, "case_id": sess.case_id,
                         "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                         "arm": arm, "cum_total_s": round(cum_a, 3),
                         "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
+                        "mac_speedup": mac_spd,
                         "break_even_round": _compute_break_even(arm_times, nat_times),
                         "mse_psnr": p_info["mse_psnr"],
                         "finite_psnr": p_info["finite_psnr"],
@@ -308,12 +326,14 @@ def _eval_sessions_qwen(
     lpips_m: OfflineLpipsMetric,
     clip_m: OfflineClipImageMetric,
     dev: torch.device,
+    dc_combined: DBCacheConfig | None = None,
 ) -> list[dict[str, Any]]:
     cross_cfg = OnlineSelectorConfig.from_dict(cal["online_cross"])
     tc_coeffs = tuple(float(x) for x in cal["teacache"].get("coefficients", LINEAR_TEACACHE_COEFFS))
     tc_safe = float(cal["teacache"]["safe_thresh"])
     dc_b = cal["cache_dit"]["base"]
     dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
+    eff_dc_combined = dc_combined if dc_combined is not None else dc_safe
     toca_b = cal["toca"]["base"]
     toca_safe = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
     rs_d = cal["regione"]["safe_cfg"]
@@ -322,6 +342,7 @@ def _eval_sessions_qwen(
     rows: list[dict[str, Any]] = []
     arms = (
         "Native",
+        "Online-PerRef-AlgoOnly",
         "Online-PerRef-FullSystem",
         "Combined-Online+CacheDiT",
         "TeaCache-Safe",
@@ -368,7 +389,7 @@ def _eval_sessions_qwen(
                     "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                     "arm": "Native", "cum_total_s": round(cum_nat, 3), "amortized_speedup": 1.0,
                     "break_even_round": None, "mse_psnr": None, "finite_psnr": None, "mean_psnr": None,
-                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0,
+                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0, "mac_speedup": 1.0,
                     "psnrs": [999.0] * len(turns), "mses": [0.0] * len(turns), "exact_flags": [True] * len(turns),
                     "mean_lpips": 0.0, "worst_lpips": 0.0,
                     "mean_delta_clip_t": 0.0, "mean_delta_clip_i": 0.0,
@@ -377,6 +398,8 @@ def _eval_sessions_qwen(
 
             for arm in arms[1:]:
                 arm_times: list[float] = []
+                mac_spds: list[float] = []
+                turn_weights: list[float] = []
                 lps: list[float] = []
                 psnrs: list[float] = []
                 mses: list[float] = []
@@ -399,7 +422,28 @@ def _eval_sessions_qwen(
                         cur_hashes = [src_hash, rgb_sha256(prev_arm_img)]
                     sched = build_qwen_schedule("Native", len(cur_imgs))
 
-                    if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+                    if arm == "Online-PerRef-AlgoOnly":
+                        if t_i == 0:
+                            im_r, bank0, st_r = rt.generate(
+                                cur_imgs, pr, image_hashes=cur_hashes, schedule=sched,
+                                capture_cross_calls=QWEN_LATE50_CALLS, capture_dtype="bf16", packed_int8=False,
+                                use_c1_cache=False, use_c2_vit_cache=False,
+                                seed=0, capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
+                            )
+                            sk0 = st_r["sketch_bank"]
+                        else:
+                            assert bank0 is not None and sk0 is not None
+                            obs = make_gpu_observer(cross_cfg, [sk0], len(cur_imgs), dev)
+                            im_r, _, st_r = rt.generate(
+                                cur_imgs, pr, image_hashes=cur_hashes, schedule=sched,
+                                supply_mode="resident", cross_bank=bank0, packed_int8=False,
+                                use_c1_cache=False, use_c2_vit_cache=False,
+                                online_observer=obs, seed=t_i,
+                            )
+                            dec = st_r.get("online_decision") or {}
+                            if dec.get("fallback_mode") in ("late25", "full_fresh"):
+                                fb_cnt += 1
+                    elif arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
                         if t_i == 0:
                             im_r, bank0, st_r = rt.generate(
                                 cur_imgs, pr, image_hashes=cur_hashes, schedule=sched,
@@ -412,7 +456,7 @@ def _eval_sessions_qwen(
                             assert bank0 is not None and sk0 is not None
                             im_r, st_r = run_qwen_online_plus_cachedit(
                                 rt, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, seed=t_i,
-                                cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_safe,
+                                cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=eff_dc_combined,
                                 frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True,
                             )
                             dec = st_r.get("online_decision") or {}
@@ -441,6 +485,8 @@ def _eval_sessions_qwen(
 
                     assert im_r is not None
                     arm_times.append(float(st_r["timings"]["total_request_s"]))
+                    mac_spds.append(1.0 if (arm in ("Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem", "Combined-Online+CacheDiT") and t_i == 0) else float(st_r.get("theoretical_macs_speedup", 1.0)))
+                    turn_weights.append(float(1 + len(cur_imgs)))
                     prev_arm_img = im_r
                     qm = compute_full_quality_metrics(
                         nat_outs[t_i], im_r, prompt=pr, ref_images=cur_imgs,
@@ -465,13 +511,15 @@ def _eval_sessions_qwen(
                 cum_a = float(sum(arm_times))
                 p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
                 c1_rate = round(float(fe.stats()["c1_hit_rate"]), 4) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
-                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
+                fb_rate = round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0
+                mac_spd = round(sum(turn_weights) / max(1e-6, sum(wt / max(1e-6, sp) for wt, sp in zip(turn_weights, mac_spds))), 4) if mac_spds else 1.0
                 rows.append(
                     {
                         "model": "qwen-2509", "dataset": sess.dataset, "case_id": sess.case_id,
                         "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                         "arm": arm, "cum_total_s": round(cum_a, 3),
                         "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
+                        "mac_speedup": mac_spd,
                         "break_even_round": _compute_break_even(arm_times, nat_times),
                         "mse_psnr": p_info["mse_psnr"],
                         "finite_psnr": p_info["finite_psnr"],
@@ -613,7 +661,10 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
                 schedule=build_qwen_schedule("Native", 1), seed=0, uninstrumented=True,
             )
             clean_cuda(dev)
-            rows = _eval_sessions_qwen(rt_q, sessions, cal_obj, max_turns=3, lpips_m=lpips_m, clip_m=clip_m, dev=dev)
+            _, dc_combined_q, _ = load_qwen_ortho_cal(cfg, out_dir, cal_obj)
+            rows = _eval_sessions_qwen(
+                rt_q, sessions, cal_obj, max_turns=3, lpips_m=lpips_m, clip_m=clip_m, dev=dev, dc_combined=dc_combined_q
+            )
             del pipe_q, rt_q
         clean_cuda(dev)
 

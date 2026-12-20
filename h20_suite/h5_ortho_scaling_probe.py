@@ -213,6 +213,204 @@ def _calibrate_qwen_conservative_teacache(
     }
 
 
+def calibrate_qwen_combined_cachedit(
+    rt: PerRefQwenSCARuntime,
+    cal_cases: list[dict[str, Any]],
+    *,
+    cross_cfg: OnlineSelectorConfig,
+    dc_base: dict[str, Any],
+    safe_thresh: float,
+    mode: str,
+    lpips_m: OfflineLpipsMetric,
+    dev: torch.device,
+) -> dict[str, Any]:
+    """Calibrate joint Combined-Online+CacheDiT threshold & max_continuous strictly on Cal12."""
+    samples: list[dict[str, Any]] = []
+    for c in cal_cases:
+        imgs, hashes, _, _ = resize_case_images(c, resolution=512)
+        k_refs = len(imgs)
+        nat_sched = build_qwen_schedule("Native", k_refs)
+        fe = QwenZeroDriftFrontendCache()
+        _, bank_i8, st_cap = rt.generate(
+            imgs,
+            str(c["p1_prompt"]),
+            image_hashes=hashes,
+            schedule=nat_sched,
+            capture_cross_calls=QWEN_LATE50_CALLS,
+            capture_dtype="int8",
+            packed_int8=True,
+            frontend_cache=fe,
+            use_c1_cache=True,
+            use_c2_vit_cache=True,
+            populate_frontend_cache=True,
+            seed=0,
+            capture_sketch_step=QWEN_PROBE_STEP,
+            capture_sketch_layers=QWEN_PROBE_LAYERS,
+        )
+        sk_i8 = st_cap["sketch_bank"]
+        assert bank_i8 is not None and sk_i8 is not None
+        pr = str(c["s1_prompt"])
+        nat_im, _, nat_st = rt.generate(imgs, pr, image_hashes=hashes, schedule=nat_sched, seed=1, uninstrumented=True)
+        assert nat_im is not None
+        samples.append(
+            {
+                "imgs": imgs,
+                "hashes": hashes,
+                "prompt": pr,
+                "nat_img": nat_im,
+                "nat_tot": float(nat_st["timings"]["total_request_s"]),
+                "fe": fe,
+                "bank_i8": bank_i8,
+                "sk_i8": sk_i8,
+            }
+        )
+        clean_cuda(dev)
+
+    grid = (
+        [(0.50, 1), (0.65, 2)]
+        if mode == "smoke"
+        else [(0.35, 1), (0.50, 1), (0.65, 1), (0.50, 2), (0.65, 2), (0.80, 2)]
+    )
+    eval_rows: list[dict[str, Any]] = []
+    try:
+        for mult, max_cont in grid:
+            th = round(float(safe_thresh) * float(mult), 4)
+            cand_cfg = DBCacheConfig(
+                fn_blocks=int(dc_base["fn_blocks"]),
+                bn_blocks=int(dc_base["bn_blocks"]),
+                max_warmup_steps=int(dc_base["max_warmup_steps"]),
+                max_continuous_cached_steps=int(max_cont),
+                residual_diff_threshold=th,
+            )
+            lps, skips, spds = [], [], []
+            for s in samples:
+                im, st = run_qwen_online_plus_cachedit(
+                    rt,
+                    images=s["imgs"],
+                    image_hashes=s["hashes"],
+                    prompt=s["prompt"],
+                    seed=1,
+                    cross_bank=s["bank_i8"],
+                    sketch_banks=[s["sk_i8"]],
+                    cross_cfg=cross_cfg,
+                    dbcache_cfg=cand_cfg,
+                    frontend_cache=s["fe"],
+                    use_c1_cache=True,
+                    use_c2_vit_cache=True,
+                    packed_int8=True,
+                )
+                assert im is not None
+                lps.append(float(compute_image_metrics(s["nat_img"], im, lpips_metric=lpips_m)["lpips"] or 0.0))
+                skips.append(float((st.get("cachedit_stats") or {}).get("skip_rate", 0.0)))
+                spds.append(s["nat_tot"] / max(1e-6, float(st["timings"]["total_request_s"])))
+                clean_cuda(dev)
+            eval_rows.append(
+                {
+                    "mult": float(mult),
+                    "thresh": float(th),
+                    "max_continuous_cached_steps": int(max_cont),
+                    "mean_lpips": round(float(statistics.mean(lps)), 4),
+                    "mean_skip_rate": round(float(statistics.mean(skips)), 4),
+                    "mean_e2e_speedup": round(float(statistics.mean(spds)), 4),
+                }
+            )
+    finally:
+        for s in samples:
+            s["bank_i8"].clear()
+            s["sk_i8"].clear()
+        clean_cuda(dev)
+
+    nonzero = [r for r in eval_rows if float(r["mean_skip_rate"]) > 1e-4] or eval_rows
+    strict_pool = [r for r in nonzero if float(r["mean_lpips"]) <= 0.042]
+    safe_pool = strict_pool or [r for r in nonzero if float(r["mean_lpips"]) <= 0.050]
+    chosen = (
+        max(safe_pool, key=lambda r: (float(r["mean_e2e_speedup"]), -float(r["mean_lpips"])))
+        if safe_pool
+        else min(nonzero, key=lambda r: (float(r["mean_lpips"]), -float(r["mean_e2e_speedup"])))
+    )
+    return {
+        "base": {**dc_base, "max_continuous_cached_steps": int(chosen["max_continuous_cached_steps"])},
+        "residual_diff_threshold": float(chosen["thresh"]),
+        "chosen": chosen,
+        "candidates": eval_rows,
+    }
+
+
+def load_qwen_ortho_cal(
+    cfg: dict[str, Any],
+    out_dir: Path,
+    cal_obj: dict[str, Any],
+) -> tuple[float, DBCacheConfig, dict[str, Any] | None]:
+    """Load frozen Qwen TeaCache-Conservative and joint Combined-Online+CacheDiT calibration."""
+    search_dirs = [out_dir.parent.resolve()]
+    if cfg.get("v2_run_dir"):
+        search_dirs.append(Path(str(cfg["v2_run_dir"])).expanduser().resolve())
+    if cfg.get("results_root"):
+        search_dirs.append(Path(str(cfg["results_root"])).expanduser().resolve())
+
+    ortho_obj: dict[str, Any] | None = None
+    tc_thresh: float | None = None
+    for d in search_dirs:
+        for cand in (d / "frozen_calibration_qwen_ortho.json", d / "H6Q_cal_ortho" / "result.json"):
+            if not cand.is_file():
+                continue
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                obj = raw["calibration"] if ("calibration" in raw and isinstance(raw["calibration"], dict)) else raw
+                if isinstance(obj, dict) and ("teacache_conservative" in obj or "combined_cache_dit" in obj):
+                    ortho_obj = obj
+                    tcc = obj.get("teacache_conservative") or {}
+                    if tcc.get("conservative_thresh") is not None:
+                        tc_thresh = float(tcc["conservative_thresh"])
+                    break
+            except Exception:
+                continue
+        if ortho_obj is not None:
+            break
+
+    if tc_thresh is None:
+        for d in search_dirs:
+            p = d / "H5Q_probe" / "result.json"
+            if p.is_file():
+                try:
+                    obj = json.loads(p.read_text(encoding="utf-8"))
+                    tcc = obj.get("teacache_conservative_cal") or {}
+                    if tcc.get("conservative_thresh") is not None:
+                        tc_thresh = float(tcc["conservative_thresh"])
+                        break
+                except Exception:
+                    pass
+    if tc_thresh is None:
+        tc_cal = cal_obj.get("teacache") or {}
+        tc_thresh = (
+            float(tc_cal["conservative_thresh"])
+            if tc_cal.get("conservative_thresh") is not None
+            else max(0.03, round(float(tc_cal.get("safe_thresh", 0.16)) * 0.45, 4))
+        )
+
+    dc_b = cal_obj["cache_dit"]["base"]
+    safe_thresh = float(cal_obj["cache_dit"]["safe_thresh"])
+    comb_d = (ortho_obj or {}).get("combined_cache_dit") if ortho_obj is not None else None
+    if isinstance(comb_d, dict) and comb_d.get("residual_diff_threshold") is not None:
+        cb_b = comb_d.get("base") or dc_b
+        dc_combined = DBCacheConfig(
+            fn_blocks=int(cb_b["fn_blocks"]),
+            bn_blocks=int(cb_b["bn_blocks"]),
+            max_warmup_steps=int(cb_b["max_warmup_steps"]),
+            max_continuous_cached_steps=int(cb_b["max_continuous_cached_steps"]),
+            residual_diff_threshold=float(comb_d["residual_diff_threshold"]),
+        )
+    else:
+        dc_combined = DBCacheConfig(
+            fn_blocks=int(dc_b["fn_blocks"]),
+            bn_blocks=int(dc_b["bn_blocks"]),
+            max_warmup_steps=int(dc_b["max_warmup_steps"]),
+            max_continuous_cached_steps=min(2, int(dc_b["max_continuous_cached_steps"])),
+            residual_diff_threshold=round(0.6 * safe_thresh, 4),
+        )
+    return float(tc_thresh), dc_combined, ortho_obj
+
+
 def _aggregate_ortho_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     by_arm: dict[str, list[dict[str, Any]]] = {}
     by_pt_arm: dict[tuple[str, str], dict[str, Any]] = {}
@@ -348,11 +546,38 @@ def _run_qwen_ortho_probe(cfg: dict[str, Any]) -> dict[str, Any]:
         val_all = load_multiref_bundle("multiref_holdout12")["cases"]
         warmup_qwen_runtime(rt, val_all[0])
 
-        tc_cal_cases = cal_cases[:2] if mode == "smoke" else cal_cases[:3]
-        tc_cons = _calibrate_qwen_conservative_teacache(rt, tc_cal_cases, lpips_m=lpips_m, dev=dev)
-        tc_thresh = float(tc_cons["conservative_thresh"])
+        tc_thresh, dc_combined, ortho_obj = load_qwen_ortho_cal(cfg, out_dir, cal_obj)
+        if ortho_obj is not None and "teacache_conservative" in ortho_obj and "combined_cache_dit" in ortho_obj:
+            tc_cons = ortho_obj["teacache_conservative"]
+            comb_cal = ortho_obj["combined_cache_dit"]
+        else:
+            tc_cal_cases = cal_cases[:2] if mode == "smoke" else cal_cases[:4]
+            tc_cons = _calibrate_qwen_conservative_teacache(rt, tc_cal_cases, lpips_m=lpips_m, dev=dev)
+            comb_cal = calibrate_qwen_combined_cachedit(
+                rt,
+                tc_cal_cases,
+                cross_cfg=cross_cfg,
+                dc_base=dc_b,
+                safe_thresh=float(cal_obj["cache_dit"]["safe_thresh"]),
+                mode=mode,
+                lpips_m=lpips_m,
+                dev=dev,
+            )
+            ortho_obj = {"teacache_conservative": tc_cons, "combined_cache_dit": comb_cal}
+            (out_dir.parent / "frozen_calibration_qwen_ortho.json").write_text(
+                json.dumps(ortho_obj, indent=2) + "\n", encoding="utf-8"
+            )
+            tc_thresh = float(tc_cons["conservative_thresh"])
+            cb_b = comb_cal["base"]
+            dc_combined = DBCacheConfig(
+                fn_blocks=int(cb_b["fn_blocks"]),
+                bn_blocks=int(cb_b["bn_blocks"]),
+                max_warmup_steps=int(cb_b["max_warmup_steps"]),
+                max_continuous_cached_steps=int(cb_b["max_continuous_cached_steps"]),
+                residual_diff_threshold=float(comb_cal["residual_diff_threshold"]),
+            )
 
-        val_cases = _select_balanced_val_cases(val_all, max_cases=(2 if mode == "smoke" else 6))
+        val_cases = _select_balanced_val_cases(val_all, max_cases=(2 if mode == "smoke" else 12))
         pkeys = ["s1_prompt"] if mode == "smoke" else ["s1_prompt", "s2_prompt"]
 
         rows: list[dict[str, Any]] = []
@@ -431,7 +656,7 @@ def _run_qwen_ortho_probe(cfg: dict[str, Any]) -> dict[str, Any]:
 
                 comb_im, comb_st = run_qwen_online_plus_cachedit(
                     rt, images=imgs, image_hashes=hashes, prompt=pr, seed=ev_seed,
-                    cross_bank=bank_i8, sketch_banks=[sk_i8], cross_cfg=cross_cfg, dbcache_cfg=dc_safe,
+                    cross_bank=bank_i8, sketch_banks=[sk_i8], cross_cfg=cross_cfg, dbcache_cfg=dc_combined,
                     frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True,
                 )
                 _rec("Combined-Online+CacheDiT", comb_im, comb_st)
@@ -454,6 +679,7 @@ def _run_qwen_ortho_probe(cfg: dict[str, Any]) -> dict[str, Any]:
         "gpu_idx": gpu_idx,
         "cal_source": cal_src,
         "teacache_conservative_cal": tc_cons,
+        "combined_cachedit_cal": comb_cal,
         "load_info": load_info,
         "rows": rows,
         **agg,

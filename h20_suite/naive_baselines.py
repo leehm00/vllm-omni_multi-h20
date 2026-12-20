@@ -621,8 +621,8 @@ class ToCaBranchState:
         if layer_idx not in self.cache_freq or tuple(self.cache_freq[layer_idx].shape) != (bs, n_tok):
             self.reset_freq(layer_idx, bs, n_tok, tokens.device)
         cf = self.cache_freq[layer_idx]
-        zero_thr = int(cf.max().item()) + 1
-        st_score = 1.0 - (cf.float() / float(zero_thr))
+        zero_thr = cf.max().to(torch.float32) + 1.0
+        st_score = 1.0 - (cf.to(torch.float32) / zero_thr)
         soft_score = torch.full_like(st_score, 0.5)
         score = st_score + float(cfg.soft_fresh_weight) * soft_score
         score = _apply_local_bonus_2d(

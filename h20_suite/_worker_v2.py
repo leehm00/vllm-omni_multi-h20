@@ -36,6 +36,7 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H5F_scale": ("h20_suite.h5_ortho_scaling_probe", {"model": "flux2", "phase": "k_scale"}),
     # v2.3 Dense Matrix Closure (H6)
     "H6O_cal": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "cal"}),
+    "H6Q_cal_ortho": ("h20_suite.h6_matrix_closure", {"model": "qwen", "phase": "cal_ortho"}),
     "H6Q_f36_ortho_a": ("h20_suite.h6_matrix_closure", {"model": "qwen", "phase": "f36_ortho", "case_slice": [0, 18]}),
     "H6Q_f36_ortho_b": ("h20_suite.h6_matrix_closure", {"model": "qwen", "phase": "f36_ortho", "case_slice": [18, 36]}),
     "H6F_ortho": ("h20_suite.h6_matrix_closure", {"model": "flux2", "phase": "ortho"}),
@@ -46,6 +47,12 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H6O_f36_b": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "f36", "case_slice": [18, 36]}),
     "H6O_pub": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "pub"}),
     "H6O_scale": ("h20_suite.h6_matrix_closure", {"model": "omnigen2", "phase": "scale"}),
+    # v2.4 Comprehensive Supplementary Experiments (H7)
+    "H7O_audit": ("h20_suite.h7_supplementary_ablations", {"model": "omnigen2", "phase": "audit"}),
+    "H7O_lifecycle": ("h20_suite.h7_supplementary_ablations", {"model": "omnigen2", "phase": "lifecycle"}),
+    "H7Q_ablation": ("h20_suite.h7_supplementary_ablations", {"model": "qwen", "phase": "ablation"}),
+    "H7F_ablation": ("h20_suite.h7_supplementary_ablations", {"model": "flux2", "phase": "ablation"}),
+    "H7O_ablation": ("h20_suite.h7_supplementary_ablations", {"model": "omnigen2", "phase": "ablation"}),
 }
 
 

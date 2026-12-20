@@ -1457,6 +1457,7 @@ def run_flux2_request(
     packed_int8: bool = False,
     capture_sketch_step: int | None = None,
     capture_sketch_layers: tuple[int, ...] = (0, 4, 10, 17),
+    capture_sketch_pool_stride: int = 4,
     online_observer: GpuOnlineDriftObserver | None = None,
     online_anchor_banks: list[Flux2PreRopeStepBank] | None = None,
     dbcache_cfg: Any = None,
@@ -1638,6 +1639,7 @@ def run_flux2_request(
         GpuSketchBank(
             probe_step=int(capture_sketch_step),
             probe_layers=tuple(int(l) for l in capture_sketch_layers),
+            pool_stride=int(capture_sketch_pool_stride),
             n_refs=len(images),
         )
         if capture_sketch_step is not None

@@ -151,6 +151,68 @@ def _cat_vit_values(vals: list[Any]) -> Any:
     return first
 
 
+def _split_vit_batched_value(
+    packed_val: Any,
+    counts_raw: list[int],
+    counts_merged: list[int],
+) -> list[Any] | None:
+    """Split a batched ViT forward output back into per-image packed entries."""
+    n = len(counts_raw)
+    if n == 0:
+        return []
+    if n == 1:
+        return [packed_val]
+    if packed_val is None:
+        return [None] * n
+    if isinstance(packed_val, torch.Tensor):
+        if packed_val.ndim == 0:
+            return None
+        d0 = int(packed_val.shape[0])
+        if d0 == sum(counts_merged):
+            return [t.contiguous() for t in torch.split(packed_val, counts_merged, dim=0)]
+        if d0 == sum(counts_raw):
+            return [t.contiguous() for t in torch.split(packed_val, counts_raw, dim=0)]
+        if d0 == n:
+            return [t.contiguous() for t in torch.split(packed_val, 1, dim=0)]
+        return None
+    if isinstance(packed_val, _CachedViTModelOutput):
+        split_map: dict[str, list[Any]] = {}
+        for k, v in packed_val.fields.items():
+            sp = _split_vit_batched_value(v, counts_raw, counts_merged)
+            if sp is None:
+                return None
+            split_map[k] = sp
+        return [_CachedViTModelOutput(cls=packed_val.cls, fields={k: split_map[k][i] for k in packed_val.fields}) for i in range(n)]
+    if isinstance(packed_val, _CachedViTSeqOutput):
+        split_items: list[list[Any]] = []
+        for item in packed_val.items:
+            sp = _split_vit_batched_value(item, counts_raw, counts_merged)
+            if sp is None:
+                return None
+            split_items.append(sp)
+        return [
+            _CachedViTSeqOutput(is_list=packed_val.is_list, items=tuple(split_items[j][i] for j in range(len(packed_val.items))))
+            for i in range(n)
+        ]
+    if isinstance(packed_val, tuple):
+        split_items = []
+        for item in packed_val:
+            sp = _split_vit_batched_value(item, counts_raw, counts_merged)
+            if sp is None:
+                return None
+            split_items.append(sp)
+        return [tuple(split_items[j][i] for j in range(len(packed_val))) for i in range(n)]
+    if isinstance(packed_val, list):
+        split_items = []
+        for item in packed_val:
+            sp = _split_vit_batched_value(item, counts_raw, counts_merged)
+            if sp is None:
+                return None
+            split_items.append(sp)
+        return [[split_items[j][i] for j in range(len(packed_val))] for i in range(n)]
+    return None
+
+
 def _reassemble_vit_parts(parts: list[Any]) -> Any:
     first = parts[0]
     if isinstance(first, torch.Tensor):
@@ -270,7 +332,8 @@ def install_vit_cache_hook(
             counts = (grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).tolist()
             n_imgs = len(counts)
             use_explicit = active_image_hashes is not None and len(active_image_hashes) == n_imgs
-            out_parts: list[Any] = []
+            out_parts: list[Any] = [None] * n_imgs
+            misses: list[tuple[int, str, tuple[int, int, int], int, torch.Tensor, torch.Tensor]] = []
             cursor = 0
             for idx, cnt in enumerate(counts):
                 cnt_int = int(cnt)
@@ -281,14 +344,46 @@ def install_vit_cache_hook(
                 img_key = active_image_hashes[idx] if use_explicit else _tensor_blake2b(hs_i)  # type: ignore[index]
                 hit = cache.get_vit(img_key, thw_key, variant=variant)
                 if hit is not None:
-                    out_parts.append(_move_vit_value(hit, dev))
+                    out_parts[idx] = _move_vit_value(hit, dev)
                 else:
-                    raw = orig_forward(hs_i, grid_thw=thw_i, **kwargs)
-                    packed = _pack_vit_raw(raw)
-                    if populate:
-                        cache.put_vit(img_key, thw_key, packed, variant=variant)
-                    out_parts.append(packed)
-            out = _reassemble_vit_parts(out_parts)
+                    misses.append((idx, img_key, thw_key, cnt_int, hs_i, thw_i))
+
+            if misses:
+                if len(misses) == n_imgs:
+                    raw_batched = orig_forward(hidden_states, grid_thw=grid_thw, **kwargs)
+                else:
+                    miss_hs = torch.cat([m[4] for m in misses], dim=0)
+                    miss_thw = torch.cat([m[5] for m in misses], dim=0)
+                    raw_batched = orig_forward(miss_hs, grid_thw=miss_thw, **kwargs)
+
+                merge_sz = int(
+                    getattr(
+                        visual_module,
+                        "spatial_merge_size",
+                        getattr(getattr(visual_module, "config", None), "spatial_merge_size", 2),
+                    )
+                )
+                merge_sq = max(1, merge_sz * merge_sz)
+                counts_raw = [m[3] for m in misses]
+                counts_merged = [max(1, c // merge_sq) if (c % merge_sq == 0) else c for c in counts_raw]
+                packed_batched = _pack_vit_raw(raw_batched)
+                split_parts = _split_vit_batched_value(packed_batched, counts_raw, counts_merged)
+                if split_parts is not None:
+                    for (idx, img_key, thw_key, *_), part in zip(misses, split_parts):
+                        if populate:
+                            cache.put_vit(img_key, thw_key, part, variant=variant)
+                        out_parts[idx] = part
+                    out = raw_batched if len(misses) == n_imgs else _reassemble_vit_parts(out_parts)
+                else:
+                    for idx, img_key, thw_key, _, hs_i, thw_i in misses:
+                        raw = orig_forward(hs_i, grid_thw=thw_i, **kwargs)
+                        packed = _pack_vit_raw(raw)
+                        if populate:
+                            cache.put_vit(img_key, thw_key, packed, variant=variant)
+                        out_parts[idx] = packed
+                    out = _reassemble_vit_parts(out_parts)
+            else:
+                out = _reassemble_vit_parts(out_parts)
 
         cuda_s = 0.0
         if ev0 is not None:
@@ -1823,6 +1918,7 @@ class PerRefQwenSCARuntime:
         packed_int8: bool = False,
         capture_sketch_step: int | None = None,
         capture_sketch_layers: tuple[int, ...] = (0, 15, 30, 45),
+        capture_sketch_pool_stride: int = 4,
         online_observer: GpuOnlineDriftObserver | None = None,
         online_anchor_banks: list[PreRopeQwenKVBank] | None = None,
         uninstrumented: bool = False,
@@ -2043,13 +2139,20 @@ class PerRefQwenSCARuntime:
             GpuSketchBank(
                 probe_step=int(capture_sketch_step),
                 probe_layers=tuple(int(l) for l in capture_sketch_layers),
+                pool_stride=int(capture_sketch_pool_stride),
                 n_refs=len(images),
             )
             if capture_sketch_step is not None
             else None
         )
-        if online_observer is not None and online_observer.cfg.mode == "within" and capture_sketch_bank is None:
-            capture_sketch_bank = online_observer.sketch_banks[0]
+        if online_observer is not None and online_observer.cfg.mode == "within":
+            if capture_sketch_bank is not None:
+                if online_observer.sketch_banks:
+                    online_observer.sketch_banks[0] = capture_sketch_bank
+                else:
+                    online_observer.sketch_banks.append(capture_sketch_bank)
+            elif online_observer.sketch_banks:
+                capture_sketch_bank = online_observer.sketch_banks[0]
 
         resident_gpu_bank: dict[tuple[int, int, int], Any] = {}
         resident_mode = "none"

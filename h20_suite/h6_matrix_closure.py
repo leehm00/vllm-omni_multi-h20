@@ -35,7 +35,12 @@ from .flux2_runtime import Flux2C1Cache, load_flux2_pipeline, run_flux2_request
 from .h1_cal_val_selector import _select_best_selector_cfg
 from .h4_naive_baselines import _compute_break_even
 from .h4_public_datasets import _aggregate_public_rows
-from .h5_ortho_scaling_probe import _load_frozen_cal
+from .h5_ortho_scaling_probe import (
+    _calibrate_qwen_conservative_teacache,
+    _load_frozen_cal,
+    calibrate_qwen_combined_cachedit,
+    load_qwen_ortho_cal,
+)
 from .metrics import (
     OfflineClipImageMetric,
     OfflineLpipsMetric,
@@ -94,6 +99,8 @@ from .v2_helpers import (
     QWEN_LATE50_CALLS,
     QWEN_PROBE_LAYERS,
     QWEN_PROBE_STEP,
+    build_selective_flux2_plans,
+    default_selector_config,
     make_gpu_observer,
     resize_case_images,
     run_flux2_teacache,
@@ -242,11 +249,11 @@ def _step_layout(n_steps: int, n_layers: int) -> dict[str, Any]:
             "within_anchor_step": OMNIGEN2_WITHIN_ANCHOR_STEP,
             "late25_start": OMNIGEN2_LATE25_START_STEP,
             "late50_calls": OMNIGEN2_LATE50_CALLS,
-            "reg_warmup": 10,
-            "reg_post": 4,
-            "reg_refresh": (28,),
-            "db_warmup": 6,
-            "toca_refresh": 3,
+            "reg_warmup": 6,
+            "reg_post": 2,
+            "reg_refresh": (16,),
+            "db_warmup": 4,
+            "toca_refresh": 4,
         }
     late50_s = max(1, n_steps // 2)
     late25_s = max(1, (3 * n_steps) // 4)
@@ -375,6 +382,7 @@ def _ensure_full_baseline_cal(cal: dict[str, Any], model: str, n_layers: int) ->
 
 
 def _load_omnigen2_cal(cfg: dict[str, Any], out_dir: Path, *, mode: str, n_layers: int) -> dict[str, Any]:
+    expected_steps = 10 if mode == "smoke" else OMNIGEN2_NUM_STEPS
     search_dirs = [out_dir.parent.resolve()]
     if cfg.get("v2_run_dir"):
         search_dirs.append(Path(str(cfg["v2_run_dir"])).expanduser().resolve())
@@ -387,12 +395,17 @@ def _load_omnigen2_cal(cfg: dict[str, Any], out_dir: Path, *, mode: str, n_layer
             try:
                 raw = json.loads(cand.read_text(encoding="utf-8"))
                 obj = raw["calibration"] if ("calibration" in raw and isinstance(raw["calibration"], dict)) else raw
-                if isinstance(obj, dict) and "online_cross" in obj and "cache_dit" in obj:
+                if (
+                    isinstance(obj, dict)
+                    and "online_cross" in obj
+                    and "cache_dit" in obj
+                    and int(obj.get("steps", 0)) == expected_steps
+                ):
                     return obj
             except Exception:
                 continue
 
-    n_steps = 10 if mode == "smoke" else OMNIGEN2_NUM_STEPS
+    n_steps = expected_steps
     lay = _step_layout(n_steps, n_layers)
     cross_d = OnlineSelectorConfig(
         model="omnigen2",
@@ -480,6 +493,24 @@ def _default_cfg_from_cal(cal: dict[str, Any], n_layers: int) -> dict[str, Any]:
         max_continuous_cached_steps=int(dc_b["max_continuous_cached_steps"]),
         residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]),
     )
+    comb_d = cal["cache_dit"].get("combined_cache_dit")
+    if isinstance(comb_d, dict) and comb_d.get("residual_diff_threshold") is not None:
+        cb_b = comb_d.get("base") or dc_b
+        dc_combined = DBCacheConfig(
+            fn_blocks=int(cb_b["fn_blocks"]),
+            bn_blocks=int(cb_b["bn_blocks"]),
+            max_warmup_steps=int(cb_b["max_warmup_steps"]),
+            max_continuous_cached_steps=int(cb_b["max_continuous_cached_steps"]),
+            residual_diff_threshold=float(comb_d["residual_diff_threshold"]),
+        )
+    else:
+        dc_combined = DBCacheConfig(
+            fn_blocks=int(dc_b["fn_blocks"]),
+            bn_blocks=int(dc_b["bn_blocks"]),
+            max_warmup_steps=int(dc_b["max_warmup_steps"]),
+            max_continuous_cached_steps=min(2, int(dc_b["max_continuous_cached_steps"])),
+            residual_diff_threshold=round(0.6 * float(cal["cache_dit"]["safe_thresh"]), 4),
+        )
     toca_b = cal["toca"]["base"]
     toca_safe = ToCaConfig(
         num_steps=lay["steps"],
@@ -506,6 +537,7 @@ def _default_cfg_from_cal(cal: dict[str, Any], n_layers: int) -> dict[str, Any]:
         "tc_safe": tc_safe,
         "tc_cons": tc_cons,
         "dc_safe": dc_safe,
+        "dc_combined": dc_combined,
         "toca_safe": toca_safe,
         "reg_safe": reg_safe,
     }
@@ -784,6 +816,7 @@ def _calibrate_omnigen2(
                 "outcomes": cross_outcomes,
                 "imgs": imgs,
                 "hashes": hashes,
+                "p1_prompt": str(c["p1_prompt"]),
                 "prompt": s1,
                 "nat_img": nat_img,
                 "nat_tot": nat_tot,
@@ -901,6 +934,109 @@ def _calibrate_omnigen2(
     dc_safe_r = max(dc_safe_pool, key=lambda r: r["mean_e2e_speedup"]) if dc_safe_pool else min(dc_nz, key=lambda r: r["mean_lpips"])
     dc_fast_r = max(dc_nz, key=lambda r: (r["mean_e2e_speedup"], -r["mean_lpips"]))
 
+    # Joint Combined-Online+CacheDiT calibration strictly on Cal12
+    comb_base = {
+        "fn_blocks": fn_b,
+        "bn_blocks": bn_b,
+        "max_warmup_steps": lay["db_warmup"],
+        "max_continuous_cached_steps": 3,
+    }
+    comb_caps: list[dict[str, Any]] = []
+    for smp in cal_sub:
+        fe_c = OmniGen2ZeroDriftFrontendCache()
+        nat_sc = build_omnigen2_schedule("Native", len(smp["imgs"]), steps=n_steps)
+        _, b_i8, st_c = rt.generate(
+            smp["imgs"],
+            str(smp["p1_prompt"]),
+            image_hashes=smp["hashes"],
+            schedule=nat_sc,
+            num_inference_steps=n_steps,
+            capture_cross_calls=lay["late50_calls"],
+            capture_dtype="int8",
+            packed_int8=True,
+            frontend_cache=fe_c,
+            use_c1_cache=True,
+            use_c2_vit_cache=True,
+            populate_frontend_cache=True,
+            seed=0,
+            capture_sketch_step=lay["probe_step"],
+            capture_sketch_layers=lay["probe_layers"],
+        )
+        sk_i8 = st_c["sketch_bank"]
+        assert b_i8 is not None and sk_i8 is not None
+        comb_caps.append({"smp": smp, "fe": fe_c, "bank": b_i8, "sk": sk_i8})
+        clean_cuda(dev)
+
+    comb_grid = (
+        [(0.50, 1), (0.65, 2)]
+        if mode == "smoke"
+        else [(0.35, 1), (0.50, 1), (0.65, 1), (0.50, 2), (0.65, 2), (0.80, 2)]
+    )
+    comb_rows: list[dict[str, Any]] = []
+    try:
+        for mult, max_cont in comb_grid:
+            th = round(float(dc_safe_r["thresh"]) * float(mult), 4)
+            cand_dc = DBCacheConfig(
+                fn_blocks=fn_b,
+                bn_blocks=bn_b,
+                max_warmup_steps=lay["db_warmup"],
+                max_continuous_cached_steps=int(max_cont),
+                residual_diff_threshold=th,
+            )
+            lps, skips, spds = [], [], []
+            for item in comb_caps:
+                smp = item["smp"]
+                im_cb, st_cb = run_omnigen2_online_plus_cachedit(
+                    rt,
+                    images=smp["imgs"],
+                    image_hashes=smp["hashes"],
+                    prompt=smp["prompt"],
+                    seed=1,
+                    cross_bank=item["bank"],
+                    sketch_banks=[item["sk"]],
+                    cross_cfg=best_cross_cfg,
+                    dbcache_cfg=cand_dc,
+                    frontend_cache=item["fe"],
+                    use_c1_cache=True,
+                    use_c2_vit_cache=True,
+                    packed_int8=True,
+                    num_inference_steps=n_steps,
+                )
+                qm_cb = compute_image_metrics(smp["nat_img"], im_cb, lpips_metric=lpips_m)
+                lps.append(float(qm_cb["lpips"] or 0.0))
+                skips.append(float((st_cb.get("cachedit_stats") or {}).get("skip_rate", 0.0)))
+                spds.append(float(smp["nat_tot"]) / max(1e-6, float(st_cb["timings"]["total_request_s"])))
+                clean_cuda(dev)
+            comb_rows.append(
+                {
+                    "mult": float(mult),
+                    "thresh": float(th),
+                    "max_continuous_cached_steps": int(max_cont),
+                    "mean_lpips": round(float(statistics.mean(lps)), 4),
+                    "mean_skip_rate": round(float(statistics.mean(skips)), 4),
+                    "mean_e2e_speedup": round(float(statistics.mean(spds)), 4),
+                }
+            )
+    finally:
+        for item in comb_caps:
+            item["bank"].clear()
+            item["sk"].clear()
+        clean_cuda(dev)
+    comb_nz = [r for r in comb_rows if float(r["mean_skip_rate"]) > 1e-4] or comb_rows
+    comb_strict = [r for r in comb_nz if float(r["mean_lpips"]) <= 0.042]
+    comb_pool = comb_strict or [r for r in comb_nz if float(r["mean_lpips"]) <= 0.050]
+    comb_chosen = (
+        max(comb_pool, key=lambda r: (float(r["mean_e2e_speedup"]), -float(r["mean_lpips"])))
+        if comb_pool
+        else min(comb_nz, key=lambda r: (float(r["mean_lpips"]), -float(r["mean_e2e_speedup"])))
+    )
+    comb_cal_obj = {
+        "base": {**comb_base, "max_continuous_cached_steps": int(comb_chosen["max_continuous_cached_steps"])},
+        "residual_diff_threshold": float(comb_chosen["thresh"]),
+        "chosen": comb_chosen,
+        "candidates": comb_rows,
+    }
+
     # ToCa
     toca_rows: list[dict[str, float]] = []
     for ratio in (0.50, 0.35, 0.15):
@@ -964,6 +1100,7 @@ def _calibrate_omnigen2(
             "safe_thresh": float(dc_safe_r["thresh"]),
             "fast_thresh": float(dc_fast_r["thresh"]),
             "candidates": dc_rows,
+            "combined_cache_dit": comb_cal_obj,
         },
         "toca": {
             "base": {"num_layers": rt.n_layers, "fresh_threshold": lay["toca_refresh"]},
@@ -1162,7 +1299,7 @@ def _omnigen2_eval_split(
                 cross_bank=bank_i8,
                 sketch_banks=[sk_i8],
                 cross_cfg=cross_cfg,
-                dbcache_cfg=pars["dc_safe"],
+                dbcache_cfg=pars["dc_combined"],
                 frontend_cache=fe,
                 use_c1_cache=True,
                 use_c2_vit_cache=True,
@@ -1220,6 +1357,53 @@ def _omnigen2_eval_split(
     return rows, aggregate_dense_eval_rows(rows, model_label="omnigen2", split_label=split_label)
 
 
+def _build_r5_row(
+    *,
+    model: str,
+    case_id: str,
+    k_refs: int,
+    n_rounds: int,
+    arm: str,
+    cum_nat: float,
+    arm_times: list[float],
+    nat_times: list[float],
+    psnrs: list[float],
+    mses: list[float],
+    exacts: list[bool],
+    lps: list[float],
+    dcts: list[float],
+    dcis: list[float],
+    mac_spds: list[float],
+    fb_cnt: int,
+    eval_rounds: int,
+) -> dict[str, Any]:
+    cum_a = float(sum(arm_times))
+    p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
+    mac_spd = round(len(mac_spds) / max(1e-6, sum(1.0 / max(1e-6, s) for s in mac_spds)), 4) if mac_spds else 1.0
+    return {
+        "model": model,
+        "case_id": case_id,
+        "k_refs": k_refs,
+        "rounds": n_rounds,
+        "arm": arm,
+        "cum_total_s": round(cum_a, 3),
+        "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
+        "mac_speedup": mac_spd,
+        "break_even_round": _compute_break_even(arm_times, nat_times),
+        "mse_psnr": p_info["mse_psnr"],
+        "finite_psnr": p_info["finite_psnr"],
+        "exact_match_rate": p_info["exact_match_rate"],
+        "psnrs": psnrs,
+        "mses": mses,
+        "exact_flags": exacts,
+        "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
+        "worst_lpips": round(float(max(lps)), 4) if lps else None,
+        "mean_delta_clip_t": round(float(statistics.mean(dcts)), 4) if dcts else None,
+        "mean_delta_clip_i": round(float(statistics.mean(dcis)), 4) if dcis else None,
+        "fallback_rate": round(fb_cnt / max(1, eval_rounds), 3),
+    }
+
+
 def _omnigen2_r5_sessions(
     rt: PerRefOmniGen2SCARuntime,
     cases: list[dict[str, Any]],
@@ -1227,16 +1411,20 @@ def _omnigen2_r5_sessions(
     *,
     n_rounds: int,
     lpips_m: OfflineLpipsMetric,
+    clip_m: OfflineClipImageMetric,
     dev: torch.device,
 ) -> list[dict[str, Any]]:
     pars = _default_cfg_from_cal(cal, rt.n_layers)
     lay = pars["lay"]
     n_steps = lay["steps"]
     cross_cfg: OnlineSelectorConfig = pars["cross_cfg"]
+    within_cfg: OnlineSelectorConfig = pars["within_cfg"]
 
     rows: list[dict[str, Any]] = []
     arms = (
         "Native",
+        "Strong-Within-PerRef",
+        "Cross-WholeBundle",
         "Online-PerRef-AlgoOnly",
         "Online-PerRef-FullSystem",
         "Combined-Online+CacheDiT",
@@ -1251,8 +1439,9 @@ def _omnigen2_r5_sessions(
         k_refs = len(imgs)
         prompts = synthesize_r5_prompts(c)[:n_rounds]
         nat_sched = build_omnigen2_schedule("Native", k_refs, steps=n_steps)
+        wb_sched = build_omnigen2_schedule("Cross-SameStep-Late50", k_refs, steps=n_steps)
 
-        nat_imgs, nat_times = [], []
+        nat_imgs, nat_times, nat_ct, nat_ci = [], [], [], []
         for r_i, pr in enumerate(prompts):
             im_n, _, st_n = rt.generate(
                 imgs, pr, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps, seed=r_i, uninstrumented=True
@@ -1260,6 +1449,8 @@ def _omnigen2_r5_sessions(
             assert im_n is not None
             nat_imgs.append(im_n)
             nat_times.append(float(st_n["timings"]["total_request_s"]))
+            nat_ct.append(clip_m.text_image_sim(im_n, pr) if clip_m.available else None)
+            nat_ci.append(clip_m.per_ref_subject_sims(im_n, imgs) if clip_m.available else None)
             clean_cuda(dev)
 
         _, bank_bf, st_bf = rt.generate(
@@ -1303,81 +1494,71 @@ def _omnigen2_r5_sessions(
         for arm in arms:
             if arm == "Native":
                 rows.append(
-                    {
-                        "model": "omnigen2",
-                        "case_id": c["id"],
-                        "k_refs": k_refs,
-                        "rounds": n_rounds,
-                        "arm": arm,
-                        "cum_total_s": round(cum_nat, 3),
-                        "amortized_speedup": 1.0,
-                        "break_even_round": None,
-                        "mean_lpips": 0.0,
-                        "worst_lpips": 0.0,
-                        "fallback_rate": 0.0,
-                    }
+                    _build_r5_row(
+                        model="omnigen2", case_id=c["id"], k_refs=k_refs, n_rounds=n_rounds, arm=arm,
+                        cum_nat=cum_nat, arm_times=nat_times, nat_times=nat_times,
+                        psnrs=[999.0] * n_rounds, mses=[0.0] * n_rounds, exacts=[True] * n_rounds,
+                        lps=[0.0] * n_rounds, dcts=[0.0] * n_rounds, dcis=[0.0] * n_rounds,
+                        mac_spds=[1.0] * n_rounds, fb_cnt=0, eval_rounds=n_rounds,
+                    )
                 )
                 continue
 
             arm_times: list[float] = []
+            mac_spds: list[float] = []
+            psnrs: list[float] = []
+            mses: list[float] = []
+            exacts: list[bool] = []
             lps: list[float] = []
+            dcts: list[float] = []
+            dcis: list[float] = []
             fb_cnt = 0
             start_r = 0
-            if arm == "Online-PerRef-AlgoOnly":
+            if arm in ("Online-PerRef-AlgoOnly", "Cross-WholeBundle"):
                 arm_times.append(r0_bf_t)
+                mac_spds.append(1.0)
                 start_r = 1
             elif arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
                 arm_times.append(r0_i8_t)
+                mac_spds.append(1.0)
                 start_r = 1
 
             for r_i in range(start_r, n_rounds):
                 pr = prompts[r_i]
-                if arm == "Online-PerRef-AlgoOnly":
+                if arm == "Strong-Within-PerRef":
+                    w_sk0 = GpuSketchBank(
+                        probe_step=0, probe_layers=within_cfg.probe_layers, pool_stride=within_cfg.pool_stride, n_refs=k_refs
+                    )
                     im_r, _, st_r = rt.generate(
-                        imgs,
-                        pr,
-                        image_hashes=hashes,
-                        schedule=nat_sched,
-                        num_inference_steps=n_steps,
-                        supply_mode="resident",
-                        cross_bank=bank_bf,
-                        use_c1_cache=False,
-                        use_c2_vit_cache=False,
-                        online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev),
-                        seed=r_i,
+                        imgs, pr, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                        supply_mode="native", capture_sketch_step=0, capture_sketch_layers=within_cfg.probe_layers,
+                        use_c1_cache=False, use_c2_vit_cache=False,
+                        online_observer=make_gpu_observer(within_cfg, [w_sk0], k_refs, dev), seed=r_i,
+                    )
+                    w_sk0.clear()
+                elif arm == "Cross-WholeBundle":
+                    im_r, _, st_r = rt.generate(
+                        imgs, pr, image_hashes=hashes, schedule=wb_sched, num_inference_steps=n_steps,
+                        supply_mode="resident", cross_bank=bank_bf, use_c1_cache=False, use_c2_vit_cache=False, seed=r_i,
+                    )
+                elif arm == "Online-PerRef-AlgoOnly":
+                    im_r, _, st_r = rt.generate(
+                        imgs, pr, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                        supply_mode="resident", cross_bank=bank_bf, use_c1_cache=False, use_c2_vit_cache=False,
+                        online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=r_i,
                     )
                 elif arm == "Online-PerRef-FullSystem":
                     im_r, _, st_r = rt.generate(
-                        imgs,
-                        pr,
-                        image_hashes=hashes,
-                        schedule=nat_sched,
-                        num_inference_steps=n_steps,
-                        supply_mode="async_h2d_int8",
-                        cross_bank=bank_i8,
-                        packed_int8=True,
-                        frontend_cache=fe,
-                        use_c1_cache=True,
-                        use_c2_vit_cache=True,
-                        online_observer=make_gpu_observer(cross_cfg, [sk_i8], k_refs, dev),
-                        seed=r_i,
+                        imgs, pr, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                        supply_mode="async_h2d_int8", cross_bank=bank_i8, packed_int8=True,
+                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True,
+                        online_observer=make_gpu_observer(cross_cfg, [sk_i8], k_refs, dev), seed=r_i,
                     )
                 elif arm == "Combined-Online+CacheDiT":
                     im_r, st_r = run_omnigen2_online_plus_cachedit(
-                        rt,
-                        images=imgs,
-                        image_hashes=hashes,
-                        prompt=pr,
-                        seed=r_i,
-                        cross_bank=bank_i8,
-                        sketch_banks=[sk_i8],
-                        cross_cfg=cross_cfg,
-                        dbcache_cfg=pars["dc_safe"],
-                        frontend_cache=fe,
-                        use_c1_cache=True,
-                        use_c2_vit_cache=True,
-                        packed_int8=True,
-                        num_inference_steps=n_steps,
+                        rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i,
+                        cross_bank=bank_i8, sketch_banks=[sk_i8], cross_cfg=cross_cfg, dbcache_cfg=pars["dc_combined"],
+                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True, num_inference_steps=n_steps,
                     )
                 elif arm == "TeaCache-Safe":
                     im_r, st_r = run_omnigen2_teacache(
@@ -1404,29 +1585,32 @@ def _omnigen2_r5_sessions(
 
                 assert im_r is not None
                 arm_times.append(float(st_r["timings"]["total_request_s"]))
+                mac_spds.append(float(st_r.get("theoretical_macs_speedup", 1.0)))
                 dec = st_r.get("online_decision") or {}
                 if dec.get("fallback_mode") in ("late25", "full_fresh"):
                     fb_cnt += 1
-                qm = compute_image_metrics(nat_imgs[r_i], im_r, lpips_metric=lpips_m)
+                qm = compute_full_quality_metrics(
+                    nat_imgs[r_i], im_r, prompt=pr, ref_images=imgs, lpips_metric=lpips_m, clip_metric=clip_m,
+                    cached_native_clip_t=nat_ct[r_i], cached_native_ref_sims=nat_ci[r_i],
+                )
+                psnrs.append(round(float(qm["psnr"]), 3))
+                mses.append(float(qm["mse"]))
+                exacts.append(bool(qm["exact_rgb_match"]))
                 if qm["lpips"] is not None:
                     lps.append(float(qm["lpips"]))
+                if qm["delta_clip_t"] is not None:
+                    dcts.append(float(qm["delta_clip_t"]))
+                if qm["delta_mean_ref_clip_i"] is not None:
+                    dcis.append(float(qm["delta_mean_ref_clip_i"]))
                 clean_cuda(dev)
 
-            cum_a = float(sum(arm_times))
             rows.append(
-                {
-                    "model": "omnigen2",
-                    "case_id": c["id"],
-                    "k_refs": k_refs,
-                    "rounds": n_rounds,
-                    "arm": arm,
-                    "cum_total_s": round(cum_a, 3),
-                    "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
-                    "break_even_round": _compute_break_even(arm_times, nat_times),
-                    "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
-                    "worst_lpips": round(float(max(lps)), 4) if lps else None,
-                    "fallback_rate": round(fb_cnt / max(1, n_rounds - start_r), 3),
-                }
+                _build_r5_row(
+                    model="omnigen2", case_id=c["id"], k_refs=k_refs, n_rounds=n_rounds, arm=arm,
+                    cum_nat=cum_nat, arm_times=arm_times, nat_times=nat_times,
+                    psnrs=psnrs, mses=mses, exacts=exacts, lps=lps, dcts=dcts, dcis=dcis,
+                    mac_spds=mac_spds, fb_cnt=fb_cnt, eval_rounds=(n_rounds - start_r),
+                )
             )
         bank_bf.clear()
         sk_bf.clear()
@@ -1439,6 +1623,86 @@ def _omnigen2_r5_sessions(
 # ---------------------------------------------------------------------------
 # Shard Runners
 # ---------------------------------------------------------------------------
+
+
+def _run_h6_qwen_cal_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
+    shard_id = str(cfg.get("shard_id", "H6Q_cal_ortho"))
+    out_dir = Path(cfg["out_dir"])
+    gpu_idx = int(cfg["gpu_idx"])
+    mode = str(cfg.get("mode", "formal"))
+    t0 = time.perf_counter()
+
+    env_info = discover_environment(
+        qwen_override=cfg.get("qwen_model"),
+        flux2_override=cfg.get("flux2_model"),
+        omnigen2_override=cfg.get("omnigen2_model"),
+        clip_override=cfg.get("clip_model"),
+        out_override=cfg.get("results_root"),
+    )
+    if bool(cfg.get("skip_qwen", False)):
+        return skipped_by_flag_result(shard_id, "qwen skipped by flag", out_dir, env_info)
+    model_path = find_qwen_model(cfg.get("qwen_model"))
+    if model_path is None:
+        return skipped_shard_result(shard_id, "Missing qwen model", out_dir, env_info)
+
+    cal_obj, cal_src = _load_frozen_cal("qwen", cfg, out_dir)
+    cal_cases = load_multiref_bundle("multiref_cal12")["cases"]
+    tc_cal_cases = cal_cases[:2] if mode == "smoke" else cal_cases[:4]
+    lpips_m = OfflineLpipsMetric(enabled=True)
+
+    with GpuLease(gpu_idx, out_dir) as lease:
+        dev = torch.device(lease.torch_device)
+        pipe_q, load_info = load_qwen_pipeline(str(model_path), device=lease.torch_device)
+        rt = PerRefQwenSCARuntime(pipe_q, height=512, width=512, cfg=4.0)
+        cal_obj = _ensure_full_baseline_cal(cal_obj, "qwen", rt.n_layers)
+        cross_cfg = OnlineSelectorConfig.from_dict(cal_obj["online_cross"])
+        dc_b = cal_obj["cache_dit"]["base"]
+        warmup_qwen_runtime(rt, cal_cases[0])
+
+        tc_cons = _calibrate_qwen_conservative_teacache(rt, tc_cal_cases, lpips_m=lpips_m, dev=dev)
+        comb_cal = calibrate_qwen_combined_cachedit(
+            rt,
+            tc_cal_cases,
+            cross_cfg=cross_cfg,
+            dc_base=dc_b,
+            safe_thresh=float(cal_obj["cache_dit"]["safe_thresh"]),
+            mode=mode,
+            lpips_m=lpips_m,
+            dev=dev,
+        )
+        del pipe_q, rt
+        clean_cuda(dev)
+
+    ortho_obj = {
+        "teacache_conservative": tc_cons,
+        "combined_cache_dit": comb_cal,
+        "base_cal_source": cal_src,
+    }
+    cal_file = out_dir.parent / "frozen_calibration_qwen_ortho.json"
+    cal_file.write_text(json.dumps(ortho_obj, indent=2) + "\n", encoding="utf-8")
+    wall_s = time.perf_counter() - t0
+    payload = {
+        "shard": shard_id,
+        "status": "ok",
+        "model": "qwen-2509",
+        "mode": mode,
+        "gpu_idx": gpu_idx,
+        "finished_at": utc_now(),
+        "wall_seconds": round(wall_s, 2),
+        "cal_source": cal_src,
+        "calibration": ortho_obj,
+        "calibration_file": str(cal_file),
+        "load_info": load_info,
+        "env": env_info,
+    }
+    md = (
+        f"# {shard_id}: Qwen-2509 Ortho Cal12 Calibration\n\n"
+        f"- **TeaCache-Conservative**: `{tc_cons['conservative_thresh']}` | "
+        f"**Combined CacheDiT**: `thresh={comb_cal['residual_diff_threshold']}, max_cont={comb_cal['base']['max_continuous_cached_steps']}` | "
+        f"**Wall(s)**: `{wall_s:.2f}`\n"
+    )
+    write_shard_outputs(out_dir, payload, md)
+    return payload
 
 
 def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -1462,17 +1726,9 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
         return skipped_shard_result(shard_id, "Missing qwen model", out_dir, env_info)
 
     cal_obj, cal_src = _load_frozen_cal("qwen", cfg, out_dir)
+    tc_cons_thr, dc_combined, _ = load_qwen_ortho_cal(cfg, out_dir, cal_obj)
     cross_cfg = OnlineSelectorConfig.from_dict(cal_obj["online_cross"])
     tc_coeffs = tuple(float(x) for x in cal_obj["teacache"].get("coefficients", LINEAR_TEACACHE_COEFFS))
-    tc_cons_thr = _load_qwen_conservative_thresh("qwen", cfg, out_dir, cal_obj)
-    dc_b = cal_obj["cache_dit"]["base"]
-    dc_safe = DBCacheConfig(
-        fn_blocks=int(dc_b["fn_blocks"]),
-        bn_blocks=int(dc_b["bn_blocks"]),
-        max_warmup_steps=int(dc_b["max_warmup_steps"]),
-        max_continuous_cached_steps=int(dc_b["max_continuous_cached_steps"]),
-        residual_diff_threshold=float(cal_obj["cache_dit"]["safe_thresh"]),
-    )
 
     f36_all = load_multiref_bundle("multiref_final36")["cases"]
     sl = cfg.get("case_slice") or [0, len(f36_all)]
@@ -1489,6 +1745,39 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
         dev = torch.device(lease.torch_device)
         pipe_q, load_info = load_qwen_pipeline(str(model_path), device=lease.torch_device)
         rt = PerRefQwenSCARuntime(pipe_q, height=512, width=512, cfg=4.0)
+        cal_obj = _ensure_full_baseline_cal(cal_obj, "qwen", rt.n_layers)
+        within_cfg = (
+            OnlineSelectorConfig.from_dict(cal_obj["strong_within"])
+            if "strong_within" in cal_obj
+            else default_selector_config("qwen", mode="within")
+        )
+        tc_safe = float(cal_obj["teacache"]["safe_thresh"])
+        dc_b = cal_obj["cache_dit"]["base"]
+        dc_safe = DBCacheConfig(
+            fn_blocks=int(dc_b["fn_blocks"]),
+            bn_blocks=int(dc_b["bn_blocks"]),
+            max_warmup_steps=int(dc_b["max_warmup_steps"]),
+            max_continuous_cached_steps=int(dc_b["max_continuous_cached_steps"]),
+            residual_diff_threshold=float(cal_obj["cache_dit"]["safe_thresh"]),
+        )
+        toca_b = cal_obj["toca"]["base"]
+        toca_safe = ToCaConfig(
+            num_steps=28,
+            num_layers=rt.n_layers,
+            fresh_ratio=float(cal_obj["toca"]["safe_fresh_ratio"]),
+            fresh_threshold=int(toca_b["fresh_threshold"]),
+        )
+        rs_d = cal_obj["regione"]["safe_cfg"]
+        reg_safe = RegionEConfig(
+            num_inference_steps=28,
+            warmup_step=int(rs_d["warmup_step"]),
+            post_step=int(rs_d["post_step"]),
+            refresh_steps=tuple(int(x) for x in rs_d["refresh_steps"]),
+            partition_threshold=float(rs_d["partition_threshold"]),
+            cache_threshold=float(rs_d["cache_threshold"]),
+            erosion_dilation=bool(rs_d["erosion_dilation"]),
+            enable_avd=bool(rs_d["enable_avd"]),
+        )
         warmup_qwen_runtime(rt, f36_cases[0])
 
         for c in f36_cases:
@@ -1553,7 +1842,7 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
                     cross_bank=bank0,
                     sketch_banks=[sk0],
                     cross_cfg=cross_cfg,
-                    dbcache_cfg=dc_safe,
+                    dbcache_cfg=dc_combined,
                     frontend_cache=fe,
                     use_c1_cache=True,
                     use_c2_vit_cache=True,
@@ -1594,16 +1883,30 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
         if run_r5:
             dev6_cases = load_multiref_bundle("multiref_dev6")["cases"]
             r5_targets = [c for c in dev6_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
-                c for c in dev6_cases if c["id"] in ("dev_mo2", "dev_mc1")
+                c for c in dev6_cases if c["id"] in ("dev_mo2", "dev_mc1", "dev_sco1")
             ]
             assert r5_targets, "Expected non-empty dev6 R=5 targets for Qwen"
             n_rounds = 3 if mode == "smoke" else 5
+            r5_arms = (
+                "Native",
+                "Strong-Within-PerRef",
+                "Cross-WholeBundle",
+                "Online-PerRef-AlgoOnly",
+                "Online-PerRef-FullSystem",
+                "Combined-Online+CacheDiT",
+                "TeaCache-Safe",
+                "TeaCache-Conservative",
+                "CacheDiT-Safe",
+                "ToCa-Safe",
+                "RegionE-Safe",
+            )
             for c in r5_targets:
                 imgs, hashes, _, _ = resize_case_images(c, resolution=512)
                 k_refs = len(imgs)
                 prompts = synthesize_r5_prompts(c)[:n_rounds]
                 nat_sched = build_qwen_schedule("Native", k_refs)
-                nat_imgs, nat_times = [], []
+                wb_sched = build_qwen_schedule("Cross-SameStep-Late50", k_refs)
+                nat_imgs, nat_times, nat_ct, nat_ci = [], [], [], []
                 for r_i, pr in enumerate(prompts):
                     im_n, _, st_n = rt.generate(
                         imgs, pr, image_hashes=hashes, schedule=nat_sched, seed=r_i, uninstrumented=True
@@ -1611,78 +1914,134 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
                     assert im_n is not None
                     nat_imgs.append(im_n)
                     nat_times.append(float(st_n["timings"]["total_request_s"]))
+                    nat_ct.append(clip_m.text_image_sim(im_n, pr) if clip_m.available else None)
+                    nat_ci.append(clip_m.per_ref_subject_sims(im_n, imgs) if clip_m.available else None)
                     clean_cuda(dev)
 
+                _, bank_bf, st_bf0 = rt.generate(
+                    imgs, prompts[0], image_hashes=hashes, schedule=nat_sched,
+                    capture_cross_calls=QWEN_LATE50_CALLS, capture_dtype="bf16", packed_int8=False,
+                    use_c1_cache=False, use_c2_vit_cache=False, seed=0,
+                    capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
+                )
                 fe_r = QwenZeroDriftFrontendCache()
                 _, bank_r, st_r0 = rt.generate(
-                    imgs,
-                    prompts[0],
-                    image_hashes=hashes,
-                    schedule=nat_sched,
-                    capture_cross_calls=QWEN_LATE50_CALLS,
-                    capture_dtype="int8",
-                    packed_int8=True,
-                    frontend_cache=fe_r,
-                    use_c1_cache=True,
-                    use_c2_vit_cache=True,
-                    populate_frontend_cache=True,
-                    seed=0,
-                    capture_sketch_step=QWEN_PROBE_STEP,
-                    capture_sketch_layers=QWEN_PROBE_LAYERS,
+                    imgs, prompts[0], image_hashes=hashes, schedule=nat_sched,
+                    capture_cross_calls=QWEN_LATE50_CALLS, capture_dtype="int8", packed_int8=True,
+                    frontend_cache=fe_r, use_c1_cache=True, use_c2_vit_cache=True, populate_frontend_cache=True,
+                    seed=0, capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
                 )
-                sk_r = st_r0["sketch_bank"]
-                assert bank_r is not None and sk_r is not None
-                r0_t = float(st_r0["timings"]["total_request_s"])
+                sk_bf, sk_r = st_bf0["sketch_bank"], st_r0["sketch_bank"]
+                assert bank_bf is not None and sk_bf is not None and bank_r is not None and sk_r is not None
+                r0_bf_t = float(st_bf0["timings"]["total_request_s"])
+                r0_i8_t = float(st_r0["timings"]["total_request_s"])
                 cum_nat = float(sum(nat_times))
 
-                for arm in ("Native", "TeaCache-Conservative", "Combined-Online+CacheDiT"):
+                for arm in r5_arms:
                     if arm == "Native":
                         r5_rows.append(
-                            {
-                                "model": "qwen-2509", "case_id": c["id"], "k_refs": k_refs, "rounds": n_rounds,
-                                "arm": arm, "cum_total_s": round(cum_nat, 3), "amortized_speedup": 1.0,
-                                "break_even_round": None, "mean_lpips": 0.0, "worst_lpips": 0.0, "fallback_rate": 0.0,
-                            }
+                            _build_r5_row(
+                                model="qwen-2509", case_id=c["id"], k_refs=k_refs, n_rounds=n_rounds, arm=arm,
+                                cum_nat=cum_nat, arm_times=nat_times, nat_times=nat_times,
+                                psnrs=[999.0] * n_rounds, mses=[0.0] * n_rounds, exacts=[True] * n_rounds,
+                                lps=[0.0] * n_rounds, dcts=[0.0] * n_rounds, dcis=[0.0] * n_rounds,
+                                mac_spds=[1.0] * n_rounds, fb_cnt=0, eval_rounds=n_rounds,
+                            )
                         )
                         continue
-                    arm_times, lps, fb_cnt = [], [], 0
+                    arm_times, mac_spds, psnrs, mses, exacts, lps, dcts, dcis = [], [], [], [], [], [], [], []
+                    fb_cnt = 0
                     start_r = 0
-                    if arm == "Combined-Online+CacheDiT":
-                        arm_times.append(r0_t)
+                    if arm in ("Online-PerRef-AlgoOnly", "Cross-WholeBundle"):
+                        arm_times.append(r0_bf_t)
+                        mac_spds.append(1.0)
+                        start_r = 1
+                    elif arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+                        arm_times.append(r0_i8_t)
+                        mac_spds.append(1.0)
                         start_r = 1
                     for r_i in range(start_r, n_rounds):
                         pr = prompts[r_i]
-                        if arm == "TeaCache-Conservative":
+                        if arm == "Strong-Within-PerRef":
+                            w_sk0 = GpuSketchBank(
+                                probe_step=0, probe_layers=within_cfg.probe_layers, pool_stride=within_cfg.pool_stride, n_refs=k_refs
+                            )
+                            im_x, _, st_x = rt.generate(
+                                imgs, pr, image_hashes=hashes, schedule=nat_sched, supply_mode="native",
+                                capture_sketch_step=0, capture_sketch_layers=within_cfg.probe_layers,
+                                use_c1_cache=False, use_c2_vit_cache=False,
+                                online_observer=make_gpu_observer(within_cfg, [w_sk0], k_refs, dev), seed=r_i,
+                            )
+                            w_sk0.clear()
+                        elif arm == "Cross-WholeBundle":
+                            im_x, _, st_x = rt.generate(
+                                imgs, pr, image_hashes=hashes, schedule=wb_sched, supply_mode="resident",
+                                cross_bank=bank_bf, use_c1_cache=False, use_c2_vit_cache=False, seed=r_i,
+                            )
+                        elif arm == "Online-PerRef-AlgoOnly":
+                            im_x, _, st_x = rt.generate(
+                                imgs, pr, image_hashes=hashes, schedule=nat_sched, supply_mode="resident",
+                                cross_bank=bank_bf, use_c1_cache=False, use_c2_vit_cache=False,
+                                online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=r_i,
+                            )
+                        elif arm == "Online-PerRef-FullSystem":
+                            im_x, _, st_x = rt.generate(
+                                imgs, pr, image_hashes=hashes, schedule=nat_sched, supply_mode="async_h2d_int8",
+                                cross_bank=bank_r, packed_int8=True, frontend_cache=fe_r, use_c1_cache=True, use_c2_vit_cache=True,
+                                online_observer=make_gpu_observer(cross_cfg, [sk_r], k_refs, dev), seed=r_i,
+                            )
+                        elif arm == "Combined-Online+CacheDiT":
+                            im_x, st_x = run_qwen_online_plus_cachedit(
+                                rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i,
+                                cross_bank=bank_r, sketch_banks=[sk_r], cross_cfg=cross_cfg, dbcache_cfg=dc_combined,
+                                frontend_cache=fe_r, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True,
+                            )
+                        elif arm == "TeaCache-Safe":
+                            im_x, st_x = run_qwen_teacache(
+                                rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i,
+                                rel_l1_thresh=tc_safe, coefficients=tc_coeffs,
+                            )
+                        elif arm == "TeaCache-Conservative":
                             im_x, st_x = run_qwen_teacache(
                                 rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i,
                                 rel_l1_thresh=tc_cons_thr, coefficients=tc_coeffs,
                             )
+                        elif arm == "CacheDiT-Safe":
+                            im_x, st_x = run_qwen_cachedit(rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i, cfg_spec=dc_safe)
+                        elif arm == "ToCa-Safe":
+                            im_x, st_x = run_qwen_toca(rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i, cfg_spec=toca_safe)
                         else:
-                            im_x, st_x = run_qwen_online_plus_cachedit(
-                                rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i,
-                                cross_bank=bank_r, sketch_banks=[sk_r], cross_cfg=cross_cfg, dbcache_cfg=dc_safe,
-                                frontend_cache=fe_r, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True,
-                            )
+                            im_x, st_x = run_qwen_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=pr, seed=r_i, cfg_spec=reg_safe)
                         assert im_x is not None
                         arm_times.append(float(st_x["timings"]["total_request_s"]))
+                        mac_spds.append(float(st_x.get("theoretical_macs_speedup", 1.0)))
                         dec = st_x.get("online_decision") or {}
                         if dec.get("fallback_mode") in ("late25", "full_fresh"):
                             fb_cnt += 1
-                        qm = compute_image_metrics(nat_imgs[r_i], im_x, lpips_metric=lpips_m)
+                        qm = compute_full_quality_metrics(
+                            nat_imgs[r_i], im_x, prompt=pr, ref_images=imgs, lpips_metric=lpips_m, clip_metric=clip_m,
+                            cached_native_clip_t=nat_ct[r_i], cached_native_ref_sims=nat_ci[r_i],
+                        )
+                        psnrs.append(round(float(qm["psnr"]), 3))
+                        mses.append(float(qm["mse"]))
+                        exacts.append(bool(qm["exact_rgb_match"]))
                         if qm["lpips"] is not None:
                             lps.append(float(qm["lpips"]))
+                        if qm["delta_clip_t"] is not None:
+                            dcts.append(float(qm["delta_clip_t"]))
+                        if qm["delta_mean_ref_clip_i"] is not None:
+                            dcis.append(float(qm["delta_mean_ref_clip_i"]))
                         clean_cuda(dev)
-                    cum_a = float(sum(arm_times))
                     r5_rows.append(
-                        {
-                            "model": "qwen-2509", "case_id": c["id"], "k_refs": k_refs, "rounds": n_rounds,
-                            "arm": arm, "cum_total_s": round(cum_a, 3), "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
-                            "break_even_round": _compute_break_even(arm_times, nat_times),
-                            "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
-                            "worst_lpips": round(float(max(lps)), 4) if lps else None,
-                            "fallback_rate": round(fb_cnt / max(1, n_rounds - start_r), 3),
-                        }
+                        _build_r5_row(
+                            model="qwen-2509", case_id=c["id"], k_refs=k_refs, n_rounds=n_rounds, arm=arm,
+                            cum_nat=cum_nat, arm_times=arm_times, nat_times=nat_times,
+                            psnrs=psnrs, mses=mses, exacts=exacts, lps=lps, dcts=dcts, dcis=dcis,
+                            mac_spds=mac_spds, fb_cnt=fb_cnt, eval_rounds=(n_rounds - start_r),
+                        )
                     )
+                bank_bf.clear()
+                sk_bf.clear()
                 bank_r.clear()
                 sk_r.clear()
                 clean_cuda(dev)
@@ -1699,6 +2058,7 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
         "wall_seconds": round(wall_s, 2),
         "cal_source": cal_src,
         "teacache_conservative_thresh": tc_cons_thr,
+        "combined_cachedit_cfg": dc_combined.to_dict(),
         "case_slice": [s0, s1],
         "rows": rows,
         "final36": summary,
@@ -1799,12 +2159,7 @@ def _run_h6_flux2_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
                     supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
                     online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev),
                 )
-                cb_r = run_flux2_online_plus_cachedit(
-                    pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w, seed=ev_seed,
-                    cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_safe,
-                    c1_cache=c1, use_c1_cache=True, packed_int8=True,
-                )
-                for lbl, res_d in (("Native", nat_r), ("Online-PerRef-FullSystem", on_r), ("Combined-Online+CacheDiT", cb_r)):
+                for lbl, res_d in (("Native", nat_r), ("Online-PerRef-FullSystem", on_r)):
                     _record_eval_row(
                         rows=rows, eval_id=eid, case=c, imgs=imgs, prompt=pr, ev_seed=ev_seed, arm_lbl=lbl,
                         nat_im=nat_im, nat_tot=nat_tot, nat_den=nat_den, nat_ct=nat_ct, nat_ci=nat_ci,
@@ -1819,17 +2174,40 @@ def _run_h6_flux2_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
     with GpuLease(gpu_idx, out_dir) as lease:
         dev = torch.device(lease.torch_device)
         pipe_f, load_info = load_flux2_pipeline(str(model_path), device=lease.torch_device)
+        n_f_layers = len(pipe_f.transformer.transformer_blocks) + len(pipe_f.transformer.single_transformer_blocks)
+        cal_obj = _ensure_full_baseline_cal(cal_obj, "flux2", n_f_layers)
+        within_cfg = (
+            OnlineSelectorConfig.from_dict(cal_obj["strong_within"])
+            if "strong_within" in cal_obj
+            else default_selector_config("flux2", mode="within")
+        )
+        tc_coeffs = tuple(float(x) for x in cal_obj["teacache"].get("coefficients", LINEAR_TEACACHE_COEFFS))
+        tc_safe = float(cal_obj["teacache"]["safe_thresh"])
+        toca_b = cal_obj["toca"]["base"]
+        toca_safe = ToCaConfig(num_steps=4, num_layers=int(toca_b["num_layers"]), fresh_ratio=float(cal_obj["toca"]["safe_fresh_ratio"]), fresh_threshold=int(toca_b["fresh_threshold"]))
+        reg_pth = float(cal_obj["regione"]["partition_threshold"])
         warmup_flux2_pipeline(pipe_f, val_cases[0], resolution=512)
 
         v12_rows, v12_sum = _run_split(pipe_f, v_cases, "Val12", dev)
         f36_rows, f36_sum = _run_split(pipe_f, f_cases, "Final36", dev)
 
         r5_rows: list[dict[str, Any]] = []
+        r5_arms = (
+            "Native",
+            "Strong-Within-PerRef",
+            "Cross-WholeBundle",
+            "Online-PerRef-AlgoOnly",
+            "Online-PerRef-FullSystem",
+            "TeaCache-Safe",
+            "CacheDiT-Safe",
+            "ToCa-Safe",
+            "RegionE-4Step-NoAVD",
+        )
         for c in r5_targets:
             imgs, hashes, h, w = resize_case_images(c, resolution=512)
             k_refs = len(imgs)
             prompts = synthesize_r5_prompts(c)[:n_rounds]
-            nat_imgs, nat_times = [], []
+            nat_imgs, nat_times, nat_ct, nat_ci = [], [], [], []
             for r_i, pr in enumerate(prompts):
                 nr = run_flux2_request(
                     pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
@@ -1837,8 +2215,16 @@ def _run_h6_flux2_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
                 )
                 nat_imgs.append(nr["image"])
                 nat_times.append(float(nr["timings"]["total_request_s"]))
+                nat_ct.append(clip_m.text_image_sim(nr["image"], pr) if clip_m.available else None)
+                nat_ci.append(clip_m.per_ref_subject_sims(nr["image"], imgs) if clip_m.available else None)
                 clean_cuda(dev)
 
+            cap_bf = run_flux2_request(
+                pipe_f, images=imgs, image_hashes=hashes, prompt=prompts[0], height=h, width=w,
+                num_inference_steps=4, seed=0, use_c1_cache=False,
+                capture_steps=FLUX2_REUSE_STEPS, capture_dtype="bf16", packed_int8=False,
+                capture_sketch_step=FLUX2_PROBE_STEP, capture_sketch_layers=FLUX2_PROBE_LAYERS,
+            )
             c1 = Flux2C1Cache()
             cap0 = run_flux2_request(
                 pipe_f, images=imgs, image_hashes=hashes, prompt=prompts[0], height=h, width=w,
@@ -1846,57 +2232,106 @@ def _run_h6_flux2_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
                 capture_steps=FLUX2_REUSE_STEPS, capture_dtype="int8", packed_int8=True,
                 capture_sketch_step=FLUX2_PROBE_STEP, capture_sketch_layers=FLUX2_PROBE_LAYERS,
             )
+            bank_bf, sk_bf = cap_bf["capture_bank"], cap_bf["sketch_bank"]
             bank0, sk0 = cap0["capture_bank"], cap0["sketch_bank"]
+            r0_bf_t = float(cap_bf["timings"]["total_request_s"])
             r0_t = float(cap0["timings"]["total_request_s"])
-            assert bank0 is not None and sk0 is not None
+            assert bank_bf is not None and sk_bf is not None and bank0 is not None and sk0 is not None
+            wb_plans = build_selective_flux2_plans(hashes, tuple(range(k_refs)), reuse_steps=FLUX2_REUSE_STEPS, mode="cross")
             cum_nat = float(sum(nat_times))
 
-            for arm in ("Native", "Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+            for arm in r5_arms:
                 if arm == "Native":
                     r5_rows.append(
-                        {
-                            "model": "flux2-klein-4b", "case_id": c["id"], "k_refs": k_refs, "rounds": n_rounds,
-                            "arm": arm, "cum_total_s": round(cum_nat, 3), "amortized_speedup": 1.0,
-                            "break_even_round": None, "mean_lpips": 0.0, "worst_lpips": 0.0, "fallback_rate": 0.0,
-                        }
+                        _build_r5_row(
+                            model="flux2-klein-4b", case_id=c["id"], k_refs=k_refs, n_rounds=n_rounds, arm=arm,
+                            cum_nat=cum_nat, arm_times=nat_times, nat_times=nat_times,
+                            psnrs=[999.0] * n_rounds, mses=[0.0] * n_rounds, exacts=[True] * n_rounds,
+                            lps=[0.0] * n_rounds, dcts=[0.0] * n_rounds, dcis=[0.0] * n_rounds,
+                            mac_spds=[1.0] * n_rounds, fb_cnt=0, eval_rounds=n_rounds,
+                        )
                     )
                     continue
-                arm_times = [r0_t]
-                lps, fb_cnt = [], 0
-                for r_i in range(1, n_rounds):
+                arm_times, mac_spds, psnrs, mses, exacts, lps, dcts, dcis = [], [], [], [], [], [], [], []
+                fb_cnt = 0
+                start_r = 0
+                if arm in ("Online-PerRef-AlgoOnly", "Cross-WholeBundle"):
+                    arm_times.append(r0_bf_t)
+                    mac_spds.append(1.0)
+                    start_r = 1
+                elif arm == "Online-PerRef-FullSystem":
+                    arm_times.append(r0_t)
+                    mac_spds.append(1.0)
+                    start_r = 1
+                for r_i in range(start_r, n_rounds):
                     pr = prompts[r_i]
-                    if arm == "Online-PerRef-FullSystem":
+                    if arm == "Strong-Within-PerRef":
+                        w_sk0 = GpuSketchBank(probe_step=0, probe_layers=within_cfg.probe_layers, pool_stride=within_cfg.pool_stride, n_refs=k_refs)
+                        rr = run_flux2_request(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            num_inference_steps=4, seed=r_i, use_c1_cache=False, supply_mode="native",
+                            capture_sketch_step=0, capture_sketch_layers=within_cfg.probe_layers,
+                            capture_within_step=within_cfg.within_anchor_step,
+                            online_observer=make_gpu_observer(within_cfg, [w_sk0], k_refs, dev),
+                        )
+                        w_sk0.clear()
+                    elif arm == "Cross-WholeBundle":
+                        rr = run_flux2_request(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            num_inference_steps=4, seed=r_i, use_c1_cache=False,
+                            plans=wb_plans, supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
+                        )
+                    elif arm == "Online-PerRef-AlgoOnly":
+                        rr = run_flux2_request(
+                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
+                            num_inference_steps=4, seed=r_i, use_c1_cache=False,
+                            supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
+                            online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev),
+                        )
+                    elif arm == "Online-PerRef-FullSystem":
                         rr = run_flux2_request(
                             pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
                             num_inference_steps=4, seed=r_i, use_c1_cache=True, c1_cache=c1,
                             supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
                             online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev),
                         )
+                    elif arm == "TeaCache-Safe":
+                        rr = run_flux2_teacache(pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w, seed=r_i, rel_l1_thresh=tc_safe, coefficients=tc_coeffs)
+                    elif arm == "CacheDiT-Safe":
+                        rr = run_flux2_cachedit(pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w, seed=r_i, cfg_spec=dc_safe)
+                    elif arm == "ToCa-Safe":
+                        rr = run_flux2_toca(pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w, seed=r_i, cfg_spec=toca_safe)
                     else:
-                        rr = run_flux2_online_plus_cachedit(
-                            pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w,
-                            seed=r_i, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_safe,
-                            c1_cache=c1, use_c1_cache=True, packed_int8=True,
-                        )
+                        rr = run_flux2_naive_regione(pipe_f, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w, seed=r_i, partition_threshold=reg_pth, erosion_dilation=True)
                     arm_times.append(float(rr["timings"]["total_request_s"]))
+                    mac_spds.append(float(rr.get("theoretical_macs_speedup", 1.0)))
                     dec = rr.get("online_decision") or {}
                     if dec.get("fallback_mode") in ("late25", "full_fresh"):
                         fb_cnt += 1
-                    qm = compute_image_metrics(nat_imgs[r_i], rr["image"], lpips_metric=lpips_m)
+                    qm = compute_full_quality_metrics(
+                        nat_imgs[r_i], rr["image"], prompt=pr, ref_images=imgs, lpips_metric=lpips_m, clip_metric=clip_m,
+                        cached_native_clip_t=nat_ct[r_i], cached_native_ref_sims=nat_ci[r_i],
+                    )
+                    psnrs.append(round(float(qm["psnr"]), 3))
+                    mses.append(float(qm["mse"]))
+                    exacts.append(bool(qm["exact_rgb_match"]))
                     if qm["lpips"] is not None:
                         lps.append(float(qm["lpips"]))
+                    if qm["delta_clip_t"] is not None:
+                        dcts.append(float(qm["delta_clip_t"]))
+                    if qm["delta_mean_ref_clip_i"] is not None:
+                        dcis.append(float(qm["delta_mean_ref_clip_i"]))
                     clean_cuda(dev)
-                cum_a = float(sum(arm_times))
                 r5_rows.append(
-                    {
-                        "model": "flux2-klein-4b", "case_id": c["id"], "k_refs": k_refs, "rounds": n_rounds,
-                        "arm": arm, "cum_total_s": round(cum_a, 3), "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
-                        "break_even_round": _compute_break_even(arm_times, nat_times),
-                        "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
-                        "worst_lpips": round(float(max(lps)), 4) if lps else None,
-                        "fallback_rate": round(fb_cnt / max(1, n_rounds - 1), 3),
-                    }
+                    _build_r5_row(
+                        model="flux2-klein-4b", case_id=c["id"], k_refs=k_refs, n_rounds=n_rounds, arm=arm,
+                        cum_nat=cum_nat, arm_times=arm_times, nat_times=nat_times,
+                        psnrs=psnrs, mses=mses, exacts=exacts, lps=lps, dcts=dcts, dcis=dcis,
+                        mac_spds=mac_spds, fb_cnt=fb_cnt, eval_rounds=(n_rounds - start_r),
+                    )
                 )
+            bank_bf.clear()
+            sk_bf.clear()
             bank0.clear()
             sk0.clear()
             clean_cuda(dev)
@@ -1975,13 +2410,24 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
 
             w_c = wf["cases"][0]
             warmup_flux2_pipeline(pipe_f, {"images": [{"image": r["variants"]["512"]["image"], "rgb_sha": r["variants"]["512"]["rgb_sha"]} for r in w_c["images"]], "p1_prompt": w_c["prompts"]["P1"]}, resolution=512)
+            n_repeats = 1 if mode == "smoke" else 3
 
             for res in resolutions:
+                if res != 512:
+                    warmup_flux2_pipeline(pipe_f, {"images": [{"image": r["variants"][str(res)]["image"], "rgb_sha": r["variants"][str(res)]["rgb_sha"]} for r in w_c["images"]], "p1_prompt": w_c["prompts"]["P1"]}, resolution=res)
                 for c in target_cases:
                     imgs = [r["variants"][str(res)]["image"] for r in c["images"]]
                     hashes = [r["variants"][str(res)]["rgb_sha"] for r in c["images"]]
                     k_refs = len(imgs)
-                    p_r0, p_r1 = str(c["prompts"]["P1"]), str(c["prompts"]["P2_local"])
+                    p_r0 = str(c["prompts"]["P1"]).strip()
+                    p_r1 = f"{p_r0} {str(c['prompts']['P2_local']).strip()}"
+                    cap_bf = run_flux2_request(
+                        pipe_f, images=imgs, image_hashes=hashes, prompt=p_r0, height=res, width=res,
+                        num_inference_steps=4, seed=0, use_c1_cache=False,
+                        capture_steps=FLUX2_REUSE_STEPS, capture_dtype="bf16", packed_int8=False,
+                        capture_sketch_step=FLUX2_PROBE_STEP, capture_sketch_layers=FLUX2_PROBE_LAYERS,
+                    )
+                    bank_bf, sk_bf = cap_bf["capture_bank"], cap_bf["sketch_bank"]
                     c1 = Flux2C1Cache()
                     cap = run_flux2_request(
                         pipe_f, images=imgs, image_hashes=hashes, prompt=p_r0, height=res, width=res,
@@ -1990,36 +2436,74 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         capture_sketch_step=FLUX2_PROBE_STEP, capture_sketch_layers=FLUX2_PROBE_LAYERS,
                     )
                     bank0, sk0 = cap["capture_bank"], cap["sketch_bank"]
-                    assert bank0 is not None and sk0 is not None
+                    assert bank_bf is not None and sk_bf is not None and bank0 is not None and sk0 is not None
 
-                    nat_r = run_flux2_request(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, num_inference_steps=4, seed=1, use_c1_cache=False, uninstrumented=True)
-                    nat_im, nat_tot, nat_den = nat_r["image"], float(nat_r["timings"]["total_request_s"]), float(nat_r["timings"]["denoise_s"])
+                    def _run_f_arm(lbl: str) -> dict[str, Any]:
+                        if lbl == "Native":
+                            return run_flux2_request(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, num_inference_steps=4, seed=1, use_c1_cache=False, uninstrumented=True)
+                        if lbl == "TeaCache-Safe":
+                            return run_flux2_teacache(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, rel_l1_thresh=tc_safe, coefficients=tc_coeffs)
+                        if lbl == "CacheDiT-Safe":
+                            return run_flux2_cachedit(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, cfg_spec=dc_safe)
+                        if lbl == "ToCa-Safe":
+                            return run_flux2_toca(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, cfg_spec=toca_safe)
+                        if lbl == "RegionE-4Step-NoAVD":
+                            return run_flux2_naive_regione(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, partition_threshold=reg_pth, erosion_dilation=True)
+                        if lbl == "Online-PerRef-AlgoOnly":
+                            return run_flux2_request(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, num_inference_steps=4, seed=1, use_c1_cache=False, supply_mode="resident", cross_bank=bank_bf, packed_int8=False, online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev))
+                        return run_flux2_request(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, num_inference_steps=4, seed=1, use_c1_cache=True, c1_cache=c1, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True, online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev))
+
+                    nat_tots: list[float] = []
+                    nat_dens: list[float] = []
+                    nat_r: dict[str, Any] | None = None
+                    for rep in range(n_repeats):
+                        r_tmp = _run_f_arm("Native")
+                        if rep == 0:
+                            nat_r = r_tmp
+                        nat_tots.append(float(r_tmp["timings"]["total_request_s"]))
+                        nat_dens.append(float(r_tmp["timings"]["denoise_s"]))
+                    assert nat_r is not None
+                    nat_im = nat_r["image"]
+                    nat_tot = float(statistics.median(nat_tots))
+                    nat_den = float(statistics.median(nat_dens))
                     nat_ct = clip_m.text_image_sim(nat_im, p_r1) if clip_m.available else None
                     nat_ci = clip_m.per_ref_subject_sims(nat_im, imgs) if clip_m.available else None
+                    clean_cuda(dev)
 
-                    arm_runs = [
-                        ("Native", nat_r),
-                        ("TeaCache-Safe", run_flux2_teacache(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, rel_l1_thresh=tc_safe, coefficients=tc_coeffs)),
-                        ("CacheDiT-Safe", run_flux2_cachedit(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, cfg_spec=dc_safe)),
-                        ("ToCa-Safe", run_flux2_toca(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, cfg_spec=toca_safe)),
-                        ("RegionE-4Step-NoAVD", run_flux2_naive_regione(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, partition_threshold=reg_pth, erosion_dilation=True)),
-                        ("Online-PerRef-FullSystem", run_flux2_request(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, num_inference_steps=4, seed=1, use_c1_cache=True, c1_cache=c1, supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True, online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev))),
-                        ("Combined-Online+CacheDiT", run_flux2_online_plus_cachedit(pipe_f, images=imgs, image_hashes=hashes, prompt=p_r1, height=res, width=res, seed=1, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_safe, c1_cache=c1, use_c1_cache=True, packed_int8=True)),
-                    ]
-                    for arm_lbl, rd in arm_runs:
+                    for arm_lbl in ("Native", "TeaCache-Safe", "CacheDiT-Safe", "ToCa-Safe", "RegionE-4Step-NoAVD", "Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem"):
+                        if arm_lbl == "Native":
+                            rd = nat_r
+                            ts, ds = nat_tot, nat_den
+                        else:
+                            t_list, d_list = [], []
+                            rd = None
+                            for rep in range(n_repeats):
+                                r_tmp = _run_f_arm(arm_lbl)
+                                if rep == 0:
+                                    rd = r_tmp
+                                t_list.append(float(r_tmp["timings"]["total_request_s"]))
+                                d_list.append(float(r_tmp["timings"]["denoise_s"]))
+                            assert rd is not None
+                            ts, ds = float(statistics.median(t_list)), float(statistics.median(d_list))
                         qm = compute_full_quality_metrics(nat_im, rd["image"], prompt=p_r1, ref_images=imgs, lpips_metric=lpips_m, clip_metric=clip_m, cached_native_clip_t=nat_ct, cached_native_ref_sims=nat_ci)
                         dec = rd.get("online_decision") or {}
-                        ts, ds = float(rd["timings"]["total_request_s"]), float(rd["timings"]["denoise_s"])
                         rows.append({
                             "model": "flux2-klein-4b", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
+                            "prompt_r0": p_r0, "prompt_r1": p_r1,
                             "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                             "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
-                            "delta_clip_t": qm["delta_clip_t"], "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
+                            "delta_clip_t": qm["delta_clip_t"], "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
+                            "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
                             "denoise_speedup": round(nat_den / max(1e-6, ds), 4), "e2e_speedup": round(nat_tot / max(1e-6, ts), 4),
                             "mac_speedup": round(float(rd["theoretical_macs_speedup"]), 4),
                             "h2d_mib": round(float(rd.get("h2d_bytes", 0)) / (1024.0**2), 2), "peak_vram_mib": round(float(rd.get("peak_vram_mib", 0.0)), 1),
+                            "bank_bf16_mib": round(float(bank_bf.nbytes) / (1024.0**2), 2),
+                            "bank_int8_mib": round(float(bank0.nbytes) / (1024.0**2), 2),
                         })
+                        clean_cuda(dev)
+                    bank_bf.clear()
+                    sk_bf.clear()
                     bank0.clear()
                     sk0.clear()
                     clean_cuda(dev)
@@ -2028,6 +2512,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
             n_q_layers = len(pipe_q.transformer.transformer_blocks)
             cal, cal_src = _load_frozen_cal("qwen", cfg, out_dir)
             cal = _ensure_full_baseline_cal(cal, "qwen", n_q_layers)
+            _, dc_combined, _ = load_qwen_ortho_cal(cfg, out_dir, cal)
             cross_cfg = OnlineSelectorConfig.from_dict(cal["online_cross"])
             tc_coeffs = tuple(float(x) for x in cal["teacache"].get("coefficients", LINEAR_TEACACHE_COEFFS))
             tc_safe = float(cal["teacache"]["safe_thresh"])
@@ -2045,12 +2530,26 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
 
             for res in resolutions:
                 rt = PerRefQwenSCARuntime(pipe_q, height=res, width=res, cfg=4.0)
+                if res != 512:
+                    w0 = target_cases[0]
+                    w_imgs = [r["variants"][str(res)]["image"] for r in w0["images"]]
+                    w_hashes = [r["variants"][str(res)]["rgb_sha"] for r in w0["images"]]
+                    rt.generate(w_imgs, str(w0["prompts"]["P1"]), image_hashes=w_hashes, schedule=build_qwen_schedule("Native", len(w_imgs)), seed=0, uninstrumented=True)
+                    clean_cuda(dev)
                 for c in target_cases:
                     imgs = [r["variants"][str(res)]["image"] for r in c["images"]]
                     hashes = [r["variants"][str(res)]["rgb_sha"] for r in c["images"]]
                     k_refs = len(imgs)
-                    p_r0, p_r1 = str(c["prompts"]["P1"]), str(c["prompts"]["P2_local"])
+                    p_r0 = str(c["prompts"]["P1"]).strip()
+                    p_r1 = f"{p_r0} {str(c['prompts']['P2_local']).strip()}"
                     nat_sched = build_qwen_schedule("Native", k_refs)
+                    _, bank_bf, st_bf = rt.generate(
+                        imgs, p_r0, image_hashes=hashes, schedule=nat_sched,
+                        capture_cross_calls=QWEN_LATE50_CALLS, capture_dtype="bf16", packed_int8=False,
+                        use_c1_cache=False, use_c2_vit_cache=False, seed=0,
+                        capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
+                    )
+                    sk_bf = st_bf["sketch_bank"]
                     fe = QwenZeroDriftFrontendCache()
                     _, bank0, st_cap = rt.generate(
                         imgs, p_r0, image_hashes=hashes, schedule=nat_sched,
@@ -2059,13 +2558,19 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         seed=0, capture_sketch_step=QWEN_PROBE_STEP, capture_sketch_layers=QWEN_PROBE_LAYERS,
                     )
                     sk0 = st_cap["sketch_bank"]
-                    assert bank0 is not None and sk0 is not None
+                    assert bank_bf is not None and sk_bf is not None and bank0 is not None and sk0 is not None
                     nat_im, _, nat_st = rt.generate(imgs, p_r1, image_hashes=hashes, schedule=nat_sched, seed=1, uninstrumented=True)
                     assert nat_im is not None
                     nat_tot, nat_den = float(nat_st["timings"]["total_request_s"]), float(nat_st["timings"]["denoise_s"])
                     nat_ct = clip_m.text_image_sim(nat_im, p_r1) if clip_m.available else None
                     nat_ci = clip_m.per_ref_subject_sims(nat_im, imgs) if clip_m.available else None
 
+                    al_im, _, al_st = rt.generate(
+                        imgs, p_r1, image_hashes=hashes, schedule=nat_sched,
+                        supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
+                        use_c1_cache=False, use_c2_vit_cache=False,
+                        online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=1,
+                    )
                     on_im, _, on_st = rt.generate(
                         imgs, p_r1, image_hashes=hashes, schedule=nat_sched,
                         supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
@@ -2078,8 +2583,9 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         ("CacheDiT-Safe", *run_qwen_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=dc_safe)),
                         ("ToCa-Safe", *run_qwen_toca(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=toca_safe)),
                         ("RegionE-Safe", *run_qwen_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=reg_safe)),
+                        ("Online-PerRef-AlgoOnly", al_im, al_st),
                         ("Online-PerRef-FullSystem", on_im, on_st),
-                        ("Combined-Online+CacheDiT", *run_qwen_online_plus_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_safe, frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True)),
+                        ("Combined-Online+CacheDiT", *run_qwen_online_plus_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_combined, frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True)),
                     ]
                     for arm_lbl, im_r, st_r in arm_runs:
                         assert im_r is not None
@@ -2088,14 +2594,20 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         ts, ds = float(st_r["timings"]["total_request_s"]), float(st_r["timings"]["denoise_s"])
                         rows.append({
                             "model": "qwen-2509", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
+                            "prompt_r0": p_r0, "prompt_r1": p_r1,
                             "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                             "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
-                            "delta_clip_t": qm["delta_clip_t"], "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
+                            "delta_clip_t": qm["delta_clip_t"], "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
+                            "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
                             "denoise_speedup": round(nat_den / max(1e-6, ds), 4), "e2e_speedup": round(nat_tot / max(1e-6, ts), 4),
                             "mac_speedup": round(float(st_r["theoretical_macs_speedup"]), 4),
                             "h2d_mib": round(float(st_r.get("h2d_bytes", 0)) / (1024.0**2), 2), "peak_vram_mib": round(float(st_r.get("peak_vram_mib", 0.0)), 1),
+                            "bank_bf16_mib": round(float(bank_bf.nbytes) / (1024.0**2), 2),
+                            "bank_int8_mib": round(float(bank0.nbytes) / (1024.0**2), 2),
                         })
+                    bank_bf.clear()
+                    sk_bf.clear()
                     bank0.clear()
                     sk0.clear()
                     clean_cuda(dev)
@@ -2120,12 +2632,26 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
 
             for res in resolutions:
                 rt = PerRefOmniGen2SCARuntime(bundle, height=res, width=res)
+                if res != 512:
+                    w0 = target_cases[0]
+                    w_imgs = [r["variants"][str(res)]["image"] for r in w0["images"]]
+                    w_hashes = [r["variants"][str(res)]["rgb_sha"] for r in w0["images"]]
+                    rt.generate(w_imgs, str(w0["prompts"]["P1"]), image_hashes=w_hashes, schedule=build_omnigen2_schedule("Native", len(w_imgs), steps=n_steps), num_inference_steps=n_steps, seed=0, uninstrumented=True)
+                    clean_cuda(dev)
                 for c in target_cases:
                     imgs = [r["variants"][str(res)]["image"] for r in c["images"]]
                     hashes = [r["variants"][str(res)]["rgb_sha"] for r in c["images"]]
                     k_refs = len(imgs)
-                    p_r0, p_r1 = str(c["prompts"]["P1"]), str(c["prompts"]["P2_local"])
+                    p_r0 = str(c["prompts"]["P1"]).strip()
+                    p_r1 = f"{p_r0} {str(c['prompts']['P2_local']).strip()}"
                     nat_sched = build_omnigen2_schedule("Native", k_refs, steps=n_steps)
+                    _, bank_bf, st_bf = rt.generate(
+                        imgs, p_r0, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                        capture_cross_calls=lay["late50_calls"], capture_dtype="bf16", packed_int8=False,
+                        use_c1_cache=False, use_c2_vit_cache=False, seed=0,
+                        capture_sketch_step=lay["probe_step"], capture_sketch_layers=lay["probe_layers"],
+                    )
+                    sk_bf = st_bf["sketch_bank"]
                     fe = OmniGen2ZeroDriftFrontendCache()
                     _, bank0, st_cap = rt.generate(
                         imgs, p_r0, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
@@ -2134,13 +2660,19 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         seed=0, capture_sketch_step=lay["probe_step"], capture_sketch_layers=lay["probe_layers"],
                     )
                     sk0 = st_cap["sketch_bank"]
-                    assert bank0 is not None and sk0 is not None
+                    assert bank_bf is not None and sk_bf is not None and bank0 is not None and sk0 is not None
                     nat_im, _, nat_st = rt.generate(imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps, seed=1, uninstrumented=True)
                     assert nat_im is not None
                     nat_tot, nat_den = float(nat_st["timings"]["total_request_s"]), float(nat_st["timings"]["denoise_s"])
                     nat_ct = clip_m.text_image_sim(nat_im, p_r1) if clip_m.available else None
                     nat_ci = clip_m.per_ref_subject_sims(nat_im, imgs) if clip_m.available else None
 
+                    al_im, _, al_st = rt.generate(
+                        imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                        supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
+                        use_c1_cache=False, use_c2_vit_cache=False,
+                        online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=1,
+                    )
                     on_im, _, on_st = rt.generate(
                         imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
                         supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
@@ -2153,8 +2685,9 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         ("CacheDiT-Safe", *run_omnigen2_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["dc_safe"], num_inference_steps=n_steps)),
                         ("ToCa-Safe", *run_omnigen2_toca(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["toca_safe"], num_inference_steps=n_steps)),
                         ("RegionE-Safe", *run_omnigen2_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["reg_safe"])),
+                        ("Online-PerRef-AlgoOnly", al_im, al_st),
                         ("Online-PerRef-FullSystem", on_im, on_st),
-                        ("Combined-Online+CacheDiT", *run_omnigen2_online_plus_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=pars["dc_safe"], frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True, num_inference_steps=n_steps)),
+                        ("Combined-Online+CacheDiT", *run_omnigen2_online_plus_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=pars["dc_combined"], frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True, num_inference_steps=n_steps)),
                     ]
                     for arm_lbl, im_r, st_r in arm_runs:
                         assert im_r is not None
@@ -2163,14 +2696,20 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         ts, ds = float(st_r["timings"]["total_request_s"]), float(st_r["timings"]["denoise_s"])
                         rows.append({
                             "model": "omnigen2", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
+                            "prompt_r0": p_r0, "prompt_r1": p_r1,
                             "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                             "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
-                            "delta_clip_t": qm["delta_clip_t"], "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
+                            "delta_clip_t": qm["delta_clip_t"], "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
+                            "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
                             "denoise_speedup": round(nat_den / max(1e-6, ds), 4), "e2e_speedup": round(nat_tot / max(1e-6, ts), 4),
                             "mac_speedup": round(float(st_r["theoretical_macs_speedup"]), 4),
                             "h2d_mib": round(float(st_r.get("h2d_bytes", 0)) / (1024.0**2), 2), "peak_vram_mib": round(float(st_r.get("peak_vram_mib", 0.0)), 1),
+                            "bank_bf16_mib": round(float(bank_bf.nbytes) / (1024.0**2), 2),
+                            "bank_int8_mib": round(float(bank0.nbytes) / (1024.0**2), 2),
                         })
+                    bank_bf.clear()
+                    sk_bf.clear()
                     bank0.clear()
                     sk0.clear()
                     clean_cuda(dev)
@@ -2205,6 +2744,7 @@ def _eval_sessions_omnigen2(
     rows: list[dict[str, Any]] = []
     arms = (
         "Native",
+        "Online-PerRef-AlgoOnly",
         "Online-PerRef-FullSystem",
         "Combined-Online+CacheDiT",
         "TeaCache-Safe",
@@ -2251,14 +2791,14 @@ def _eval_sessions_omnigen2(
                     "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                     "arm": "Native", "cum_total_s": round(cum_nat, 3), "amortized_speedup": 1.0,
                     "break_even_round": None, "mse_psnr": None, "finite_psnr": None, "mean_psnr": None,
-                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0,
+                    "exact_match_rate": 1.0, "fallback_rate": 0.0, "c1_hit_rate": 0.0, "mac_speedup": 1.0,
                     "psnrs": [999.0] * len(turns), "mses": [0.0] * len(turns), "exact_flags": [True] * len(turns),
                     "mean_lpips": 0.0, "worst_lpips": 0.0, "mean_delta_clip_t": 0.0, "mean_delta_clip_i": 0.0,
                 }
             )
 
             for arm in arms[1:]:
-                arm_times, lps, psnrs, mses, exacts, dcts, dcis = [], [], [], [], [], [], []
+                arm_times, mac_spds, turn_weights, lps, psnrs, mses, exacts, dcts, dcis = [], [], [], [], [], [], [], [], []
                 fb_cnt = 0
                 fe = OmniGen2ZeroDriftFrontendCache()
                 bank0 = None
@@ -2273,7 +2813,26 @@ def _eval_sessions_omnigen2(
                         cur_imgs, cur_hashes = [src_img, prev_arm], [src_hash, rgb_sha256(prev_arm)]
                     sched = build_omnigen2_schedule("Native", len(cur_imgs), steps=n_steps)
 
-                    if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+                    if arm == "Online-PerRef-AlgoOnly":
+                        if t_i == 0:
+                            im_r, bank0, st_r = rt.generate(
+                                cur_imgs, pr, image_hashes=cur_hashes, schedule=sched, num_inference_steps=n_steps,
+                                capture_cross_calls=lay["late50_calls"], capture_dtype="bf16", packed_int8=False,
+                                use_c1_cache=False, use_c2_vit_cache=False,
+                                seed=0, capture_sketch_step=lay["probe_step"], capture_sketch_layers=lay["probe_layers"],
+                            )
+                            sk0 = st_r["sketch_bank"]
+                        else:
+                            assert bank0 is not None and sk0 is not None
+                            im_r, _, st_r = rt.generate(
+                                cur_imgs, pr, image_hashes=cur_hashes, schedule=sched, num_inference_steps=n_steps,
+                                supply_mode="resident", cross_bank=bank0, packed_int8=False,
+                                use_c1_cache=False, use_c2_vit_cache=False,
+                                online_observer=make_gpu_observer(cross_cfg, [sk0], len(cur_imgs), dev), seed=t_i,
+                            )
+                            if (st_r.get("online_decision") or {}).get("fallback_mode") in ("late25", "full_fresh"):
+                                fb_cnt += 1
+                    elif arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
                         if t_i == 0:
                             im_r, bank0, st_r = rt.generate(
                                 cur_imgs, pr, image_hashes=cur_hashes, schedule=sched, num_inference_steps=n_steps,
@@ -2286,7 +2845,7 @@ def _eval_sessions_omnigen2(
                             assert bank0 is not None and sk0 is not None
                             im_r, st_r = run_omnigen2_online_plus_cachedit(
                                 rt, images=cur_imgs, image_hashes=cur_hashes, prompt=pr, seed=t_i,
-                                cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=pars["dc_safe"],
+                                cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=pars["dc_combined"],
                                 frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True,
                                 num_inference_steps=n_steps,
                             )
@@ -2322,6 +2881,8 @@ def _eval_sessions_omnigen2(
 
                     assert im_r is not None
                     arm_times.append(float(st_r["timings"]["total_request_s"]))
+                    mac_spds.append(1.0 if (arm in ("Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem", "Combined-Online+CacheDiT") and t_i == 0) else float(st_r.get("theoretical_macs_speedup", 1.0)))
+                    turn_weights.append(float(1 + len(cur_imgs)))
                     prev_arm = im_r
                     qm = compute_full_quality_metrics(
                         nat_outs[t_i], im_r, prompt=pr, ref_images=cur_imgs, lpips_metric=lpips_m, clip_metric=clip_m,
@@ -2344,15 +2905,17 @@ def _eval_sessions_omnigen2(
                     sk0.clear()
                 cum_a = float(sum(arm_times))
                 p_info = summarize_psnr_mse(psnrs, mse_values=mses, exact_flags=exacts)
+                mac_spd = round(sum(turn_weights) / max(1e-6, sum(wt / max(1e-6, sp) for wt, sp in zip(turn_weights, mac_spds))), 4) if mac_spds else 1.0
                 rows.append(
                     {
                         "model": "omnigen2", "dataset": sess.dataset, "case_id": sess.case_id,
                         "session_type": sess.session_type, "protocol": proto, "turns": len(turns),
                         "arm": arm, "cum_total_s": round(cum_a, 3), "amortized_speedup": round(cum_nat / max(1e-6, cum_a), 4),
+                        "mac_speedup": mac_spd,
                         "break_even_round": _compute_break_even(arm_times, nat_times),
                         "mse_psnr": p_info["mse_psnr"], "finite_psnr": p_info["finite_psnr"], "mean_psnr": p_info["mse_psnr"],
                         "exact_match_rate": p_info["exact_match_rate"],
-                        "fallback_rate": round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0,
+                        "fallback_rate": round(fb_cnt / max(1, len(turns) - 1), 3) if arm in ("Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0,
                         "c1_hit_rate": round(float(fe.stats()["c1_hit_rate"]), 4) if arm in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT") else 0.0,
                         "psnrs": psnrs, "mses": mses, "exact_flags": exacts,
                         "mean_lpips": round(float(statistics.mean(lps)), 4) if lps else None,
@@ -2369,6 +2932,8 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
     model = str(cfg.get("model", ""))
     shard_id = str(cfg.get("shard_id", cfg.get("shard", "H6")))
 
+    if model == "qwen" and phase == "cal_ortho":
+        return _run_h6_qwen_cal_ortho(cfg)
     if model == "qwen" and phase == "f36_ortho":
         return _run_h6_qwen_f36_ortho(cfg)
     if model == "flux2" and phase == "ortho":
@@ -2471,16 +3036,17 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
             warmup_omnigen2_runtime(rt, val_cases[0], num_inference_steps=n_o_steps)
             eval_cases = val_cases[:2] if mode == "smoke" else val_cases
             r5_targets = [c for c in dev6_cases if c["id"] == "dev_mo2"][:1] if mode == "smoke" else [
-                c for c in dev6_cases if c["id"] in ("dev_mo2", "dev_mc1")
+                c for c in dev6_cases if c["id"] in ("dev_mo2", "dev_mc1", "dev_sco1")
             ]
             assert r5_targets, "Expected non-empty dev6 R=5 targets for OmniGen2"
             val_rows, val_sum = _omnigen2_eval_split(
                 rt, eval_cases, cal, split_label="Val12", n_prompts=(1 if mode == "smoke" else 2), lpips_m=lpips_m, clip_m=clip_m, dev=dev
             )
-            r5_rows = _omnigen2_r5_sessions(rt, r5_targets, cal, n_rounds=(3 if mode == "smoke" else 5), lpips_m=lpips_m, dev=dev)
+            r5_rows = _omnigen2_r5_sessions(rt, r5_targets, cal, n_rounds=(3 if mode == "smoke" else 5), lpips_m=lpips_m, clip_m=clip_m, dev=dev)
             wall_s = time.perf_counter() - t0
             payload = {
                 "shard": shard_id, "status": "ok", "model": "omnigen2", "mode": mode, "gpu_idx": gpu_idx,
+                "steps": int(cal.get("steps", OMNIGEN2_NUM_STEPS)),
                 "finished_at": utc_now(), "wall_seconds": round(wall_s, 2),
                 "val12": {**val_sum, "rows": val_rows}, "r5_sessions": r5_rows,
                 "load_info": load_info, "env": env_info,

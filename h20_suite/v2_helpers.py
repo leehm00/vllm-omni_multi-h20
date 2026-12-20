@@ -32,9 +32,11 @@ from .online_selector import (
     OnlineSelectorConfig,
 )
 from .omnigen2_runtime import (
+    OMNIGEN2_LATE50_START_STEP,
     OMNIGEN2_NUM_STEPS,
     OMNIGEN2_PROBE_LAYERS,
     OMNIGEN2_PROBE_STEP,
+    OMNIGEN2_WITHIN_ANCHOR_STEP,
     PerRefOmniGen2SCARuntime,
     PreRopeOmniGen2KVBank,
     build_omnigen2_schedule,
@@ -378,8 +380,8 @@ def default_selector_config(model: str, *, mode: str = "cross") -> OnlineSelecto
             min_reuse_count=1,
             always_keep_top1_fresh_if_hetero=1.20,
             qwen_fallback_mode="fresh" if mode == "within" else "late25",
-            reuse_start_cross=25,
-            within_anchor_step=24,
+            reuse_start_cross=OMNIGEN2_LATE50_START_STEP,
+            within_anchor_step=OMNIGEN2_WITHIN_ANCHOR_STEP,
         )
     return OnlineSelectorConfig(
         model="qwen",

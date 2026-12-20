@@ -40,6 +40,7 @@ from .naive_baselines import (
     RegionEConfig,
     ToCaBranchState,
     ToCaConfig,
+    ToCaStats,
     _should_compute_dbcache,
     multiref_region_partition,
 )
@@ -47,15 +48,15 @@ from .online_selector import GpuOnlineDriftObserver, GpuSketchBank, OnlineDecisi
 from .qwen_runtime import ArmSchedule, QwenZeroDriftFrontendCache, install_vit_cache_hook
 from .teacache_baseline import LINEAR_TEACACHE_COEFFS, TeaCacheBranchState, TeaCacheStats, _should_compute_teacache
 
-OMNIGEN2_NUM_STEPS = 50
+OMNIGEN2_NUM_STEPS = 28
 OMNIGEN2_CFG_BRANCHES = 2  # ref-bearing branches per step: 0=cond(text+refs), 1=img_uncond(neg+refs)
 OMNIGEN2_TOTAL_REF_CALLS = OMNIGEN2_NUM_STEPS * OMNIGEN2_CFG_BRANCHES
 OMNIGEN2_GROUP_SIZE = 30  # head_dim=120 => 4 groups of 30
-OMNIGEN2_PROBE_STEP = 12
+OMNIGEN2_PROBE_STEP = 7
 OMNIGEN2_PROBE_LAYERS: tuple[int, ...] = (0, 10, 20, 30)
-OMNIGEN2_WITHIN_ANCHOR_STEP = 24
-OMNIGEN2_LATE50_START_STEP = 25
-OMNIGEN2_LATE25_START_STEP = 37
+OMNIGEN2_WITHIN_ANCHOR_STEP = 13
+OMNIGEN2_LATE50_START_STEP = 14
+OMNIGEN2_LATE25_START_STEP = 21
 OMNIGEN2_LATE50_CALLS: tuple[int, ...] = tuple(
     s * OMNIGEN2_CFG_BRANCHES + b
     for s in range(OMNIGEN2_LATE50_START_STEP, OMNIGEN2_NUM_STEPS)
@@ -676,6 +677,7 @@ class _OmniGen2RunCtx:
         self.cos_full: torch.Tensor | None = None
         self.sin_full: torch.Tensor | None = None
         self.rot_cache: dict[tuple[int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.branch_cap_lens: dict[int, int] = {}
         self.full_rotary_1d: torch.Tensor | None = None
         self.active_rotary_1d: torch.Tensor | None = None
         self.full_attn_mask: torch.Tensor | None = None
@@ -1267,9 +1269,63 @@ class PerRefOmniGen2SCARuntime:
 
             ctx.call += 1
             call = ctx.call
+            step_idx = call // max(1, ctx.schedule.branches)
+            br_idx = call % max(1, ctx.schedule.branches)
             is_tensor_in = isinstance(hidden_states, torch.Tensor)
             hs_list = [h for h in hidden_states] if is_tensor_in else list(hidden_states)
             device = hs_list[0].device
+
+            # Exact fast passthrough when no SCA, capture, sketch, observer, or DBCache operation applies.
+            if self._dbcache_ctrl is None:
+                has_cached_or_retired = bool(ctx.schedule.retired_refs_for_call(call)) or any(
+                    ctx.schedule.cached_refs_for_call(call, l_i) for l_i in range(len(tr.layers))
+                )
+                want_cross_cap = ctx.capture_bank is not None and call in ctx.capture_calls
+                want_within_cap = bool(ctx.schedule.within_capture_refs_for_call(call))
+                want_sketch_cap = (
+                    ctx.capture_sketch_bank is not None
+                    and br_idx == 0
+                    and step_idx == ctx.capture_sketch_bank.probe_step
+                )
+                want_obs_probe = (
+                    ctx.online_observer is not None
+                    and br_idx == 0
+                    and step_idx == ctx.online_observer.probe_step
+                )
+                if not (has_cached_or_retired or want_cross_cap or want_within_cap or want_sketch_cap or want_obs_probe):
+                    if br_idx not in ctx.branch_cap_lens:
+                        ctx.branch_cap_lens[br_idx] = int(text_attention_mask[0].sum().item())
+                    cap_len_p = ctx.branch_cap_lens[br_idx]
+                    p_p = int(tr.config.patch_size)
+                    img_len_p = (int(hs_list[0].shape[-2]) // p_p) * (int(hs_list[0].shape[-1]) // p_p)
+                    ref_list_p = ref_image_hidden_states[0] if (ref_image_hidden_states and ref_image_hidden_states[0] is not None) else []
+                    ref_lens_p = [(int(r.shape[-2]) // p_p) * (int(r.shape[-1]) // p_p) for r in ref_list_p]
+                    if not ctx.ref_tokens:
+                        ctx.ref_tokens = list(ref_lens_p)
+                        ctx.n_noisy = img_len_p
+                        ctx.n_text = cap_len_p
+                    nat_sig_p = (True, cap_len_p, img_len_p, tuple(range(len(ref_lens_p))), ())
+                    if nat_sig_p not in ctx.mac_cache:
+                        ctx.mac_cache[nat_sig_p] = per_ref_omnigen2_call_macs(
+                            tr, n_text=cap_len_p, n_noisy=img_len_p, ref_tokens=ref_lens_p, fresh_refs=list(range(len(ref_lens_p))), has_refs=True
+                        )
+                    mac_p = int(ctx.mac_cache[nat_sig_p]["total"])
+                    ctx.theoretical_native += mac_p
+                    ctx.theoretical_method += mac_p
+                    ctx.bypass_sca = True
+                    try:
+                        return orig_fwd(
+                            hidden_states=hidden_states,
+                            timestep=timestep,
+                            text_hidden_states=text_hidden_states,
+                            freqs_cis=freqs_cis,
+                            text_attention_mask=text_attention_mask,
+                            ref_image_hidden_states=ref_image_hidden_states,
+                            attention_kwargs=attention_kwargs,
+                            return_dict=return_dict,
+                        )
+                    finally:
+                        ctx.bypass_sca = False
 
             temb, txt_emb = tr.time_caption_embed(timestep, text_hidden_states, hs_list[0].dtype)
             (
@@ -1330,58 +1386,75 @@ class PerRefOmniGen2SCARuntime:
                 re_ids = {rk for rk, _, _ in re_l}
                 always_reused_all_layers &= re_ids
             fresh_refiner_ids = [k for k in range(len(ref_lens)) if k not in always_reused_all_layers and k not in retired]
+            all_refs_fresh = (not retired) and (len(fresh_refiner_ids) == len(ref_lens))
 
-            # Embed noisy + noise_refiner + ONLY needed refs in ref_image_refiner
-            hs_emb = tr.x_embedder(pad_hs)
-            for nlayer in tr.noise_refiner:
-                hs_emb = nlayer(hs_emb, img_mask, noi_rot, temb)
+            if all_refs_fresh:
+                # Exact parity with OmniGen2Transformer2DModel.forward when all refs are fresh (probe/capture steps).
+                comb_img = tr.img_patch_embed_and_refine(
+                    pad_hs, pad_ref_hs, img_mask, ref_img_mask, noi_rot, ref_rot, l_eff_ref_len, l_eff_img_len, temb
+                )
+                active_hs = pad_hs.new_zeros((1, seq_len, tr.config.hidden_size))
+                active_hs[0, :cap_len] = txt_emb[0, :cap_len]
+                active_hs[0, cap_len:seq_len] = comb_img[0, : seq_len - cap_len]
+                act_spans = (
+                    [("text", -1, 0, cap_len)]
+                    + [("ref", j, spans[j][0], spans[j][1]) for j in range(len(ref_lens))]
+                    + [("noisy", -1, seq_len - img_len, seq_len)]
+                )
+                ctx.active_spans = act_spans
+                ctx.active_rotary_1d = full_rot[:, :seq_len]
+            else:
+                # Embed noisy + noise_refiner + ONLY needed refs in ref_image_refiner
+                hs_emb = tr.x_embedder(pad_hs)
+                for nlayer in tr.noise_refiner:
+                    hs_emb = nlayer(hs_emb, img_mask, noi_rot, temb)
 
-            active_ref_embs: dict[int, torch.Tensor] = {}
-            if fresh_refiner_ids:
-                ref_emb_all = tr.ref_image_patch_embedder(pad_ref_hs)
-                shift = 0
-                raw_slices: list[tuple[int, int, int]] = []
-                for j, rl in enumerate(ref_lens):
-                    if j in fresh_refiner_ids:
-                        raw_slices.append((j, shift, rl))
-                    shift += rl
-                max_rl = max(rl for _, _, rl in raw_slices)
-                n_fr = len(raw_slices)
-                b_mask = ref_emb_all.new_zeros((n_fr, max_rl), dtype=torch.bool)
-                b_hs = ref_emb_all.new_zeros((n_fr, max_rl, tr.config.hidden_size))
-                b_rot = hs_emb.new_zeros((n_fr, max_rl, ref_rot.shape[-1]), dtype=ref_rot.dtype)
-                b_temb = temb.expand(n_fr, *temb.shape[1:])
-                for r_pos, (j, sh, rl) in enumerate(raw_slices):
-                    b_mask[r_pos, :rl] = True
-                    b_hs[r_pos, :rl] = ref_emb_all[0, sh : sh + rl] + tr.image_index_embedding[j]
-                    b_rot[r_pos, :rl] = ref_rot[0, sh : sh + rl]
-                for rlayer in tr.ref_image_refiner:
-                    b_hs = rlayer(b_hs, b_mask, b_rot, b_temb)
-                for r_pos, (j, _, rl) in enumerate(raw_slices):
-                    active_ref_embs[j] = b_hs[r_pos : r_pos + 1, :rl]
+                active_ref_embs: dict[int, torch.Tensor] = {}
+                if fresh_refiner_ids:
+                    ref_emb_all = tr.ref_image_patch_embedder(pad_ref_hs)
+                    shift = 0
+                    raw_slices: list[tuple[int, int, int]] = []
+                    for j, rl in enumerate(ref_lens):
+                        if j in fresh_refiner_ids:
+                            raw_slices.append((j, shift, rl))
+                        shift += rl
+                    max_rl = max(rl for _, _, rl in raw_slices)
+                    n_fr = len(raw_slices)
+                    b_mask = ref_emb_all.new_zeros((n_fr, max_rl), dtype=torch.bool)
+                    b_hs = ref_emb_all.new_zeros((n_fr, max_rl, tr.config.hidden_size))
+                    b_rot = hs_emb.new_zeros((n_fr, max_rl, ref_rot.shape[-1]), dtype=ref_rot.dtype)
+                    b_temb = temb.expand(n_fr, *temb.shape[1:]).contiguous()
+                    for r_pos, (j, sh, rl) in enumerate(raw_slices):
+                        b_mask[r_pos, :rl] = True
+                        b_hs[r_pos, :rl] = ref_emb_all[0, sh : sh + rl] + tr.image_index_embedding[j]
+                        b_rot[r_pos, :rl] = ref_rot[0, sh : sh + rl]
+                    for rlayer in tr.ref_image_refiner:
+                        b_hs = rlayer(b_hs, b_mask, b_rot, b_temb)
+                    for r_pos, (j, _, rl) in enumerate(raw_slices):
+                        active_ref_embs[j] = b_hs[r_pos : r_pos + 1, :rl]
 
-            # Build compact initial active_hs = [text, fresh_refs..., noisy] and matching RoPE
-            act_parts = [txt_emb[:, :cap_len]]
-            rot_parts = [full_rot[:, :cap_len]]
-            act_spans: list[tuple[str, int, int, int]] = [("text", -1, 0, cap_len)]
-            a_cur = cap_len
-            for j in sorted(fresh_refiner_ids):
-                r_ten = active_ref_embs[j]
-                rl = int(r_ten.shape[1])
-                rs, re = spans[j]
-                act_parts.append(r_ten)
-                rot_parts.append(full_rot[:, rs:re])
-                act_spans.append(("ref", j, a_cur, a_cur + rl))
-                a_cur += rl
-            noisy_s = seq_len - img_len
-            act_parts.append(hs_emb[:, :img_len])
-            rot_parts.append(full_rot[:, noisy_s:seq_len])
-            act_spans.append(("noisy", -1, a_cur, a_cur + img_len))
-            a_cur += img_len
+                # Build compact initial active_hs = [text, fresh_refs..., noisy] and matching RoPE
+                act_parts = [txt_emb[:, :cap_len]]
+                rot_parts = [full_rot[:, :cap_len]]
+                act_spans = [("text", -1, 0, cap_len)]
+                a_cur = cap_len
+                for j in sorted(fresh_refiner_ids):
+                    r_ten = active_ref_embs[j]
+                    rl = int(r_ten.shape[1])
+                    rs, re = spans[j]
+                    act_parts.append(r_ten)
+                    rot_parts.append(full_rot[:, rs:re])
+                    act_spans.append(("ref", j, a_cur, a_cur + rl))
+                    a_cur += rl
+                noisy_s = seq_len - img_len
+                act_parts.append(hs_emb[:, :img_len])
+                rot_parts.append(full_rot[:, noisy_s:seq_len])
+                act_spans.append(("noisy", -1, a_cur, a_cur + img_len))
+                a_cur += img_len
 
-            active_hs = torch.cat(act_parts, dim=1)
-            ctx.active_spans = act_spans
-            ctx.active_rotary_1d = torch.cat(rot_parts, dim=1)
+                active_hs = torch.cat(act_parts, dim=1)
+                ctx.active_spans = act_spans
+                ctx.active_rotary_1d = torch.cat(rot_parts, dim=1)
             ctx.full_attn_mask = torch.ones((1, 1, 1, seq_len), dtype=torch.bool, device=device)
 
             # Update analytic MAC accounting once per unique signature
@@ -1448,7 +1521,7 @@ class PerRefOmniGen2SCARuntime:
                 ctx.skip_prefetch_layers = frozenset()
                 _drain_ring()
 
-            noisy_out = tr.norm_out(cur_hs[:, -img_len:], temb)
+            noisy_out = tr.norm_out(cur_hs, temb)[:, -img_len:] if all_refs_fresh else tr.norm_out(cur_hs[:, -img_len:], temb)
             p = int(tr.config.patch_size)
             h_p, w_p = img_sizes[0][0] // p, img_sizes[0][1] // p
             out_img = tr_mod.rearrange(noisy_out[0], "(h w) (p1 p2 c) -> c (h p1) (w p2)", h=h_p, w=w_p, p1=p, p2=p)
@@ -1477,7 +1550,7 @@ class PerRefOmniGen2SCARuntime:
         negative_prompt: str = OMNIGEN2_DEFAULT_NEG_PROMPT,
         schedule: ArmSchedule | None = None,
         num_inference_steps: int = OMNIGEN2_NUM_STEPS,
-        supply_mode: Literal["native", "resident", "sync_h2d_bf16", "async_h2d_int8"] = "native",
+        supply_mode: Literal["native", "resident", "sync_h2d_bf16", "async_h2d_bf16", "async_h2d_int8"] = "native",
         cross_bank: PreRopeOmniGen2KVBank | None = None,
         capture_cross_calls: tuple[int, ...] | frozenset[int] = (),
         capture_dtype: Literal["bf16", "int8"] = "int8",
@@ -1488,6 +1561,7 @@ class PerRefOmniGen2SCARuntime:
         populate_frontend_cache: bool = False,
         capture_sketch_step: int | None = None,
         capture_sketch_layers: tuple[int, ...] = OMNIGEN2_PROBE_LAYERS,
+        capture_sketch_pool_stride: int = 4,
         online_observer: GpuOnlineDriftObserver | None = None,
         online_anchor_banks: list[PreRopeOmniGen2KVBank] | None = None,
         seed: int = 0,
@@ -1568,6 +1642,7 @@ class PerRefOmniGen2SCARuntime:
             GpuSketchBank(
                 probe_step=int(sk_step),
                 probe_layers=tuple(int(x) for x in capture_sketch_layers),
+                pool_stride=int(capture_sketch_pool_stride),
                 n_refs=k_refs,
             )
             if (not uninstrumented and sk_step is not None)
@@ -1607,18 +1682,18 @@ class PerRefOmniGen2SCARuntime:
 
         slot_pool: LastReaderSlotPool | None = None
         ring_buf: BoundedPinnedRingBuffer | None = None
-        if not uninstrumented and has_cross_planned and supply_mode in ("resident", "async_h2d_int8"):
+        if not uninstrumented and has_cross_planned and supply_mode in ("resident", "async_h2d_bf16", "async_h2d_int8"):
             slot_pool = LastReaderSlotPool((1, max_pos_seq + 16, self.kv_heads, self.head_dim), n_slots=2, dtype=torch.bfloat16, device=dev)
-            if supply_mode == "async_h2d_int8" and ref_tok_list:
+            if supply_mode in ("async_h2d_bf16", "async_h2d_int8") and ref_tok_list:
                 ring_buf = BoundedPinnedRingBuffer(
                     max_tokens=max(ref_tok_list),
                     heads=self.kv_heads,
                     head_dim=self.head_dim,
-                    mode="int8",
+                    mode=("int8" if supply_mode == "async_h2d_int8" else "bf16"),
                     group_size=OMNIGEN2_GROUP_SIZE,
                     n_slots=max(8, 2 * k_refs + 2),
                     device=dev,
-                    packed_int8=bool(packed_int8),
+                    packed_int8=(bool(packed_int8) if supply_mode == "async_h2d_int8" else False),
                 )
 
         use_triton_flag = triton_available() and dev.type == "cuda"
@@ -1729,27 +1804,29 @@ class PerRefOmniGen2SCARuntime:
                             )
                             online_observer.decision = online_decision
                             ctx.schedule = mutate_omnigen2_schedule_from_decision(eff_sched, online_decision, online_observer.cfg)
+                            if online_anchor_banks is not None and online_decision.fallback_mode != "full_fresh":
+                                ctx.capture_calls = frozenset()
                             has_active_cross = (
                                 bool(online_decision.reuse_refs)
                                 and online_decision.fallback_mode != "full_fresh"
                                 and online_observer.cfg.mode == "cross"
                                 and ctx.cross_bank is not None
                             )
-                            if has_active_cross and supply_mode in ("resident", "async_h2d_int8"):
+                            if has_active_cross and supply_mode in ("resident", "async_h2d_bf16", "async_h2d_int8"):
                                 if ctx.slot_pool is None:
                                     ctx.slot_pool = LastReaderSlotPool(
                                         (1, max_pos_seq + 16, self.kv_heads, self.head_dim), n_slots=2, dtype=torch.bfloat16, device=dev
                                     )
-                                if supply_mode == "async_h2d_int8" and ctx.ring_buf is None and ref_tok_list:
+                                if supply_mode in ("async_h2d_bf16", "async_h2d_int8") and ctx.ring_buf is None and ref_tok_list:
                                     ctx.ring_buf = BoundedPinnedRingBuffer(
                                         max_tokens=max(ref_tok_list),
                                         heads=self.kv_heads,
                                         head_dim=self.head_dim,
-                                        mode="int8",
+                                        mode=("int8" if supply_mode == "async_h2d_int8" else "bf16"),
                                         group_size=OMNIGEN2_GROUP_SIZE,
                                         n_slots=max(8, 2 * k_refs + 2),
                                         device=dev,
-                                        packed_int8=bool(packed_int8),
+                                        packed_int8=(bool(packed_int8) if supply_mode == "async_h2d_int8" else False),
                                     )
                                 if supply_mode == "resident" and not ctx.resident_gpu_bank and ctx.cross_bank is not None:
                                     tr0 = time.perf_counter()
@@ -2092,89 +2169,120 @@ def install_omnigen2_toca(
     cfg_spec: ToCaConfig,
     branches_per_step: int = 3,
 ):
-    """Pure-PyTorch ToCa token-wise caching on OmniGen2 noisy image tokens."""
+    """Pure-PyTorch ToCa matching install_qwen_toca: skip blk.attn and run FFN only on selected fresh tokens."""
+    del tr_mod
     orig_fwd = transformer.forward
     orig_layers = [blk.forward for blk in transformer.layers]
-    n_blocks = len(transformer.layers)
-
+    stats = ToCaStats(model="omnigen2", config=cfg_spec)
     state: dict[str, Any] = {
         "call_counter": 0,
         "step_by_branch": {},
-        "branch_states": {},
-        "cache": {},   # (branch, layer) -> [B, N_noisy, H]
-        "grid_shapes": None,
-        "n_noisy": 0,
-        "seq_len": 0,
-        "full_steps": 0,
-        "toca_steps": 0,
-        "tok_frac_sum": 0.0,
-        "layer_evals": 0,
+        "cur_branch": "b0",
+        "cur_step": 0,
+        "n_txt": 0,
     }
 
-    def _make_layer_fwd(layer_idx: int, orig_lf: Any):
+    def _make_layer_fwd(layer_idx: int, blk: Any):
         def _lf(
             hidden_states: torch.Tensor,
             attention_mask: torch.Tensor,
             image_rotary_emb: torch.Tensor,
             temb: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            branch = state["cur_branch"]
+            branch = str(state["cur_branch"])
             step = int(state["cur_step"])
-            n_noisy = int(state["n_noisy"])
-            sl = int(state["seq_len"])
-            noisy_s = sl - n_noisy
-            br_state: ToCaBranchState = state["branch_states"].setdefault(branch, ToCaBranchState())
-            is_full = (
-                (step % max(1, int(cfg_spec.fresh_threshold)) == 0)
-                or (step >= int(cfg_spec.num_steps) - 1)
-                or n_noisy <= 0
-                or ((branch, layer_idx) not in state["cache"])
-                or (int(state["cache"][(branch, layer_idx)].shape[1]) != n_noisy)
+            nt = max(0, min(int(state.get("n_txt", 0)), max(0, int(hidden_states.shape[1]) - 1)))
+            bstate: ToCaBranchState = stats.branches.setdefault(branch, ToCaBranchState())
+            has_cache = (
+                layer_idx in bstate.img_attn_cache
+                and layer_idx in bstate.mlp_cache
+                and tuple(bstate.img_attn_cache[layer_idx].shape) == tuple(hidden_states.shape)
             )
+            is_full = (
+                step >= int(cfg_spec.num_steps) - 1
+                or (step % max(1, int(cfg_spec.fresh_threshold)) == 0)
+                or not has_cache
+            )
+
             if is_full:
-                out = orig_lf(hidden_states, attention_mask, image_rotary_emb, temb)
-                if n_noisy > 0:
-                    delta = out[:, noisy_s:sl] - hidden_states[:, noisy_s:sl]
-                    state["cache"][(branch, layer_idx)] = delta.detach().clone()
-                    br_state.reset_freq(layer_idx, out.shape[0], n_noisy, out.device)
-                state["tok_frac_sum"] += 1.0
-                state["layer_evals"] += 1
+                if blk.modulation:
+                    if temb is None:
+                        raise ValueError("temb must be provided when modulation is enabled")
+                    norm_hs, gate_msa, scale_mlp, gate_mlp = blk.norm1(hidden_states, temb)
+                    attn_out = blk.attn(
+                        hidden_states=norm_hs,
+                        encoder_hidden_states=norm_hs,
+                        attention_mask=attention_mask,
+                        image_rotary_emb=image_rotary_emb,
+                    )
+                    norm2_attn = blk.norm2(attn_out)
+                    hs_mid = hidden_states + gate_msa.unsqueeze(1).tanh() * norm2_attn
+                    mlp_norm_out = blk.ffn_norm2(blk.feed_forward(blk.ffn_norm1(hs_mid) * (1 + scale_mlp.unsqueeze(1))))
+                    out = hs_mid + gate_mlp.unsqueeze(1).tanh() * mlp_norm_out
+                else:
+                    norm_hs = blk.norm1(hidden_states)
+                    attn_out = blk.attn(
+                        hidden_states=norm_hs,
+                        encoder_hidden_states=norm_hs,
+                        attention_mask=attention_mask,
+                        image_rotary_emb=image_rotary_emb,
+                    )
+                    norm2_attn = blk.norm2(attn_out)
+                    hs_mid = hidden_states + norm2_attn
+                    mlp_norm_out = blk.ffn_norm2(blk.feed_forward(blk.ffn_norm1(hs_mid)))
+                    out = hs_mid + mlp_norm_out
+
+                bstate.img_attn_cache[layer_idx] = norm2_attn.detach()
+                bstate.mlp_cache[layer_idx] = mlp_norm_out.detach()
+                bstate.reset_freq(layer_idx, hidden_states.shape[0], max(1, hidden_states.shape[1] - nt), hidden_states.device)
                 return out
 
-            cached_delta = state["cache"][(branch, layer_idx)]
-            idx, _ = br_state.select_fresh(
-                hidden_states[:, noisy_s:sl],
+            if blk.modulation:
+                if temb is None:
+                    raise ValueError("temb must be provided when modulation is enabled")
+                emb = blk.norm1.linear(blk.norm1.silu(temb))
+                _, gate_msa, scale_mlp, gate_mlp = emb.chunk(4, dim=1)
+                hs_mid = hidden_states + gate_msa.unsqueeze(1).tanh() * bstate.img_attn_cache[layer_idx]
+            else:
+                gate_msa = scale_mlp = gate_mlp = None
+                hs_mid = hidden_states + bstate.img_attn_cache[layer_idx]
+
+            hs_img = hs_mid[:, nt:] if nt > 0 else hs_mid
+            fresh_idx, real_r = bstate.select_fresh(
+                hs_img,
                 cfg=cfg_spec,
                 step=step,
                 layer_idx=layer_idx,
-                grid_shapes=state.get("grid_shapes"),
+                grid_shapes=None,
             )
-            if idx.shape[1] == 0:
-                idx = torch.zeros((hidden_states.shape[0], 1), dtype=torch.long, device=hidden_states.device)
-            k_fresh = int(idx.shape[1])
-            local_tok_ids = noisy_s + idx[0]
-            keep_prefix = torch.arange(0, noisy_s, device=hidden_states.device, dtype=torch.long)
-            act_pos = torch.cat([keep_prefix, local_tok_ids], dim=0)
+            if branch == "b0":
+                stats.fresh_ratios_realized.append(real_r)
+            if nt > 0:
+                txt_idx = torch.arange(nt, dtype=torch.long, device=hs_mid.device).unsqueeze(0).expand(hs_mid.shape[0], -1)
+                all_fresh_idx = torch.cat([txt_idx, fresh_idx + nt], dim=1) if fresh_idx.shape[1] > 0 else txt_idx
+            else:
+                all_fresh_idx = fresh_idx
+            if all_fresh_idx.shape[1] > 0:
+                gather_idx = all_fresh_idx.unsqueeze(-1).expand(-1, -1, hs_mid.shape[-1])
+                hs_fresh = torch.gather(hs_mid, dim=1, index=gather_idx)
+                mlp_in = blk.ffn_norm1(hs_fresh)
+                if blk.modulation:
+                    mlp_in = mlp_in * (1 + scale_mlp.unsqueeze(1))
+                mlp_fresh = blk.ffn_norm2(blk.feed_forward(mlp_in))
+                mlp_out = bstate.mlp_cache[layer_idx].clone()
+                mlp_out.scatter_(dim=1, index=gather_idx, src=mlp_fresh)
+                bstate.mlp_cache[layer_idx] = mlp_out.detach()
+            else:
+                mlp_out = bstate.mlp_cache[layer_idx]
 
-            hs_act = hidden_states.index_select(1, act_pos)
-            rot_act = image_rotary_emb.index_select(1, act_pos)
-            mask_act = attention_mask.index_select(1, act_pos)
-            out_act = orig_lf(hs_act, mask_act, rot_act, temb)
-
-            new_delta_fresh = out_act[:, noisy_s:] - hs_act[:, noisy_s:]
-            upd_delta = cached_delta.clone()
-            upd_delta.scatter_(1, idx.unsqueeze(-1).expand(-1, -1, upd_delta.shape[-1]), new_delta_fresh)
-            state["cache"][(branch, layer_idx)] = upd_delta.detach()
-            out_full = torch.cat([out_act[:, :noisy_s], hidden_states[:, noisy_s:sl] + upd_delta], dim=1)
-            keep_frac = float((noisy_s + k_fresh) / max(1, sl))
-            state["tok_frac_sum"] += keep_frac
-            state["layer_evals"] += 1
-            return out_full
+            if blk.modulation:
+                return hs_mid + gate_mlp.unsqueeze(1).tanh() * mlp_out
+            return hs_mid + mlp_out
 
         return _lf
 
     for li, blk in enumerate(transformer.layers):
-        blk.forward = _make_layer_fwd(li, orig_layers[li])
+        blk.forward = _make_layer_fwd(li, blk)
 
     def _toca_wrap_fwd(
         hidden_states: Any,
@@ -2193,23 +2301,12 @@ def install_omnigen2_toca(
         state["step_by_branch"][branch] = step + 1
         state["cur_branch"] = branch
         state["cur_step"] = step
-
-        p = int(transformer.config.patch_size)
-        h0 = hidden_states[0] if isinstance(hidden_states, (list, tuple)) else hidden_states[0]
-        gh, gw = int(h0.shape[-2]) // p, int(h0.shape[-1]) // p
-        n_noisy = gh * gw
-        n_ref = 0
-        if ref_image_hidden_states is not None and ref_image_hidden_states[0] is not None:
-            for r in ref_image_hidden_states[0]:
-                n_ref += (int(r.shape[-2]) // p) * (int(r.shape[-1]) // p)
-        n_txt = int(text_attention_mask[0].sum().item())
-        state["grid_shapes"] = [(gh, gw)]
-        state["n_noisy"] = n_noisy
-        state["seq_len"] = n_txt + n_ref + n_noisy
-        if step % max(1, int(cfg_spec.fresh_threshold)) == 0 or step >= int(cfg_spec.num_steps) - 1:
-            state["full_steps"] += 1
-        else:
-            state["toca_steps"] += 1
+        state["n_txt"] = int(text_attention_mask[0].sum().item()) if text_attention_mask is not None else 0
+        if b_idx == 0:
+            if step >= int(cfg_spec.num_steps) - 1 or (step % max(1, int(cfg_spec.fresh_threshold)) == 0):
+                stats.full_steps += 1
+            else:
+                stats.toca_steps += 1
         return orig_fwd(
             hidden_states=hidden_states,
             timestep=timestep,
@@ -2222,22 +2319,8 @@ def install_omnigen2_toca(
         )
 
     transformer.forward = _toca_wrap_fwd
-
-    class _ToCaSummary:
-        def summary(self) -> dict[str, Any]:
-            n_evals = max(1, int(state["layer_evals"]))
-            avg_keep = float(state["tok_frac_sum"] / n_evals)
-            return {
-                "model": "omnigen2",
-                "config": cfg_spec.to_dict(),
-                "full_steps": int(state["full_steps"]),
-                "toca_steps": int(state["toca_steps"]),
-                "avg_kept_ratio": round(avg_keep, 4),
-                "effective_mac_speedup": float(1.0 / max(1e-6, avg_keep)),
-            }
-
     try:
-        yield _ToCaSummary()
+        yield stats
     finally:
         transformer.forward = orig_fwd
         for blk, olf in zip(transformer.layers, orig_layers):
@@ -2347,12 +2430,12 @@ def run_omnigen2_naive_regione(
     seed: int = 0,
     cfg_spec: RegionEConfig | None = None,
 ) -> tuple[Image.Image, dict[str, Any]]:
-    """Pure-PyTorch RegionE on 50-step OmniGen2 (AVD velocity reuse + region-edited attention, zero custom C1/SCA)."""
+    """Pure-PyTorch RegionE on 28-step OmniGen2 (AVD velocity reuse + region-edited attention, zero custom C1/SCA)."""
     cfg_r = cfg_spec or RegionEConfig(
         num_inference_steps=OMNIGEN2_NUM_STEPS,
-        warmup_step=10,
-        post_step=4,
-        refresh_steps=(28,),
+        warmup_step=6,
+        post_step=2,
+        refresh_steps=(16,),
         partition_threshold=0.85,
         cache_threshold=0.03,
         erosion_dilation=True,
