@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -33,6 +34,8 @@ class GpuSketchBank:
     n_refs: int = 0
     entries: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)  # (layer_idx, ref_k) -> [1, S', H, D]
     gpu_cache: dict[str, dict[tuple[int, int], torch.Tensor]] = field(default_factory=dict)
+    ref_sha_by_k: dict[int, str] = field(default_factory=dict)
+    source_ref_hashes: tuple[str, ...] = ()
 
     def put_from_device(self, layer_idx: int, ref_k: int, k_pre: torch.Tensor) -> None:
         sk = pool_pre_rope_k(k_pre, pool_stride=self.pool_stride)
@@ -78,6 +81,8 @@ class OnlineSelectorConfig:
     qwen_fallback_mode: Literal["late25", "fresh"] = "late25"
     reuse_start_cross: int = 2
     within_anchor_step: int = 1
+    structural_guard_policy: Literal["off", "slot_identity", "slot_and_drop", "strict_set"] = "slot_and_drop"
+    anchor_step_stride: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +98,8 @@ class OnlineSelectorConfig:
             "qwen_fallback_mode": self.qwen_fallback_mode,
             "reuse_start_cross": int(self.reuse_start_cross),
             "within_anchor_step": int(self.within_anchor_step),
+            "structural_guard_policy": self.structural_guard_policy,
+            "anchor_step_stride": int(self.anchor_step_stride),
         }
 
     @classmethod
@@ -116,7 +123,197 @@ class OnlineSelectorConfig:
             within_anchor_step=int(
                 data.get("within_anchor_step", 1 if data["model"] == "flux2" else (13 if data["model"] == "omnigen2" else 14))
             ),
+            structural_guard_policy=data.get("structural_guard_policy", "slot_and_drop"),
+            anchor_step_stride=max(1, int(data.get("anchor_step_stride", 1))),
         )
+
+
+@dataclass
+class StructuralGuardResult:
+    """Deterministic structural identity and lifecycle guard outcome decoupled from drift thresholds."""
+
+    policy: str
+    lifecycle_event: Literal["unchanged", "add_ref", "drop_ref", "swap_ref", "unknown"]
+    allowed_slots: tuple[int, ...]
+    blocked_slots: tuple[int, ...]
+    blocked_reasons: dict[int, str]
+    removed_source_hashes: tuple[str, ...]
+    added_current_hashes: tuple[str, ...]
+    force_full_fresh: bool
+    force_reason: str
+    stale_ref_reads: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy,
+            "lifecycle_event": self.lifecycle_event,
+            "allowed_slots": list(self.allowed_slots),
+            "blocked_slots": list(self.blocked_slots),
+            "blocked_reasons": {str(k): str(v) for k, v in self.blocked_reasons.items()},
+            "removed_source_hashes": list(self.removed_source_hashes),
+            "added_current_hashes": list(self.added_current_hashes),
+            "force_full_fresh": bool(self.force_full_fresh),
+            "force_reason": self.force_reason,
+            "stale_ref_reads": int(self.stale_ref_reads),
+        }
+
+
+def compute_bank_version(
+    source_ref_hashes: tuple[str, ...] | list[str],
+    capture_indices: tuple[int, ...] | list[int],
+    payload_dtype: str,
+) -> str:
+    """Return a deterministic 16-hex version fingerprint for a captured KV bank."""
+    payload = f"{tuple(str(h) for h in source_ref_hashes)}|{tuple(sorted(int(x) for x in capture_indices))}|{payload_dtype}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def evaluate_structural_guard(
+    *,
+    n_refs: int,
+    current_hashes: list[str] | tuple[str, ...] | None,
+    bank_present_refs: set[int],
+    bank_ref_lens: dict[int, int],
+    current_ref_tokens: list[int] | tuple[int, ...] | None,
+    bank_ref_sha_by_k: dict[int, str] | None,
+    bank_source_ref_hashes: tuple[str, ...] | list[str] | None,
+    policy: Literal["off", "slot_identity", "slot_and_drop", "strict_set"] = "slot_and_drop",
+) -> StructuralGuardResult:
+    """Evaluate per-slot identity and source-set lifecycle changes deterministically before drift routing."""
+    cur_h = tuple(str(h) for h in current_hashes) if current_hashes else ()
+    src_h = tuple(str(h) for h in bank_source_ref_hashes) if bank_source_ref_hashes else ()
+    sha_map = {int(k): str(v) for k, v in (bank_ref_sha_by_k or {}).items()}
+
+    allowed: list[int] = []
+    blocked: list[int] = []
+    blocked_reasons: dict[int, str] = {}
+
+    for k in range(max(0, int(n_refs))):
+        if k not in bank_present_refs:
+            blocked.append(k)
+            blocked_reasons[k] = "missing_in_bank"
+            continue
+        if current_ref_tokens is not None and k < len(current_ref_tokens) and k in bank_ref_lens:
+            if int(bank_ref_lens[k]) != int(current_ref_tokens[k]):
+                blocked.append(k)
+                blocked_reasons[k] = "token_len_mismatch"
+                continue
+        if policy != "off" and sha_map and cur_h and k < len(cur_h):
+            expected_sha = sha_map.get(k)
+            if expected_sha is not None and expected_sha != cur_h[k]:
+                blocked.append(k)
+                blocked_reasons[k] = "hash_mismatch"
+                continue
+        allowed.append(k)
+
+    removed: tuple[str, ...] = ()
+    added: tuple[str, ...] = ()
+    lifecycle_event: Literal["unchanged", "add_ref", "drop_ref", "swap_ref", "unknown"] = "unknown"
+    if src_h and cur_h:
+        cur_set = set(cur_h)
+        src_set = set(src_h)
+        removed = tuple(h for h in src_h if h not in cur_set)
+        added = tuple(h for h in cur_h if h not in src_set)
+        if not removed and not added:
+            lifecycle_event = "unchanged"
+        elif added and not removed:
+            lifecycle_event = "add_ref"
+        elif removed and not added:
+            lifecycle_event = "drop_ref"
+        else:
+            lifecycle_event = "swap_ref"
+
+    force_full_fresh = False
+    force_reason = ""
+    if not bank_present_refs:
+        force_full_fresh = True
+        force_reason = "empty_bank"
+    elif policy == "slot_and_drop" and lifecycle_event == "drop_ref":
+        force_full_fresh = True
+        force_reason = "drop_ref_companion_removed"
+    elif policy == "strict_set" and removed:
+        force_full_fresh = True
+        force_reason = "source_ref_set_removed"
+
+    return StructuralGuardResult(
+        policy=str(policy),
+        lifecycle_event=lifecycle_event,
+        allowed_slots=tuple(allowed),
+        blocked_slots=tuple(blocked),
+        blocked_reasons=blocked_reasons,
+        removed_source_hashes=removed,
+        added_current_hashes=added,
+        force_full_fresh=force_full_fresh,
+        force_reason=force_reason,
+        stale_ref_reads=0,
+    )
+
+
+def apply_structural_guard_to_decision(
+    decision: OnlineDecision,
+    guard: StructuralGuardResult,
+    mode: str,
+) -> OnlineDecision:
+    """Enforce deterministic structural guard constraints on a cross-round OnlineDecision."""
+    if mode != "cross":
+        guard_dict = {
+            **guard.to_dict(),
+            "stale_ref_reads": 0,
+            "final_reuse_refs": list(decision.reuse_refs),
+            "final_fallback_mode": decision.fallback_mode,
+        }
+        return OnlineDecision(
+            per_ref_scores=dict(decision.per_ref_scores),
+            sensitive_ref=decision.sensitive_ref,
+            heterogeneity_ratio=decision.heterogeneity_ratio,
+            reuse_refs=decision.reuse_refs,
+            fresh_refs=decision.fresh_refs,
+            fallback_mode=decision.fallback_mode,
+            selected_anchor_idx=decision.selected_anchor_idx,
+            gpu_sketch_ms=decision.gpu_sketch_ms,
+            scalar_sync_ms=decision.scalar_sync_ms,
+            plan_update_ms=decision.plan_update_ms,
+            total_probe_ms=decision.total_probe_ms,
+            structural_guard=guard_dict,
+        )
+
+    blocked_set = set(guard.blocked_slots)
+    if guard.force_full_fresh:
+        new_reuse: tuple[int, ...] = ()
+        new_fresh = tuple(sorted(set(decision.fresh_refs) | set(decision.reuse_refs)))
+        new_fb: Literal["none", "late25", "full_fresh"] = "full_fresh"
+    elif decision.fallback_mode == "full_fresh" or not decision.reuse_refs:
+        new_reuse = ()
+        new_fresh = tuple(sorted(set(decision.fresh_refs) | set(decision.reuse_refs)))
+        new_fb = "full_fresh"
+    else:
+        kept = [int(k) for k in decision.reuse_refs if int(k) not in blocked_set]
+        dropped = [int(k) for k in decision.reuse_refs if int(k) in blocked_set]
+        new_reuse = tuple(kept)
+        new_fresh = tuple(sorted(set(decision.fresh_refs) | set(dropped)))
+        new_fb = "full_fresh" if not kept else decision.fallback_mode
+
+    stale_reads = sum(1 for k in new_reuse if int(k) in blocked_set)
+    guard_dict = {
+        **guard.to_dict(),
+        "stale_ref_reads": int(stale_reads),
+        "final_reuse_refs": list(new_reuse),
+        "final_fallback_mode": new_fb,
+    }
+    return OnlineDecision(
+        per_ref_scores=dict(decision.per_ref_scores),
+        sensitive_ref=decision.sensitive_ref,
+        heterogeneity_ratio=decision.heterogeneity_ratio,
+        reuse_refs=new_reuse,
+        fresh_refs=new_fresh,
+        fallback_mode=new_fb,
+        selected_anchor_idx=decision.selected_anchor_idx,
+        gpu_sketch_ms=decision.gpu_sketch_ms,
+        scalar_sync_ms=decision.scalar_sync_ms,
+        plan_update_ms=decision.plan_update_ms,
+        total_probe_ms=decision.total_probe_ms,
+        structural_guard=guard_dict,
+    )
 
 
 @dataclass
@@ -132,6 +329,7 @@ class OnlineDecision:
     scalar_sync_ms: float = 0.0
     plan_update_ms: float = 0.0
     total_probe_ms: float = 0.0
+    structural_guard: dict[str, Any] | None = None
 
 
 def decide_per_ref_action(

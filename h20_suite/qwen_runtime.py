@@ -10,14 +10,16 @@ import math
 import time
 import types
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Literal
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-from diffusers import QwenImageEditPlusPipeline
+from diffusers import FlowMatchEulerDiscreteScheduler, QwenImageEditPlusPipeline
 from diffusers.models.transformers import transformer_qwenimage as native
 from PIL import Image
+from safetensors.torch import load_file as safetensors_load_file
 
 from .env_paths import verify_zero_offload
 from .fused_int8_rope import (
@@ -34,13 +36,45 @@ from .fused_int8_rope import (
     triton_int8_dequant_rope_k_and_v_scatter,
 )
 from .metrics import rgb_sha256
-from .online_selector import GpuOnlineDriftObserver, GpuSketchBank, OnlineDecision, OnlineSelectorConfig
+from .online_selector import (
+    GpuOnlineDriftObserver,
+    GpuSketchBank,
+    OnlineDecision,
+    OnlineSelectorConfig,
+    apply_structural_guard_to_decision,
+    compute_bank_version,
+    evaluate_structural_guard,
+)
 
 Action = Literal["fresh", "within", "cross"]
 SupplyMode = Literal["native", "resident", "sync_h2d_bf16", "async_h2d_bf16", "async_h2d_int8"]
 
 TOTAL_STEPS = 28
 BRANCHES = 2
+
+QWEN_LIGHTNING8_STEPS = 8
+QWEN_LIGHTNING8_BRANCHES = 1
+QWEN_LIGHTNING8_PROBE_STEP = 2
+QWEN_LIGHTNING8_WITHIN_ANCHOR_STEP = 3
+QWEN_LIGHTNING8_LATE50_START_STEP = 4
+QWEN_LIGHTNING8_LATE25_START_STEP = 6
+QWEN_LIGHTNING8_LATE50_CALLS: tuple[int, ...] = (4, 5, 6, 7)
+QWEN_LIGHTNING_8STEP_SCHEDULER_CONFIG: dict[str, Any] = {
+    "base_image_seq_len": 256,
+    "base_shift": math.log(3),
+    "invert_sigmas": False,
+    "max_image_seq_len": 8192,
+    "max_shift": math.log(3),
+    "num_train_timesteps": 1000,
+    "shift": 1.0,
+    "shift_terminal": None,
+    "stochastic_sampling": False,
+    "time_shift_type": "exponential",
+    "use_beta_sigmas": False,
+    "use_dynamic_shifting": True,
+    "use_exponential_sigmas": False,
+    "use_karras_sigmas": False,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +106,195 @@ def load_qwen_pipeline(model_path: str, *, device: str = "cuda:0") -> tuple[Qwen
         "static_alloc_mib": static_mib,
         **offload,
     }
+
+
+def build_qwen_lightning8_scheduler() -> Any:
+    """Build FlowMatchEulerDiscreteScheduler configured for Qwen-Image-Edit-2509-Lightning 8-step inference."""
+    return FlowMatchEulerDiscreteScheduler.from_config(QWEN_LIGHTNING_8STEP_SCHEDULER_CONFIG)
+
+
+def _strip_qwen_lora_prefixes(key: str) -> str:
+    prefixes = ("base_model.model.", "transformer.", "diffusion_model.")
+    changed = True
+    while changed:
+        changed = False
+        for pref in prefixes:
+            if key.startswith(pref):
+                key = key[len(pref) :]
+                changed = True
+    return key
+
+
+def fuse_qwen_lightning_lora_into_transformer(
+    transformer: torch.nn.Module,
+    lora_path: str | Path,
+    *,
+    lora_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Fuse PEFT or Kohya/ComfyUI LoRA weights (and optional .diff/.diff_b) directly into transformer in-place."""
+    lora_file = Path(lora_path)
+    state_dict = safetensors_load_file(str(lora_file), device="cpu")
+    modules = dict(transformer.named_modules())
+
+    buckets: dict[str, dict[str, tuple[str, torch.Tensor]]] = {}
+    unmatched_keys: list[str] = []
+
+    suffix_slots = (
+        (".lora_A.weight", "down"),
+        (".lora_B.weight", "up"),
+        (".lora_down.weight", "down"),
+        (".lora_up.weight", "up"),
+        (".alpha", "alpha"),
+        (".diff_b", "diff_b"),
+        (".diff", "diff"),
+    )
+
+    for raw_key, tensor in state_dict.items():
+        norm_key = _strip_qwen_lora_prefixes(raw_key)
+        matched_slot: str | None = None
+        mod_name = ""
+        for suffix, slot in suffix_slots:
+            if norm_key.endswith(suffix):
+                mod_name = norm_key[: -len(suffix)]
+                matched_slot = slot
+                break
+        if matched_slot is None or not mod_name or mod_name not in modules:
+            unmatched_keys.append(raw_key)
+            continue
+        mod_bucket = buckets.setdefault(mod_name, {})
+        if matched_slot in mod_bucket:
+            unmatched_keys.append(raw_key)
+            continue
+        mod_bucket[matched_slot] = (raw_key, tensor)
+
+    validated_loras: list[tuple[str, torch.nn.Module, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
+    validated_diffs: list[tuple[str, torch.nn.Module, torch.Tensor]] = []
+    validated_diff_bs: list[tuple[str, torch.nn.Module, torch.Tensor]] = []
+
+    for mod_name, entry in buckets.items():
+        mod = modules[mod_name]
+        has_down = "down" in entry
+        has_up = "up" in entry
+        if has_down and has_up:
+            if getattr(mod, "weight", None) is None:
+                unmatched_keys.extend([entry["down"][0], entry["up"][0]])
+                if "alpha" in entry:
+                    unmatched_keys.append(entry["alpha"][0])
+            else:
+                alpha_ten = entry["alpha"][1] if "alpha" in entry else None
+                validated_loras.append((mod_name, mod, entry["down"][1], entry["up"][1], alpha_ten))
+        else:
+            if has_down:
+                unmatched_keys.append(entry["down"][0])
+            if has_up:
+                unmatched_keys.append(entry["up"][0])
+            if "alpha" in entry:
+                unmatched_keys.append(entry["alpha"][0])
+
+        if "diff" in entry:
+            if getattr(mod, "weight", None) is None:
+                unmatched_keys.append(entry["diff"][0])
+            else:
+                validated_diffs.append((mod_name, mod, entry["diff"][1]))
+
+        if "diff_b" in entry:
+            if getattr(mod, "bias", None) is None:
+                unmatched_keys.append(entry["diff_b"][0])
+            else:
+                validated_diff_bs.append((mod_name, mod, entry["diff_b"][1]))
+
+    if unmatched_keys:
+        raise RuntimeError(
+            f"Unmatched LoRA keys ({len(unmatched_keys)}) while fusing {lora_file}: {unmatched_keys[:10]}"
+        )
+
+    fused_modules = 0
+    fused_diffs = 0
+    with torch.no_grad():
+        for mod_name, mod, down_t, up_t, alpha_t in validated_loras:
+            rank = int(down_t.shape[0])
+            if rank <= 0:
+                raise RuntimeError(f"Invalid LoRA rank {rank} for module {mod_name}")
+            if alpha_t is not None:
+                if alpha_t.numel() != 1:
+                    raise RuntimeError(f"Expected scalar alpha for module {mod_name}, got shape {tuple(alpha_t.shape)}")
+                scale = (float(alpha_t.item()) / float(rank)) * float(lora_scale)
+            else:
+                scale = float(lora_scale)
+            w = mod.weight
+            delta = (
+                up_t.to(device=w.device, dtype=torch.float32) @ down_t.to(device=w.device, dtype=torch.float32)
+            ) * scale
+            if w.shape != delta.shape:
+                raise RuntimeError(
+                    f"LoRA shape mismatch on {mod_name}.weight: expected {tuple(w.shape)}, got {tuple(delta.shape)}"
+                )
+            w.data.add_(delta.to(dtype=w.dtype))
+            fused_modules += 1
+
+        for mod_name, mod, diff_t in validated_diffs:
+            w = mod.weight
+            if w.shape != diff_t.shape:
+                raise RuntimeError(
+                    f"LoRA .diff shape mismatch on {mod_name}.weight: expected {tuple(w.shape)}, got {tuple(diff_t.shape)}"
+                )
+            w.data.add_(diff_t.to(device=w.device, dtype=w.dtype))
+            fused_diffs += 1
+
+        for mod_name, mod, diff_b_t in validated_diff_bs:
+            b = mod.bias
+            if b.shape != diff_b_t.shape:
+                raise RuntimeError(
+                    f"LoRA .diff_b shape mismatch on {mod_name}.bias: expected {tuple(b.shape)}, got {tuple(diff_b_t.shape)}"
+                )
+            b.data.add_(diff_b_t.to(device=b.device, dtype=b.dtype))
+            fused_diffs += 1
+
+    if fused_modules == 0 and fused_diffs == 0:
+        raise RuntimeError(f"No LoRA weights or diffs were fused from {lora_file}")
+
+    return {
+        "backend": "direct_safetensors_inplace",
+        "lora_path": str(lora_path),
+        "fused_modules": fused_modules,
+        "fused_diffs": fused_diffs,
+        "unmatched_keys": [],
+        "lora_scale": float(lora_scale),
+    }
+
+
+def fuse_qwen_lightning_lora(
+    pipe: Any,
+    lora_path: str | Path,
+    *,
+    lora_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Fuse Qwen-Image-Edit-2509-Lightning LoRA into ``pipe.transformer`` in-place."""
+    return fuse_qwen_lightning_lora_into_transformer(pipe.transformer, lora_path, lora_scale=lora_scale)
+
+
+def load_qwen_lightning8_pipeline(
+    model_path: str | Path,
+    lora_path: str | Path,
+    *,
+    device: str = "cuda:0",
+) -> tuple[QwenImageEditPlusPipeline, dict[str, Any]]:
+    """Load Qwen-Image-Edit-2509, swap to Lightning 8-step scheduler, and fuse Lightning LoRA in-place."""
+    pipe, load_info = load_qwen_pipeline(str(model_path), device=device)
+    pipe.scheduler = build_qwen_lightning8_scheduler()
+    fusion_info = fuse_qwen_lightning_lora(pipe, lora_path, lora_scale=1.0)
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(dev)
+    load_info.update(
+        {
+            "lora_fusion": fusion_info,
+            "scheduler_type": "FlowMatchEulerDiscreteScheduler(exponential, shift=log3)",
+            "lightning_steps": QWEN_LIGHTNING8_STEPS,
+            "lightning_cfg": 1.0,
+        }
+    )
+    return pipe, load_info
 
 
 # ---------------------------------------------------------------------------
@@ -237,12 +460,14 @@ class QwenZeroDriftFrontendCache:
         self.c1_misses = 0
         self.vit_hits = 0
         self.vit_misses = 0
+        self.vit_partial_bypasses = 0
 
     def reset_stats(self) -> None:
         self.c1_hits = 0
         self.c1_misses = 0
         self.vit_hits = 0
         self.vit_misses = 0
+        self.vit_partial_bypasses = 0
 
     def get_c1(self, ref_sha256: str, vae_area: int) -> torch.Tensor | None:
         val = self._c1.get((str(ref_sha256), int(vae_area)))
@@ -259,6 +484,11 @@ class QwenZeroDriftFrontendCache:
         else:
             t = t.to(device="cpu")
         self._c1[(str(ref_sha256), int(vae_area))] = t
+
+    def peek_vit(self, image_key: str, thw: tuple[int, int, int], *, variant: tuple[Any, ...] | None = None) -> Any:
+        """Look up a cached ViT entry without mutating hit/miss counters."""
+        key: tuple[Any, ...] = (str(image_key), thw) if variant is None else (str(image_key), thw, variant)
+        return self._vit.get(key)
 
     def get_vit(self, image_key: str, thw: tuple[int, int, int], *, variant: tuple[Any, ...] | None = None) -> Any:
         key: tuple[Any, ...] = (str(image_key), thw) if variant is None else (str(image_key), thw, variant)
@@ -292,6 +522,7 @@ class QwenZeroDriftFrontendCache:
             "vit_entries": len(self._vit),
             "vit_hits": self.vit_hits,
             "vit_misses": self.vit_misses,
+            "vit_partial_bypasses": self.vit_partial_bypasses,
             "vit_hit_rate": self.vit_hits / vit_tot if vit_tot else 0.0,
         }
 
@@ -303,6 +534,7 @@ def install_vit_cache_hook(
     *,
     active_image_hashes: list[str] | None = None,
     populate: bool = True,
+    require_batch_exact: bool = False,
     timer_callback: Callable[[float, float], None] | None = None,
 ):
     """Wrap Qwen2.5-VL ``visual`` module to cache per-image ViT embeddings without changing LM forward."""
@@ -334,56 +566,99 @@ def install_vit_cache_hook(
             use_explicit = active_image_hashes is not None and len(active_image_hashes) == n_imgs
             out_parts: list[Any] = [None] * n_imgs
             misses: list[tuple[int, str, tuple[int, int, int], int, torch.Tensor, torch.Tensor]] = []
-            cursor = 0
-            for idx, cnt in enumerate(counts):
-                cnt_int = int(cnt)
-                hs_i = hidden_states[cursor : cursor + cnt_int]
-                cursor += cnt_int
-                thw_i = grid_thw[idx : idx + 1]
-                thw_key = (int(thw_i[0, 0].item()), int(thw_i[0, 1].item()), int(thw_i[0, 2].item()))
-                img_key = active_image_hashes[idx] if use_explicit else _tensor_blake2b(hs_i)  # type: ignore[index]
-                hit = cache.get_vit(img_key, thw_key, variant=variant)
-                if hit is not None:
-                    out_parts[idx] = _move_vit_value(hit, dev)
-                else:
-                    misses.append((idx, img_key, thw_key, cnt_int, hs_i, thw_i))
-
-            if misses:
-                if len(misses) == n_imgs:
-                    raw_batched = orig_forward(hidden_states, grid_thw=grid_thw, **kwargs)
-                else:
-                    miss_hs = torch.cat([m[4] for m in misses], dim=0)
-                    miss_thw = torch.cat([m[5] for m in misses], dim=0)
-                    raw_batched = orig_forward(miss_hs, grid_thw=miss_thw, **kwargs)
-
-                merge_sz = int(
-                    getattr(
-                        visual_module,
-                        "spatial_merge_size",
-                        getattr(getattr(visual_module, "config", None), "spatial_merge_size", 2),
-                    )
-                )
-                merge_sq = max(1, merge_sz * merge_sz)
-                counts_raw = [m[3] for m in misses]
-                counts_merged = [max(1, c // merge_sq) if (c % merge_sq == 0) else c for c in counts_raw]
-                packed_batched = _pack_vit_raw(raw_batched)
-                split_parts = _split_vit_batched_value(packed_batched, counts_raw, counts_merged)
-                if split_parts is not None:
-                    for (idx, img_key, thw_key, *_), part in zip(misses, split_parts):
-                        if populate:
-                            cache.put_vit(img_key, thw_key, part, variant=variant)
-                        out_parts[idx] = part
-                    out = raw_batched if len(misses) == n_imgs else _reassemble_vit_parts(out_parts)
-                else:
-                    for idx, img_key, thw_key, _, hs_i, thw_i in misses:
-                        raw = orig_forward(hs_i, grid_thw=thw_i, **kwargs)
-                        packed = _pack_vit_raw(raw)
-                        if populate:
-                            cache.put_vit(img_key, thw_key, packed, variant=variant)
-                        out_parts[idx] = packed
+            if require_batch_exact:
+                eff_variant: tuple[Any, ...] = (variant, ("batch_counts", tuple(int(c) for c in counts)))
+                all_items: list[tuple[int, str, tuple[int, int, int], int]] = []
+                cursor = 0
+                for idx, cnt in enumerate(counts):
+                    cnt_int = int(cnt)
+                    hs_i = hidden_states[cursor : cursor + cnt_int]
+                    cursor += cnt_int
+                    thw_i = grid_thw[idx : idx + 1]
+                    thw_key = (int(thw_i[0, 0].item()), int(thw_i[0, 1].item()), int(thw_i[0, 2].item()))
+                    img_key = active_image_hashes[idx] if use_explicit else _tensor_blake2b(hs_i)  # type: ignore[index]
+                    all_items.append((idx, img_key, thw_key, cnt_int))
+                    hit = cache.peek_vit(img_key, thw_key, variant=eff_variant)
+                    if hit is not None:
+                        out_parts[idx] = _move_vit_value(hit, dev)
+                    else:
+                        misses.append((idx, img_key, thw_key, cnt_int, hs_i, thw_i))
+                if not misses:
+                    cache.vit_hits += n_imgs
                     out = _reassemble_vit_parts(out_parts)
+                else:
+                    if len(misses) < n_imgs:
+                        cache.vit_partial_bypasses += 1
+                    cache.vit_misses += n_imgs
+                    raw_batched = orig_forward(hidden_states, grid_thw=grid_thw, **kwargs)
+                    if populate:
+                        merge_sz = int(
+                            getattr(
+                                visual_module,
+                                "spatial_merge_size",
+                                getattr(getattr(visual_module, "config", None), "spatial_merge_size", 2),
+                            )
+                        )
+                        merge_sq = max(1, merge_sz * merge_sz)
+                        counts_raw = [item[3] for item in all_items]
+                        counts_merged = [max(1, c // merge_sq) if (c % merge_sq == 0) else c for c in counts_raw]
+                        packed_batched = _pack_vit_raw(raw_batched)
+                        split_parts = _split_vit_batched_value(packed_batched, counts_raw, counts_merged)
+                        if split_parts is not None:
+                            for (_, img_key, thw_key, _), part in zip(all_items, split_parts):
+                                cache.put_vit(img_key, thw_key, part, variant=eff_variant)
+                    out = raw_batched
             else:
-                out = _reassemble_vit_parts(out_parts)
+                cursor = 0
+                for idx, cnt in enumerate(counts):
+                    cnt_int = int(cnt)
+                    hs_i = hidden_states[cursor : cursor + cnt_int]
+                    cursor += cnt_int
+                    thw_i = grid_thw[idx : idx + 1]
+                    thw_key = (int(thw_i[0, 0].item()), int(thw_i[0, 1].item()), int(thw_i[0, 2].item()))
+                    img_key = active_image_hashes[idx] if use_explicit else _tensor_blake2b(hs_i)  # type: ignore[index]
+                    hit = cache.get_vit(img_key, thw_key, variant=variant)
+                    if hit is not None:
+                        out_parts[idx] = _move_vit_value(hit, dev)
+                    else:
+                        misses.append((idx, img_key, thw_key, cnt_int, hs_i, thw_i))
+
+                if misses:
+                    if len(misses) == n_imgs:
+                        raw_batched = orig_forward(hidden_states, grid_thw=grid_thw, **kwargs)
+                    else:
+                        miss_hs = torch.cat([m[4] for m in misses], dim=0)
+                        miss_thw = torch.cat([m[5] for m in misses], dim=0)
+                        raw_batched = orig_forward(miss_hs, grid_thw=miss_thw, **kwargs)
+
+                    merge_sz = int(
+                        getattr(
+                            visual_module,
+                            "spatial_merge_size",
+                            getattr(getattr(visual_module, "config", None), "spatial_merge_size", 2),
+                        )
+                    )
+                    merge_sq = max(1, merge_sz * merge_sz)
+                    counts_raw = [m[3] for m in misses]
+                    counts_merged = [max(1, c // merge_sq) if (c % merge_sq == 0) else c for c in counts_raw]
+                    packed_batched = _pack_vit_raw(raw_batched)
+                    split_parts = _split_vit_batched_value(packed_batched, counts_raw, counts_merged)
+                    if split_parts is not None:
+                        for (idx, img_key, thw_key, *_), part in zip(misses, split_parts):
+                            if populate:
+                                cache.put_vit(img_key, thw_key, part, variant=variant)
+                            out_parts[idx] = part
+                        out = raw_batched if len(misses) == n_imgs else _reassemble_vit_parts(out_parts)
+                    else:
+                        for idx, img_key, thw_key, _, hs_i, thw_i in misses:
+                            raw = orig_forward(hs_i, grid_thw=thw_i, **kwargs)
+                            packed = _pack_vit_raw(raw)
+                            if populate:
+                                cache.put_vit(img_key, thw_key, packed, variant=variant)
+                            out_parts[idx] = packed
+                        out = _reassemble_vit_parts(out_parts)
+                else:
+                    out = _reassemble_vit_parts(out_parts)
 
         cuda_s = 0.0
         if ev0 is not None:
@@ -512,8 +787,11 @@ def build_qwen_schedule(
             warmup, refresh = 8, {8, 15, 22}
         elif arm_name == "Within-R1":
             warmup, refresh = 8, {8}
-        else:  # Within-Late50: dense 0..13, refresh 14, reuse 15..27
+        elif steps == TOTAL_STEPS:  # Within-Late50: dense 0..13, refresh 14, reuse 15..27
             warmup, refresh = 14, {14}
+        else:
+            warmup = max(1, steps // 2 - 1)
+            refresh = {warmup}
         last_refresh = {b: warmup - 1 for b in range(branches)}
         for s in range(warmup, steps):
             for b in range(branches):
@@ -536,9 +814,17 @@ def build_qwen_schedule(
         if arm_name == "Cross-R3":
             warmup, refresh = 8, {8, 15, 22}
         elif arm_name == "Cross-SameStep-Late50":
-            warmup, refresh = 14, {14}
+            if steps == TOTAL_STEPS:
+                warmup, refresh = 14, {14}
+            else:
+                warmup = max(1, steps // 2 - 1)
+                refresh = {warmup}
         elif arm_name == "Cross-SameStep-Late25":
-            warmup, refresh = 21, {21}
+            if steps == TOTAL_STEPS:
+                warmup, refresh = 21, {21}
+            else:
+                warmup = max(1, (3 * steps) // 4 - 1)
+                refresh = {warmup}
         else:
             warmup, refresh = 8, {8}
         for s in range(warmup, steps):
@@ -575,7 +861,8 @@ def build_qwen_schedule(
                 actions[s][b][0] = "cross"
                 origins[s][b][0] = s
     elif arm_name == "Cross-SameStep-Late50-All":
-        for s in range(14, steps):
+        start = 14 if steps == TOTAL_STEPS else max(1, steps // 2)
+        for s in range(start, steps):
             for b in range(branches):
                 for k in range(n_refs):
                     actions[s][b][k] = "cross"
@@ -632,6 +919,96 @@ def build_qwen_swap_schedule(
     )
 
 
+def remap_schedule_cross_origins_strided(
+    schedule: ArmSchedule,
+    *,
+    start_step: int,
+    stride: int,
+) -> ArmSchedule:
+    """Remap cross-round KV origin steps to a temporal stride grid while keeping per-ref actions identical."""
+    eff_stride = int(stride)
+    if eff_stride < 1:
+        raise ValueError(f"anchor_step_stride must be >= 1, got {stride}")
+    if eff_stride == 1:
+        return schedule
+    eff_start = int(start_step)
+    new_origins: list[tuple[tuple[int | None, ...], ...]] = []
+    for s in range(schedule.steps):
+        br_rows: list[tuple[int | None, ...]] = []
+        for b in range(schedule.branches):
+            ref_vals: list[int | None] = []
+            for k in range(schedule.n_refs):
+                act = schedule.actions[s][b][k]
+                orig = schedule.origins[s][b][k]
+                if act == "cross" and orig is not None and s >= eff_start:
+                    ref_vals.append(eff_start + ((s - eff_start) // eff_stride) * eff_stride)
+                else:
+                    ref_vals.append(orig)
+            br_rows.append(tuple(ref_vals))
+        new_origins.append(tuple(br_rows))
+    return ArmSchedule(
+        name=schedule.name,
+        steps=schedule.steps,
+        branches=schedule.branches,
+        n_refs=schedule.n_refs,
+        actions=schedule.actions,
+        origins=tuple(new_origins),
+        bank_source=schedule.bank_source,
+        recompute_layers=schedule.recompute_layers,
+        retire_steps_by_ref=schedule.retire_steps_by_ref,
+    )
+
+
+def build_3way_qwen_schedule(
+    name: str,
+    n_refs: int,
+    ref_actions: tuple[str, ...] | list[str],
+    *,
+    start_step: int = 15,
+    within_anchor_step: int = 14,
+    steps: int = TOTAL_STEPS,
+    branches: int = BRANCHES,
+    anchor_step_stride: int = 1,
+) -> ArmSchedule:
+    """Build an explicit per-ref 3-source (cross | within | fresh) Qwen schedule."""
+    if len(ref_actions) != int(n_refs):
+        raise ValueError(f"Expected {n_refs} ref_actions, got {len(ref_actions)}")
+    eff_stride = int(anchor_step_stride)
+    if eff_stride < 1:
+        raise ValueError(f"anchor_step_stride must be >= 1, got {anchor_step_stride}")
+    for act in ref_actions:
+        if act not in ("cross", "within", "fresh"):
+            raise ValueError(f"Unsupported 3-way ref action: {act!r}")
+    actions: list[list[list[Action]]] = [
+        [["fresh" for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)
+    ]
+    origins: list[list[list[int | None]]] = [
+        [[None for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)
+    ]
+    eff_start = max(0, min(int(start_step), steps))
+    eff_anc = max(0, min(int(within_anchor_step), max(0, eff_start - 1)))
+    has_cross = False
+    for s in range(eff_start, steps):
+        for b in range(branches):
+            for k, act in enumerate(ref_actions):
+                if act == "cross":
+                    has_cross = True
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = eff_start + ((s - eff_start) // eff_stride) * eff_stride
+                elif act == "within":
+                    actions[s][b][k] = "within"
+                    origins[s][b][k] = eff_anc
+    return ArmSchedule(
+        name=name,
+        steps=steps,
+        branches=branches,
+        n_refs=n_refs,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        bank_source="same_asset" if has_cross else "none",
+    )
+
+
 def mutate_qwen_schedule_from_decision(
     base_schedule: ArmSchedule,
     decision: OnlineDecision,
@@ -650,13 +1027,16 @@ def mutate_qwen_schedule_from_decision(
 
     if decision.fallback_mode != "full_fresh":
         if cfg.mode == "cross":
-            start_s = 22 if decision.fallback_mode == "late25" else int(cfg.reuse_start_cross)
+            late25_s = 22 if steps == TOTAL_STEPS else max(int(cfg.probe_step) + 1, (3 * steps) // 4)
+            start_s = late25_s if decision.fallback_mode == "late25" else int(cfg.reuse_start_cross)
+            stride = max(1, int(getattr(cfg, "anchor_step_stride", 1)))
             for s in range(start_s, steps):
+                orig_s = start_s + ((s - start_s) // stride) * stride
                 for b in range(branches):
                     for k in decision.reuse_refs:
                         if 0 <= k < n_refs:
                             actions[s][b][k] = "cross"
-                            origins[s][b][k] = s
+                            origins[s][b][k] = orig_s
         else:
             anc_s = int(cfg.within_anchor_step)
             for s in range(anc_s + 1, steps):
@@ -684,61 +1064,36 @@ def _sanitize_qwen_decision_against_bank(
     cross_bank: PreRopeQwenKVBank | None,
     group_sizes: list[int] | None,
     mode: str,
+    *,
+    current_hashes: list[str] | tuple[str, ...] | None = None,
+    guard_policy: Literal["off", "slot_identity", "slot_and_drop", "strict_set"] = "slot_and_drop",
 ) -> OnlineDecision:
-    """Drop any cross-reuse refs missing from ``cross_bank`` or having mismatched VAE token counts."""
-    if mode != "cross" or decision.fallback_mode == "full_fresh" or not decision.reuse_refs:
+    """Apply deterministic structural identity/version guard and VAE token check against ``cross_bank``."""
+    if mode != "cross":
         return decision
-    if cross_bank is None or not cross_bank.entries:
-        merged_fresh = tuple(sorted(set(decision.fresh_refs) | set(decision.reuse_refs)))
-        return OnlineDecision(
-            per_ref_scores=dict(decision.per_ref_scores),
-            sensitive_ref=decision.sensitive_ref,
-            heterogeneity_ratio=decision.heterogeneity_ratio,
-            reuse_refs=(),
-            fresh_refs=merged_fresh,
-            fallback_mode="full_fresh",
-            selected_anchor_idx=decision.selected_anchor_idx,
-            gpu_sketch_ms=decision.gpu_sketch_ms,
-            scalar_sync_ms=decision.scalar_sync_ms,
-            plan_update_ms=decision.plan_update_ms,
-            total_probe_ms=decision.total_probe_ms,
-        )
-
     bank_ref_lens: dict[int, int] = {}
-    for (_, _, ref_k), val in cross_bank.entries.items():
-        rk = int(ref_k)
-        if rk not in bank_ref_lens:
-            bank_ref_lens[rk] = int(val.seq_len) if isinstance(val, PreRopeInt8KV) else int(val[0].shape[1])
-
-    kept: list[int] = []
-    dropped: list[int] = []
-    for k in decision.reuse_refs:
-        ki = int(k)
-        blen = bank_ref_lens.get(ki)
-        len_ok = blen is not None and (
-            group_sizes is None or (ki + 1 < len(group_sizes) and int(blen) == int(group_sizes[ki + 1]))
-        )
-        if len_ok:
-            kept.append(ki)
-        else:
-            dropped.append(ki)
-    if not dropped:
-        return decision
-
-    new_fresh = tuple(sorted(set(decision.fresh_refs) | set(dropped)))
-    return OnlineDecision(
-        per_ref_scores=dict(decision.per_ref_scores),
-        sensitive_ref=decision.sensitive_ref,
-        heterogeneity_ratio=decision.heterogeneity_ratio,
-        reuse_refs=tuple(kept),
-        fresh_refs=new_fresh,
-        fallback_mode="full_fresh" if not kept else decision.fallback_mode,
-        selected_anchor_idx=decision.selected_anchor_idx,
-        gpu_sketch_ms=decision.gpu_sketch_ms,
-        scalar_sync_ms=decision.scalar_sync_ms,
-        plan_update_ms=decision.plan_update_ms,
-        total_probe_ms=decision.total_probe_ms,
+    if cross_bank is not None and cross_bank.entries:
+        for (_, _, ref_k), val in cross_bank.entries.items():
+            rk = int(ref_k)
+            if rk not in bank_ref_lens:
+                bank_ref_lens[rk] = int(val.seq_len) if isinstance(val, PreRopeInt8KV) else int(val[0].shape[1])
+    cur_ref_tokens = list(group_sizes[1:]) if group_sizes is not None and len(group_sizes) > 1 else None
+    n_refs = (
+        len(cur_ref_tokens)
+        if cur_ref_tokens is not None
+        else (len(current_hashes) if current_hashes is not None else len(decision.per_ref_scores))
     )
+    guard = evaluate_structural_guard(
+        n_refs=n_refs,
+        current_hashes=current_hashes,
+        bank_present_refs=set(bank_ref_lens.keys()),
+        bank_ref_lens=bank_ref_lens,
+        current_ref_tokens=cur_ref_tokens,
+        bank_ref_sha_by_k=cross_bank.ref_sha_by_k if cross_bank is not None else None,
+        bank_source_ref_hashes=cross_bank.source_ref_hashes if cross_bank is not None else None,
+        policy=guard_policy,
+    )
+    return apply_structural_guard_to_decision(decision, guard, mode)
 
 
 def image_groups(img_shapes: list[list[tuple[int, int, int]]]) -> list[int]:
@@ -842,6 +1197,9 @@ class PreRopeQwenKVBank:
     sigmas: list[float] = field(default_factory=list)
     capture_calls: tuple[int, ...] = ()
     entries: dict[tuple[int, int, int], Any] = field(default_factory=dict)
+    ref_sha_by_k: dict[int, str] = field(default_factory=dict)
+    source_ref_hashes: tuple[str, ...] = ()
+    bank_version: str = ""
     encode_seconds: float = 0.0
     d2h_seconds: float = 0.0
     d2h_bytes: int = 0
@@ -919,6 +1277,9 @@ class PreRopeQwenKVBank:
             n_layers=self.n_layers,
             sigmas=list(self.sigmas),
             capture_calls=self.capture_calls,
+            ref_sha_by_k=dict(self.ref_sha_by_k),
+            source_ref_hashes=tuple(self.source_ref_hashes),
+            bank_version=self.bank_version,
         )
         t0 = time.perf_counter()
         for key, val in self.entries.items():
@@ -1991,6 +2352,7 @@ class PerRefQwenSCARuntime:
                 frontend_cache if use_c2_vit_cache else None,
                 active_image_hashes=hashes,
                 populate=populate_frontend_cache,
+                require_batch_exact=True,
                 timer_callback=lambda w, c: vit_times.append((w, c)),
             ):
                 prompt_embeds, prompt_embeds_mask = self.pipe.encode_prompt(
@@ -2130,6 +2492,9 @@ class PerRefQwenSCARuntime:
                 group_size=32,
                 pin_memory=(dev.type == "cuda"),
                 packed_int8=bool(packed_int8),
+                ref_sha_by_k={k: str(hashes[k]) for k in range(len(images))},
+                source_ref_hashes=tuple(str(h) for h in hashes),
+                bank_version=compute_bank_version(hashes, tuple(sorted(capture_calls)), capture_dtype),
             )
             if capture_calls
             else None
@@ -2141,6 +2506,8 @@ class PerRefQwenSCARuntime:
                 probe_layers=tuple(int(l) for l in capture_sketch_layers),
                 pool_stride=int(capture_sketch_pool_stride),
                 n_refs=len(images),
+                ref_sha_by_k={k: str(hashes[k]) for k in range(len(images))},
+                source_ref_hashes=tuple(str(h) for h in hashes),
             )
             if capture_sketch_step is not None
             else None
@@ -2246,7 +2613,12 @@ class PerRefQwenSCARuntime:
                         if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
                             ctx.cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
                         online_decision = _sanitize_qwen_decision_against_bank(
-                            online_decision, ctx.cross_bank, ctx.group_sizes, online_observer.cfg.mode
+                            online_decision,
+                            ctx.cross_bank,
+                            ctx.group_sizes,
+                            online_observer.cfg.mode,
+                            current_hashes=hashes,
+                            guard_policy=online_observer.cfg.structural_guard_policy,
                         )
                         online_observer.decision = online_decision
                         ctx.schedule = mutate_qwen_schedule_from_decision(ctx.schedule, online_decision, online_observer.cfg)
@@ -2359,10 +2731,12 @@ class PerRefQwenSCARuntime:
                     "scalar_sync_ms": online_decision.scalar_sync_ms,
                     "plan_update_ms": online_decision.plan_update_ms,
                     "total_probe_ms": online_decision.total_probe_ms,
+                    "structural_guard": online_decision.structural_guard,
                 }
                 if online_decision is not None
                 else None
             ),
+            "structural_guard": (online_decision.structural_guard if online_decision is not None else None),
             "capture_bytes": int(capture_bank.nbytes) if capture_bank is not None else 0,
             "capture_encode_s": float(capture_bank.encode_seconds) if capture_bank is not None else 0.0,
             "capture_d2h_s": float(capture_bank.d2h_seconds) if capture_bank is not None else 0.0,

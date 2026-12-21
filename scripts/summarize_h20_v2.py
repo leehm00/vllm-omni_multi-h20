@@ -20,7 +20,15 @@ from h20_suite.h4_naive_baselines import aggregate_h4_eval_rows
 from h20_suite.h4_public_datasets import _aggregate_public_rows
 from h20_suite.h6_matrix_closure import aggregate_dense_eval_rows
 from h20_suite.metrics import cluster_bootstrap_ci, summarize_psnr_mse
-from h20_suite.run_h20_v2 import ALL_V2_1_SHARDS, ALL_V2_3_SHARDS, ALL_V2_SHARDS, V2_2_PROBE_SHARDS, V2_4_SUPP_SHARDS
+from h20_suite.run_h20_v2 import (
+    ALL_V2_1_SHARDS,
+    ALL_V2_3_SHARDS,
+    ALL_V2_6_SHARDS,
+    ALL_V2_SHARDS,
+    V2_2_PROBE_SHARDS,
+    V2_4_SUPP_SHARDS,
+    V2_5_P0_GATE_SHARDS,
+)
 
 
 MAIN_TABLE_ARMS = (
@@ -48,7 +56,7 @@ PUBLIC_TABLE_ARMS = (
     "RegionE-Safe",
     "RegionE-4Step-NoAVD",
 )
-MAIN_TABLE_MODELS = ("Qwen-Image-Edit-2509", "FLUX.2-klein-4B", "OmniGen2")
+MAIN_TABLE_MODELS = ("Qwen-Image-Edit-2509", "Qwen-Image-Edit-2509-Lightning-8Step", "FLUX.2-klein-4B", "OmniGen2")
 CANONICAL_PUBLIC_DATASETS = ("MagicBrush", "ImgEdit")
 CANONICAL_PUBLIC_PROTOCOLS = ("Chained-Anchored-MultiTurn", "FixedOrig-MultiRound")
 CANONICAL_SCALE_PAIRS = tuple((res, k) for res in (512, 1024) for k in (1, 2, 3, 4))
@@ -58,6 +66,7 @@ STRUCTURALLY_NA_MODEL_ARMS: frozenset[tuple[str, str]] = frozenset(
         ("FLUX.2-klein-4B", "TeaCache-Conservative"),
         ("FLUX.2-klein-4B", "RegionE-Safe"),
         ("Qwen-Image-Edit-2509", "RegionE-4Step-NoAVD"),
+        ("Qwen-Image-Edit-2509-Lightning-8Step", "RegionE-4Step-NoAVD"),
         ("OmniGen2", "RegionE-4Step-NoAVD"),
     }
 )
@@ -473,7 +482,21 @@ def _write_main_matrix(
             _eval_point_arm_key,
         )
     )
-    final_by_model = {"Qwen-Image-Edit-2509": q_final, "FLUX.2-klein-4B": f_final, "OmniGen2": o_final}
+    ql_final = _aligned_final_rows(
+        _merge_dedup_rows(
+            [
+                _rows_from_obj(shards.get("H9QL_f36_a"), "rows"),
+                _rows_from_obj(shards.get("H9QL_f36_b"), "rows"),
+            ],
+            _eval_point_arm_key,
+        )
+    )
+    final_by_model = {
+        "Qwen-Image-Edit-2509": q_final,
+        "Qwen-Image-Edit-2509-Lightning-8Step": ql_final,
+        "FLUX.2-klein-4B": f_final,
+        "OmniGen2": o_final,
+    }
     table1 = _build_matrix_table(final_by_model, MAIN_TABLE_ARMS)
     final_pts_by_model = {m: _count_unique_eval_points(rs) for m, rs in final_by_model.items()}
     final_aligned_pts = final_pts_by_model.get("Qwen-Image-Edit-2509") or max(final_pts_by_model.values(), default=0)
@@ -498,7 +521,16 @@ def _write_main_matrix(
         [_rows_from_obj(shards.get("H6O_val"), "val12.rows", "rows")],
         _eval_point_arm_key,
     )
-    val_by_model = {"Qwen-Image-Edit-2509": q_val, "FLUX.2-klein-4B": f_val, "OmniGen2": o_val}
+    ql_val = _merge_dedup_rows(
+        [_rows_from_obj(shards.get("H9QL_val"), "val12.rows", "rows")],
+        _eval_point_arm_key,
+    )
+    val_by_model = {
+        "Qwen-Image-Edit-2509": q_val,
+        "Qwen-Image-Edit-2509-Lightning-8Step": ql_val,
+        "FLUX.2-klein-4B": f_val,
+        "OmniGen2": o_val,
+    }
     table2 = _build_matrix_table(val_by_model, MAIN_TABLE_ARMS)
     val_pts_by_model = {m: _count_unique_eval_points(rs) for m, rs in val_by_model.items()}
     val_aligned_pts = val_pts_by_model.get("Qwen-Image-Edit-2509") or max(val_pts_by_model.values(), default=0)
@@ -513,6 +545,7 @@ def _write_main_matrix(
 
     public_rows = {
         "Qwen-Image-Edit-2509": _merge_dedup_rows([_rows_from_obj(shards.get("H4DQ"), "rows")], _pub_key),
+        "Qwen-Image-Edit-2509-Lightning-8Step": _merge_dedup_rows([_rows_from_obj(shards.get("H9QL_pub"), "rows")], _pub_key),
         "FLUX.2-klein-4B": _merge_dedup_rows([_rows_from_obj(shards.get("H4DF"), "rows")], _pub_key),
         "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_pub"), "rows")], _pub_key),
     }
@@ -545,6 +578,7 @@ def _write_main_matrix(
             if len({_normalise_arm(r.get("arm")) for r in h6q_r5}) >= 8
             else _merge_dedup_rows([_rows_from_obj(shards.get("H4BQ_val"), "r5_sessions"), h6q_r5], _r5_key)
         ),
+        "Qwen-Image-Edit-2509-Lightning-8Step": _merge_dedup_rows([_rows_from_obj(shards.get("H9QL_val"), "r5_sessions")], _r5_key),
         "FLUX.2-klein-4B": (
             _merge_dedup_rows([h6f_r5], _r5_key)
             if len({_normalise_arm(r.get("arm")) for r in h6f_r5}) >= 8
@@ -562,20 +596,47 @@ def _write_main_matrix(
             _normalise_arm(row.get("arm")),
         )
 
-    h6q_sc = _rows_from_obj(shards.get("H6Q_scale_all"), "rows")
-    h6f_sc = _rows_from_obj(shards.get("H6F_scale_all"), "rows")
+    def _tag_scale_contract(rows_in: list[dict[str, Any]], shard_obj: dict[str, Any] | None) -> list[dict[str, Any]]:
+        shard_contract = str((shard_obj or {}).get("prompt_contract") or "")
+        tagged: list[dict[str, Any]] = []
+        for r in rows_in:
+            pc = str(r.get("prompt_contract") or shard_contract or "bare_delta_legacy")
+            tagged.append({**r, "prompt_contract": pc})
+        return tagged
+
+    h6q_sc = _tag_scale_contract(_rows_from_obj(shards.get("H6Q_scale_all"), "rows"), shards.get("H6Q_scale_all"))
+    h5q_sc = _tag_scale_contract(_rows_from_obj(shards.get("H5Q_scale"), "rows"), shards.get("H5Q_scale"))
+    h9ql_sc = _tag_scale_contract(_rows_from_obj(shards.get("H9QL_scale"), "rows"), shards.get("H9QL_scale"))
+    h6f_sc = _tag_scale_contract(_rows_from_obj(shards.get("H6F_scale_all"), "rows"), shards.get("H6F_scale_all"))
+    h5f_sc = _tag_scale_contract(_rows_from_obj(shards.get("H5F_scale"), "rows"), shards.get("H5F_scale"))
+    h6o_sc = _tag_scale_contract(_rows_from_obj(shards.get("H6O_scale"), "rows"), shards.get("H6O_scale"))
+
+    def _select_unified_scale(primary: list[dict[str, Any]], fallback: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+        if primary:
+            prim_unified = [r for r in primary if r.get("prompt_contract") == "refinement_append"]
+            return (_merge_dedup_rows([prim_unified or primary], _scale_key), "refinement_append")
+        fb_unified = [r for r in fallback if r.get("prompt_contract") == "refinement_append"]
+        if fb_unified:
+            return (_merge_dedup_rows([fb_unified], _scale_key), "refinement_append")
+        if fallback:
+            return (_merge_dedup_rows([fallback], _scale_key), "bare_delta_legacy")
+        return ([], "missing")
+
+    q_sc_rows, q_sc_contract = _select_unified_scale(h6q_sc, h5q_sc)
+    ql_sc_rows, ql_sc_contract = _select_unified_scale(h9ql_sc, [])
+    f_sc_rows, f_sc_contract = _select_unified_scale(h6f_sc, h5f_sc)
+    o_sc_rows, o_sc_contract = _select_unified_scale(h6o_sc, [])
     scale_rows = {
-        "Qwen-Image-Edit-2509": (
-            _merge_dedup_rows([h6q_sc], _scale_key)
-            if h6q_sc
-            else _merge_dedup_rows([_rows_from_obj(shards.get("H5Q_scale"), "rows")], _scale_key)
-        ),
-        "FLUX.2-klein-4B": (
-            _merge_dedup_rows([h6f_sc], _scale_key)
-            if h6f_sc
-            else _merge_dedup_rows([_rows_from_obj(shards.get("H5F_scale"), "rows")], _scale_key)
-        ),
-        "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_scale"), "rows")], _scale_key),
+        "Qwen-Image-Edit-2509": q_sc_rows,
+        "Qwen-Image-Edit-2509-Lightning-8Step": ql_sc_rows,
+        "FLUX.2-klein-4B": f_sc_rows,
+        "OmniGen2": o_sc_rows,
+    }
+    scale_contract_provenance = {
+        "Qwen-Image-Edit-2509": q_sc_contract,
+        "Qwen-Image-Edit-2509-Lightning-8Step": ql_sc_contract,
+        "FLUX.2-klein-4B": f_sc_contract,
+        "OmniGen2": o_sc_contract,
     }
     discovered_scale_pairs = {
         (int(_coerce_round(r.get("resolution"))), int(_coerce_round(r.get("k_refs"))))
@@ -639,7 +700,12 @@ def _write_main_matrix(
         ex_cols = tuple((a, b) for a, b in table.get("extra_cols", []))
         md_lines.extend(_render_matrix_md(table["title"], table["rows"], extra_cols=ex_cols))
         tex_lines.extend(_render_matrix_tex(table["title"], table["rows"], extra_cols=ex_cols))
-    matrix = {"run_dir": str(run_dir), "arms": list(MAIN_TABLE_ARMS), "tables": tables}
+    matrix = {
+        "run_dir": str(run_dir),
+        "arms": list(MAIN_TABLE_ARMS),
+        "scale_prompt_contracts": scale_contract_provenance,
+        "tables": tables,
+    }
     (run_dir / "MAIN_TABLE_MATRIX.md").write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8")
     (run_dir / "MAIN_TABLE_MATRIX.tex").write_text("\n".join(tex_lines).rstrip() + "\n", encoding="utf-8")
     (run_dir / "MAIN_TABLE_MATRIX.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
@@ -1217,7 +1283,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     run_dir = Path(run_dir).expanduser().resolve()
     plan = _read_json(run_dir / "RUN_PLAN_V2.json") or {}
     shards: dict[str, dict[str, Any]] = {}
-    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS, *V2_2_PROBE_SHARDS, *ALL_V2_3_SHARDS, *V2_4_SUPP_SHARDS):
+    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS, *V2_2_PROBE_SHARDS, *ALL_V2_3_SHARDS, *V2_4_SUPP_SHARDS, *V2_5_P0_GATE_SHARDS, *ALL_V2_6_SHARDS):
         obj = _read_json(run_dir / sid / "result.json")
         if obj is not None:
             shards[sid] = obj
@@ -1248,6 +1314,8 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         + (list(V2_2_PROBE_SHARDS) if any(s in shards for s in V2_2_PROBE_SHARDS) else [])
         + (list(ALL_V2_3_SHARDS) if any(s in shards for s in ALL_V2_3_SHARDS) else [])
         + (list(V2_4_SUPP_SHARDS) if any(s in shards for s in V2_4_SUPP_SHARDS) else [])
+        + (list(V2_5_P0_GATE_SHARDS) if any(s in shards for s in V2_5_P0_GATE_SHARDS) else [])
+        + (list(ALL_V2_6_SHARDS) if any(s in shards for s in ALL_V2_6_SHARDS) else [])
     )
 
     md: list[str] = [
@@ -1530,16 +1598,22 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                     )
                 md.append("")
 
-        for sid in ("H5Q_scale", "H5F_scale"):
+        for sid, sup_sid in (("H5Q_scale", "H6Q_scale_all"), ("H5F_scale", "H6F_scale_all")):
             h5s = shards.get(sid)
             if h5s is None:
                 continue
             if h5s.get("status") != "ok":
                 md.append(f"- **{sid}**: `{h5s.get('status')}` ({h5s.get('reason', '')})")
                 continue
+            sup_obj = shards.get(sup_sid)
+            if sup_obj and sup_obj.get("status") == "ok":
+                md.append(f"- **{sid}**: Superseded by `{sup_sid}` (unified `refinement_append` prompt contract).")
+                md.append("")
+                continue
+            h5_pc = str(h5s.get("prompt_contract") or "bare_delta_legacy")
             md.extend(
                 [
-                    f"### {sid}: K=1..4 x 512/1024 Scaling",
+                    f"### {sid}: K=1..4 x 512/1024 Scaling (prompt_contract={h5_pc})",
                     "",
                     "| Res | K | Case | Arm | PSNR | LPIPS | Total(s) | Den Spd | E2E Spd | FB | H2D(MiB) |",
                     "|---:|---:|---|---|---:|---:|---:|---:|---:|---|---:|",
@@ -1653,6 +1727,207 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                 )
         md.append("")
 
+    p0_report_path: Path | None = None
+    if any(shards.get(s) and shards[s].get("status") == "ok" for s in (*V2_5_P0_GATE_SHARDS, "H9QL_mech_oracle")):
+        p0_lines = ["# P0_GATE_REPORT", ""]
+        md.extend(["## H8: P0 Gate Verification & Mechanism Oracles", ""])
+
+        h8o_vg = shards.get("H8O_p0_val_guard")
+        if h8o_vg and h8o_vg.get("status") == "ok":
+            cal_o = h8o_vg.get("calibration") or {}
+            oc = cal_o.get("online_cross") or {}
+            wlt = h8o_vg.get("val12_win_loss_tie_vs_wb") or {}
+            lg = h8o_vg.get("lifecycle_guard") or {}
+            ch = h8o_vg.get("chained_isolation") or {}
+            sec = [
+                "### P0-1 & P0-2 (`H8O_p0_val_guard`)",
+                "",
+                f"- **Tail-Safe Cal12**: `tau_reuse={oc.get('tau_reuse')}`, `tau_fallback={oc.get('tau_fallback')}`, `hetero={oc.get('always_keep_top1_fresh_if_hetero')}`",
+                f"- **Val12 W/L/T vs Cross-WholeBundle**: AlgoOnly=`{wlt.get('algo_only')}`, FullSystem=`{wlt.get('full_system')}`",
+                f"- **Structural Guard**: guarded `stale_ref_reads={lg.get('guarded_stale_ref_reads')}` across `{len(lg.get('rows') or [])}` lifecycle rows",
+                f"- **Chained 4-Way Isolation Verdict**: `{ch.get('verdict')}` (`c1c2_effect={ch.get('c1c2_effect_lpips')}`, `int8_effect={ch.get('int8_effect_lpips')}`, `max_pos_embeds_diff={ch.get('max_pos_embeds_abs_diff')}`)",
+                "",
+            ]
+            p0_lines.extend(sec)
+            md.extend(sec)
+
+        for sid_m, lbl_m in (
+            ("H8O_p0_mech_oracle", "OmniGen2"),
+            ("H8Q_p0_mech_oracle", "Qwen-2509"),
+            ("H9QL_mech_oracle", "Qwen-Image-Edit-2509-Lightning-8Step"),
+        ):
+            hm = shards.get(sid_m)
+            if hm and hm.get("status") == "ok":
+                os_d = hm.get("oracle_summary") or {}
+                ds_d = hm.get("drift_summary") or {}
+                sec = [
+                    f"### P0-3 {lbl_m} (`{sid_m}`)",
+                    "",
+                    f"- **Drift Decomposition**: `mean_delta_c_k={ds_d.get('mean_delta_c_k')}`, `mean_delta_t_anchor_k={ds_d.get('mean_delta_t_anchor_k')}`, `mean_delta_t_adj1_k={ds_d.get('mean_delta_t_adj1_k')}`",
+                    f"- **3-Way Oracle Gate Verdict**: `{os_d.get('gate_verdict')}`",
+                ]
+                kv_d = hm.get("kv_sketch_diagnostic") or {}
+                if kv_d.get("top1_accuracy"):
+                    sec.append(f"- **Probe Top-1 Acc (K/V/KVmean/KVmax)**: `{kv_d.get('top1_accuracy')}` (`n={kv_d.get('n_cases')}`)")
+                sec.append("")
+                p0_lines.extend(sec)
+                md.extend(sec)
+
+        h8q_ss = shards.get("H8Q_p0_sparse_stride")
+        if h8q_ss and h8q_ss.get("status") == "ok":
+            sec = [
+                "### P0-4 Qwen Temporal Sparse Anchor Storage (`H8Q_p0_sparse_stride`)",
+                "",
+                f"- **Decision Exact Match (stride=2 live vs stride=1)**: `{h8q_ss.get('decision_exact_match_rate')}`",
+                "",
+                "| Stride | N | Stored Steps | Host RAM(MiB) | RAM Red% | H2D(MiB) | MAC Spd | E2E Spd | LPIPS | dLPIPS |",
+                "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+            for sr in h8q_ss.get("stride_summary") or []:
+                sec.append(
+                    f"| {sr['anchor_step_stride']} | {sr['n']} | {sr['mean_stored_steps']} | {sr['mean_bank_host_ram_mib']:.2f} | "
+                    f"{sr['mean_bank_ram_reduction_pct']:.1f}% | {sr['mean_h2d_mib']:.2f} | {sr['mean_mac_speedup']:.3f}x | "
+                    f"{sr['mean_e2e_speedup']:.3f}x | {sr['mean_lpips']} | {sr['mean_delta_lpips_vs_stride1']} |"
+                )
+            sec.append("")
+            p0_lines.extend(sec)
+            md.extend(sec)
+
+        p0_sc = main_matrix.get("scale_prompt_contracts") or {}
+        sec_p5 = [
+            "### P0-5 Scaling Prompt Contract Provenance",
+            "",
+            f"- **Table 5 Prompt Contracts**: `{p0_sc}`",
+            "",
+        ]
+        p0_lines.extend(sec_p5)
+        md.extend(sec_p5)
+
+        p0_report_path = run_dir / "P0_GATE_REPORT.md"
+        p0_report_path.write_text("\n".join(p0_lines).rstrip() + "\n", encoding="utf-8")
+
+    if any(shards.get(s) and shards[s].get("status") == "ok" for s in ALL_V2_6_SHARDS):
+        md.extend(["## H9: Qwen-Image-Edit-2509-Lightning-8Step Full Matrix", ""])
+
+        h9_cal = shards.get("H9QL_cal")
+        if h9_cal and h9_cal.get("status") == "ok":
+            cal = h9_cal.get("calibration") or {}
+            oc = cal.get("online_cross") or {}
+            cd = cal.get("cache_dit") or {}
+            tc = cal.get("teacache") or {}
+            toca = cal.get("toca") or {}
+            md.append(
+                f"- **H9QL_cal (`steps={cal.get('steps', h9_cal.get('steps', 8))}`)**: "
+                f"`tau_reuse={oc.get('tau_reuse')}`, `tau_fallback={oc.get('tau_fallback')}`, "
+                f"`hetero={oc.get('always_keep_top1_fresh_if_hetero')}` | "
+                f"`Cache-DiT`: `safe={cd.get('safe_thresh')}, fast={cd.get('fast_thresh')}` | "
+                f"`ToCa`: `safe={toca.get('safe_fresh_ratio')}` | "
+                f"`TeaCache`: `safe={tc.get('safe_thresh')}, cons={tc.get('conservative_thresh')}`"
+            )
+            md.append("")
+
+        h9_val = shards.get("H9QL_val")
+        if h9_val and h9_val.get("status") == "ok":
+            v12_ql = h9_val.get("val12") or {}
+            if not v12_ql.get("arm_summary"):
+                val_raw = _rows_from_obj(h9_val, "val12.rows", "rows")
+                if val_raw:
+                    norm_val = [
+                        {
+                            "case_id": r.get("case_id", f"case_{idx}"),
+                            "mac_speedup": 1.0,
+                            "e2e_speedup": 1.0,
+                            **r,
+                            "eval_id": r.get("eval_id") or f"{r.get('case_id', idx)}_r{r.get('round_idx', 1)}",
+                        }
+                        for idx, r in enumerate(val_raw)
+                    ]
+                    v12_ql = aggregate_dense_eval_rows(norm_val, model_label="qwen-lightning8", split_label="Val12")
+            if v12_ql.get("arm_summary"):
+                md.extend(_render_h4_section("Qwen-Image-Edit-2509-Lightning-8Step (Val12)", v12_ql))
+
+            h9_r5 = _rows_from_obj(h9_val, "r5_sessions")
+            if h9_r5:
+                md.extend(
+                    [
+                        "### H9 R=5 Multi-Round Session Amortization",
+                        "",
+                        "| Model | Case | K | R | Arm | Cum(s) | Spd | Break-Even | Mean LPIPS | Worst LPIPS | FB% |",
+                        "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|",
+                    ]
+                )
+                for r in h9_r5:
+                    m_lp = "-" if r.get("mean_lpips") is None else f"{float(r['mean_lpips']):.4f}"
+                    w_lp = "-" if r.get("worst_lpips") is None else f"{float(r['worst_lpips']):.4f}"
+                    md.append(
+                        f"| {r.get('model', 'qwen-lightning8')} | {r.get('case_id')} | {r.get('k_refs')} | {r.get('rounds')} | {r.get('arm')} | "
+                        f"{float(r.get('cum_total_s', 0.0)):.2f} | {float(r.get('amortized_speedup', 1.0)):.3f}x | "
+                        f"{r.get('break_even_round') if r.get('break_even_round') is not None else '-'} | "
+                        f"{m_lp} | {w_lp} | {100.0 * float(r.get('fallback_rate', 0.0)):.1f}% |"
+                    )
+                md.append("")
+
+        h9_a = shards.get("H9QL_f36_a")
+        h9_b = shards.get("H9QL_f36_b")
+        if (h9_a and h9_a.get("status") == "ok") or (h9_b and h9_b.get("status") == "ok"):
+            ql_rows = _aligned_final_rows(_rows_from_obj(h9_a, "rows") + _rows_from_obj(h9_b, "rows"))
+            if ql_rows:
+                norm_ql = [
+                    {
+                        "case_id": r.get("case_id", f"case_{idx}"),
+                        "mac_speedup": 1.0,
+                        "e2e_speedup": 1.0,
+                        **r,
+                        "eval_id": r.get("eval_id") or f"{r.get('case_id', idx)}_r{r.get('round_idx', 1)}",
+                    }
+                    for idx, r in enumerate(ql_rows)
+                ]
+                md.extend(
+                    _render_h4_section(
+                        "Qwen-Image-Edit-2509-Lightning-8Step (Final36 Merged H9QL_f36_a+H9QL_f36_b)",
+                        aggregate_dense_eval_rows(norm_ql, model_label="qwen-lightning8", split_label="Final36"),
+                    )
+                )
+
+        h9_pub = shards.get("H9QL_pub")
+        if h9_pub and h9_pub.get("status") == "ok":
+            pub_sum = h9_pub.get("summary") or (_aggregate_public_rows(h9_pub["rows"]) if h9_pub.get("rows") else [])
+            if pub_sum:
+                md.extend(
+                    [
+                        "### H9QL_pub: Public Multi-Turn Datasets",
+                        "",
+                        "| Dataset | Protocol | Arm | Sessions | MSE-PSNR | Fin-PSNR | Exact% | LPIPS | Amort Spd | FB% | C1-Hit% |",
+                        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+                    ]
+                )
+                for r in pub_sum:
+                    ps_s, fp_s, ex_s = _fmt_psnr_cols(r)
+                    lp_s = "-" if r.get("mean_lpips") is None else f"{float(r['mean_lpips']):.4f}"
+                    md.append(
+                        f"| {r['dataset']} | {r['protocol']} | {r['arm']} | {r['n_sessions']} | {ps_s} | {fp_s} | {ex_s} | {lp_s} | "
+                        f"{float(r['mean_amortized_speedup']):.3f}x | {100.0 * float(r.get('fallback_rate', 0.0)):.1f}% | "
+                        f"{100.0 * float(r.get('c1_hit_rate', 0.0)):.1f}% |"
+                    )
+                md.append("")
+
+        h9_scale = shards.get("H9QL_scale")
+        if h9_scale and h9_scale.get("status") == "ok":
+            md.append(f"- `H9QL_scale`: `{len(h9_scale.get('rows', []))}` scaling rows recorded (see Table 5 in `MAIN_TABLE_MATRIX.md`).")
+            md.append("")
+
+        h9_mo = shards.get("H9QL_mech_oracle")
+        if h9_mo and h9_mo.get("status") == "ok":
+            os_d = h9_mo.get("oracle_summary") or {}
+            ds_d = h9_mo.get("drift_summary") or {}
+            kv_d = h9_mo.get("kv_sketch_diagnostic") or {}
+            md.append(
+                f"- **H9QL_mech_oracle**: `gate_verdict={os_d.get('gate_verdict')}` | "
+                f"`drift=(c={ds_d.get('mean_delta_c_k')}, t_anc={ds_d.get('mean_delta_t_anchor_k')}, t_adj1={ds_d.get('mean_delta_t_adj1_k')})` | "
+                f"`top1_acc={kv_d.get('top1_accuracy')}`"
+            )
+            md.append("")
+
     summary_json = {
         "run_dir": str(run_dir),
         "plan": plan,
@@ -1666,7 +1941,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     md_path = run_dir / "h20_v2_summary.md"
     json_path.write_text(json.dumps(summary_json, indent=2) + "\n", encoding="utf-8")
     md_path.write_text("\n".join(md).rstrip() + "\n", encoding="utf-8")
-    return {
+    out_paths = {
         "summary_json": json_path,
         "summary_md": md_path,
         "main_matrix_json": run_dir / "MAIN_TABLE_MATRIX.json",
@@ -1676,6 +1951,9 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         "supplementary_md": run_dir / "SUPPLEMENTARY_TABLES.md",
         "supplementary_tex": run_dir / "SUPPLEMENTARY_TABLES.tex",
     }
+    if p0_report_path is not None:
+        out_paths["p0_gate_report_md"] = p0_report_path
+    return out_paths
 
 
 def main() -> None:

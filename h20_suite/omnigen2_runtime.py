@@ -44,7 +44,15 @@ from .naive_baselines import (
     _should_compute_dbcache,
     multiref_region_partition,
 )
-from .online_selector import GpuOnlineDriftObserver, GpuSketchBank, OnlineDecision, OnlineSelectorConfig
+from .online_selector import (
+    GpuOnlineDriftObserver,
+    GpuSketchBank,
+    OnlineDecision,
+    OnlineSelectorConfig,
+    apply_structural_guard_to_decision,
+    compute_bank_version,
+    evaluate_structural_guard,
+)
 from .qwen_runtime import ArmSchedule, QwenZeroDriftFrontendCache, install_vit_cache_hook
 from .teacache_baseline import LINEAR_TEACACHE_COEFFS, TeaCacheBranchState, TeaCacheStats, _should_compute_teacache
 
@@ -270,6 +278,48 @@ def build_omnigen2_schedule(
     )
 
 
+def build_3way_omnigen2_schedule(
+    name: str,
+    n_refs: int,
+    ref_actions: tuple[str, ...] | list[str],
+    *,
+    start_step: int = OMNIGEN2_LATE50_START_STEP,
+    within_anchor_step: int = OMNIGEN2_WITHIN_ANCHOR_STEP,
+    steps: int = OMNIGEN2_NUM_STEPS,
+    branches: int = OMNIGEN2_CFG_BRANCHES,
+) -> ArmSchedule:
+    """Build an explicit per-ref 3-source (cross | within | fresh) OmniGen2 schedule."""
+    if len(ref_actions) != int(n_refs):
+        raise ValueError(f"Expected {n_refs} ref_actions, got {len(ref_actions)}")
+    for act in ref_actions:
+        if act not in ("cross", "within", "fresh"):
+            raise ValueError(f"Unsupported 3-way ref action: {act!r}")
+    actions = [[["fresh" for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)]
+    origins: list[list[list[int | None]]] = [[[None for _ in range(n_refs)] for _ in range(branches)] for _ in range(steps)]
+    eff_start = max(0, min(int(start_step), steps))
+    eff_anc = max(0, min(int(within_anchor_step), max(0, eff_start - 1)))
+    has_cross = False
+    for s in range(eff_start, steps):
+        for b in range(branches):
+            for k, act in enumerate(ref_actions):
+                if act == "cross":
+                    has_cross = True
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = s
+                elif act == "within":
+                    actions[s][b][k] = "within"
+                    origins[s][b][k] = eff_anc
+    return ArmSchedule(
+        name=name,
+        steps=steps,
+        branches=branches,
+        n_refs=n_refs,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        bank_source="same_asset" if has_cross else "none",
+    )
+
+
 def mutate_omnigen2_schedule_from_decision(
     base_schedule: ArmSchedule,
     decision: OnlineDecision,
@@ -321,6 +371,9 @@ class PreRopeOmniGen2KVBank:
     n_layers: int = 32
     capture_calls: tuple[int, ...] = ()
     entries: dict[tuple[int, int, int], Any] = field(default_factory=dict)
+    ref_sha_by_k: dict[int, str] = field(default_factory=dict)
+    source_ref_hashes: tuple[str, ...] = ()
+    bank_version: str = ""
     encode_seconds: float = 0.0
     d2h_seconds: float = 0.0
     d2h_bytes: int = 0
@@ -395,6 +448,9 @@ class PreRopeOmniGen2KVBank:
             group_sizes=list(self.group_sizes) if self.group_sizes is not None else None,
             n_layers=self.n_layers,
             capture_calls=self.capture_calls,
+            ref_sha_by_k=dict(self.ref_sha_by_k),
+            source_ref_hashes=tuple(self.source_ref_hashes),
+            bank_version=self.bank_version,
         )
         t0 = time.perf_counter()
         for key, val in self.entries.items():
@@ -434,57 +490,29 @@ def _sanitize_omnigen2_decision_against_bank(
     cross_bank: PreRopeOmniGen2KVBank | None,
     ref_tokens: list[int],
     mode: str,
+    *,
+    current_hashes: list[str] | tuple[str, ...] | None = None,
+    guard_policy: Literal["off", "slot_identity", "slot_and_drop", "strict_set"] = "slot_and_drop",
 ) -> OnlineDecision:
-    if mode != "cross" or decision.fallback_mode == "full_fresh" or not decision.reuse_refs:
+    if mode != "cross":
         return decision
-    if cross_bank is None or not cross_bank.entries:
-        merged_fresh = tuple(sorted(set(decision.fresh_refs) | set(decision.reuse_refs)))
-        return OnlineDecision(
-            per_ref_scores=dict(decision.per_ref_scores),
-            sensitive_ref=decision.sensitive_ref,
-            heterogeneity_ratio=decision.heterogeneity_ratio,
-            reuse_refs=(),
-            fresh_refs=merged_fresh,
-            fallback_mode="full_fresh",
-            selected_anchor_idx=decision.selected_anchor_idx,
-            gpu_sketch_ms=decision.gpu_sketch_ms,
-            scalar_sync_ms=decision.scalar_sync_ms,
-            plan_update_ms=decision.plan_update_ms,
-            total_probe_ms=decision.total_probe_ms,
-        )
-
     bank_ref_lens: dict[int, int] = {}
-    for (_, _, ref_k), val in cross_bank.entries.items():
-        rk = int(ref_k)
-        if rk not in bank_ref_lens:
-            bank_ref_lens[rk] = int(val.seq_len) if isinstance(val, PreRopeInt8KV) else int(val[0].shape[1])
-
-    kept: list[int] = []
-    dropped: list[int] = []
-    for k in decision.reuse_refs:
-        ki = int(k)
-        blen = bank_ref_lens.get(ki)
-        if blen is not None and 0 <= ki < len(ref_tokens) and int(blen) == int(ref_tokens[ki]):
-            kept.append(ki)
-        else:
-            dropped.append(ki)
-    if not dropped:
-        return decision
-
-    new_fresh = tuple(sorted(set(decision.fresh_refs) | set(dropped)))
-    return OnlineDecision(
-        per_ref_scores=dict(decision.per_ref_scores),
-        sensitive_ref=decision.sensitive_ref,
-        heterogeneity_ratio=decision.heterogeneity_ratio,
-        reuse_refs=tuple(kept),
-        fresh_refs=new_fresh,
-        fallback_mode="full_fresh" if not kept else decision.fallback_mode,
-        selected_anchor_idx=decision.selected_anchor_idx,
-        gpu_sketch_ms=decision.gpu_sketch_ms,
-        scalar_sync_ms=decision.scalar_sync_ms,
-        plan_update_ms=decision.plan_update_ms,
-        total_probe_ms=decision.total_probe_ms,
+    if cross_bank is not None and cross_bank.entries:
+        for (_, _, ref_k), val in cross_bank.entries.items():
+            rk = int(ref_k)
+            if rk not in bank_ref_lens:
+                bank_ref_lens[rk] = int(val.seq_len) if isinstance(val, PreRopeInt8KV) else int(val[0].shape[1])
+    guard = evaluate_structural_guard(
+        n_refs=len(ref_tokens),
+        current_hashes=current_hashes,
+        bank_present_refs=set(bank_ref_lens.keys()),
+        bank_ref_lens=bank_ref_lens,
+        current_ref_tokens=ref_tokens,
+        bank_ref_sha_by_k=cross_bank.ref_sha_by_k if cross_bank is not None else None,
+        bank_source_ref_hashes=cross_bank.source_ref_hashes if cross_bank is not None else None,
+        policy=guard_policy,
     )
+    return apply_structural_guard_to_decision(decision, guard, mode)
 
 
 # ---------------------------------------------------------------------------
@@ -1087,6 +1115,7 @@ class PerRefOmniGen2SCARuntime:
                 frontend_cache._vit_delegate if use_c2_vit_cache else None,
                 active_image_hashes=list(ref_hashes or []),
                 populate=bool(populate_frontend_cache),
+                require_batch_exact=True,
             )
             if use_hook
             else contextlib.nullcontext()
@@ -1630,6 +1659,9 @@ class PerRefOmniGen2SCARuntime:
                 packed_int8=bool(packed_int8),
                 n_layers=self.n_layers,
                 capture_calls=tuple(sorted(cap_set)),
+                ref_sha_by_k={k: str(hashes[k]) for k in range(k_refs)},
+                source_ref_hashes=tuple(str(h) for h in hashes),
+                bank_version=compute_bank_version(hashes, tuple(sorted(cap_set)), capture_dtype),
             )
             if (not uninstrumented and cap_set)
             else None
@@ -1644,6 +1676,8 @@ class PerRefOmniGen2SCARuntime:
                 probe_layers=tuple(int(x) for x in capture_sketch_layers),
                 pool_stride=int(capture_sketch_pool_stride),
                 n_refs=k_refs,
+                ref_sha_by_k={k: str(hashes[k]) for k in range(k_refs)},
+                source_ref_hashes=tuple(str(h) for h in hashes),
             )
             if (not uninstrumented and sk_step is not None)
             else None
@@ -1800,7 +1834,12 @@ class PerRefOmniGen2SCARuntime:
                             if online_anchor_banks and 0 <= online_decision.selected_anchor_idx < len(online_anchor_banks):
                                 ctx.cross_bank = online_anchor_banks[online_decision.selected_anchor_idx]
                             online_decision = _sanitize_omnigen2_decision_against_bank(
-                                online_decision, ctx.cross_bank, ref_tok_list, online_observer.cfg.mode
+                                online_decision,
+                                ctx.cross_bank,
+                                ref_tok_list,
+                                online_observer.cfg.mode,
+                                current_hashes=hashes,
+                                guard_policy=online_observer.cfg.structural_guard_policy,
                             )
                             online_observer.decision = online_decision
                             ctx.schedule = mutate_omnigen2_schedule_from_decision(eff_sched, online_decision, online_observer.cfg)
@@ -1916,10 +1955,12 @@ class PerRefOmniGen2SCARuntime:
                     "selected_anchor_idx": online_decision.selected_anchor_idx,
                     "gpu_sketch_ms": online_decision.gpu_sketch_ms,
                     "total_probe_ms": online_decision.total_probe_ms,
+                    "structural_guard": online_decision.structural_guard,
                 }
                 if online_decision is not None
                 else None
             ),
+            "structural_guard": (online_decision.structural_guard if online_decision is not None else None),
             "peak_vram_mib": peak_vram_mib,
         }
 

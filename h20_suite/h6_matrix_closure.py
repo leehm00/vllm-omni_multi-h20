@@ -858,7 +858,7 @@ def _calibrate_omnigen2(
         reuse_start_cross=lay["reuse_start_cross"],
         within_anchor_step=lay["within_anchor_step"],
     )
-    best_cross_cfg, best_cross_cal = _select_best_selector_cfg(cross_samples, base_cross)
+    best_cross_cfg, best_cross_cal = _select_best_selector_cfg(cross_samples, base_cross, tail_safe=True)
     best_within_cfg, best_within_cal = _select_best_selector_cfg(within_samples, base_within)
 
     cal_sub = cross_samples[: (2 if mode == "smoke" else 4)]
@@ -2489,7 +2489,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         dec = rd.get("online_decision") or {}
                         rows.append({
                             "model": "flux2-klein-4b", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
-                            "prompt_r0": p_r0, "prompt_r1": p_r1,
+                            "prompt_contract": "refinement_append", "prompt_r0": p_r0, "prompt_r1": p_r1,
                             "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                             "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
@@ -2594,7 +2594,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         ts, ds = float(st_r["timings"]["total_request_s"]), float(st_r["timings"]["denoise_s"])
                         rows.append({
                             "model": "qwen-2509", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
-                            "prompt_r0": p_r0, "prompt_r1": p_r1,
+                            "prompt_contract": "refinement_append", "prompt_r0": p_r0, "prompt_r1": p_r1,
                             "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                             "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
@@ -2696,7 +2696,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         ts, ds = float(st_r["timings"]["total_request_s"]), float(st_r["timings"]["denoise_s"])
                         rows.append({
                             "model": "omnigen2", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
-                            "prompt_r0": p_r0, "prompt_r1": p_r1,
+                            "prompt_contract": "refinement_append", "prompt_r0": p_r0, "prompt_r1": p_r1,
                             "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                             "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
@@ -2719,6 +2719,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
     payload = {
         "shard": shard_id, "status": "ok", "model": m_lbl, "mode": mode, "gpu_idx": gpu_idx,
         "finished_at": utc_now(), "wall_seconds": round(wall_s, 2), "cal_source": cal_src,
+        "prompt_contract": "refinement_append",
         "rows": rows, "load_info": load_info, "env": env_info,
     }
     md = f"# {shard_id}: Dense K=1..4 x 512/1024 Scaling ({m_lbl})\n\n- **Rows**: `{len(rows)}` | **Wall(s)**: `{wall_s:.2f}`\n"

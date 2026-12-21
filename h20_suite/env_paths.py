@@ -17,6 +17,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASSETS_ROOT = REPO_ROOT / "assets"
+DEFAULT_QWEN_LIGHTNING_LORA_NAME = "Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors"
 
 
 def utc_now() -> str:
@@ -70,6 +71,22 @@ def find_qwen_model(override: str | Path | None = None) -> Path | None:
     ):
         candidates.extend(sorted(glob.glob(pattern)))
     return _first_existing_dir(candidates, marker_files=("model_index.json", "config.json"))
+
+
+def find_qwen_lightning_lora(
+    override: str | Path | None = None,
+    qwen_model_path: str | Path | None = None,
+) -> Path | None:
+    """Locate offline Qwen-Image-Edit-2509-Lightning 8-step LoRA safetensors."""
+    eff_qwen_dir = Path(qwen_model_path).expanduser() if qwen_model_path else find_qwen_model()
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("QWEN_LIGHTNING_LORA"),
+        f"/data7/homie/models/Qwen-Image-Edit-2509/{DEFAULT_QWEN_LIGHTNING_LORA_NAME}",
+        (eff_qwen_dir / DEFAULT_QWEN_LIGHTNING_LORA_NAME) if eff_qwen_dir is not None else None,
+        f"/mnt/sda1/models/Qwen-Image-Edit-2509/{DEFAULT_QWEN_LIGHTNING_LORA_NAME}",
+    ]
+    return _first_existing_file(candidates)
 
 
 def find_flux2_model(override: str | Path | None = None) -> Path | None:
@@ -256,6 +273,7 @@ def default_results_root(override: str | Path | None = None) -> Path:
 def discover_environment(
     *,
     qwen_override: str | Path | None = None,
+    qwen_lightning_lora_override: str | Path | None = None,
     flux2_override: str | Path | None = None,
     omnigen2_override: str | Path | None = None,
     clip_override: str | Path | None = None,
@@ -265,6 +283,7 @@ def discover_environment(
     out_override: str | Path | None = None,
 ) -> dict[str, Any]:
     qwen = find_qwen_model(qwen_override)
+    ql = find_qwen_lightning_lora(qwen_lightning_lora_override, qwen_model_path=qwen)
     flux2 = find_flux2_model(flux2_override)
     omnigen2 = find_omnigen2_model(omnigen2_override)
     clip = find_clip_model(clip_override)
@@ -278,6 +297,7 @@ def discover_environment(
         "assets_root": str(ASSETS_ROOT),
         "results_root": str(out_root),
         "qwen_model": str(qwen) if qwen is not None else None,
+        "qwen_lightning_lora": str(ql) if ql else None,
         "flux2_model": str(flux2) if flux2 is not None else None,
         "omnigen2_model": str(omnigen2) if omnigen2 is not None else None,
         "clip_model": str(clip) if clip is not None else None,

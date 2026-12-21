@@ -40,6 +40,8 @@ export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 RESUME_DIR="${RESUME_DIR:-}"
 OUT_DIR=""
 MODE="formal"
+DRY_RUN=0
+CHECK_INPUTS=0
 HAS_CUSTOM_SHARDS=0
 EXTRA_ARGS=()
 FORCE_ARGS=()
@@ -51,6 +53,7 @@ ALL_SHARDS=(
   H6O_cal H6Q_cal_ortho H6Q_f36_ortho_a H6Q_f36_ortho_b H6F_ortho H6Q_scale_all H6F_scale_all
   H6O_val H6O_f36_a H6O_f36_b H6O_pub H6O_scale
   H7O_ablation H7Q_ablation H7O_lifecycle H7O_audit H7F_ablation
+  H9QL_cal H9QL_val H9QL_f36_a H9QL_f36_b H9QL_pub H9QL_scale H9QL_mech_oracle
 )
 
 while (($#)); do
@@ -69,6 +72,16 @@ while (($#)); do
       [[ $# -ge 2 ]] || { echo "--mode requires smoke or formal" >&2; exit 2; }
       MODE="$2"
       shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+    --check-inputs)
+      CHECK_INPUTS=1
+      EXTRA_ARGS+=("$1")
+      shift
       ;;
     --force-shards)
       shift
@@ -139,6 +152,10 @@ set +e
 "${CMD[@]}"
 RUN_RC=$?
 set -e
+
+if [[ "$DRY_RUN" -eq 1 || "$CHECK_INPUTS" -eq 1 ]]; then
+  exit "$RUN_RC"
+fi
 
 if [[ -n "$RUN_DIR" ]]; then
   SUMMARY_DIR="$RUN_DIR"

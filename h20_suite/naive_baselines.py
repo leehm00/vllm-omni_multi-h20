@@ -13,7 +13,7 @@ import gc
 import math
 import time
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal
 
 import numpy as np
@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from .metrics import rgb_sha256
+from .qwen_runtime import TOTAL_STEPS
 
 # ---------------------------------------------------------------------------
 # 1. Vanilla Cache-DiT (DBCache: Fn / Bn / Residual L1 Diff, NO TaylorSeer, NO SCM)
@@ -1403,6 +1404,7 @@ def run_qwen_naive_regione(
 
     partition_step = int(cfg_spec.warmup_step) - 1
     smooth_start = n_steps - int(cfg_spec.post_step)
+    has_local_window = partition_step + 1 < smooth_start
     forced_steps = {int(s) - 1 for s in cfg_spec.refresh_steps if partition_step < (int(s) - 1) < smooth_start}
     merge_steps = sorted({*forced_steps, smooth_start})
 
@@ -1525,8 +1527,13 @@ def run_qwen_naive_regione(
             if step_i in merge_steps and int(latents.shape[1]) != n_noisy:
                 latents = _merge(latents)
 
-            is_local = (step_i > partition_step) and (step_i < smooth_start) and (step_i not in forced_steps)
-            if step_i == partition_step or step_i in forced_steps:
+            is_local = (
+                has_local_window
+                and (step_i > partition_step)
+                and (step_i < smooth_start)
+                and (step_i not in forced_steps)
+            )
+            if has_local_window and (step_i == partition_step or step_i in forced_steps):
                 kv_action = "store_full"
             elif is_local:
                 kv_action = "update_local"
@@ -2208,14 +2215,17 @@ def run_qwen_cachedit(
     prompt: str,
     seed: int,
     cfg_spec: DBCacheConfig,
+    num_steps: int = TOTAL_STEPS,
+    branches: int | None = None,
 ) -> tuple[Image.Image | None, dict[str, Any]]:
     """Run strictly naive Vanilla Cache-DiT (DBCache, no C1+C2, no Triton) on Qwen-Image-Edit-2509."""
-    from .qwen_runtime import TOTAL_STEPS, build_qwen_schedule
+    from .qwen_runtime import build_qwen_schedule
 
-    sched = build_qwen_schedule("Native", len(images))
-    cfg_enabled = rt.cfg > 1.0
+    eff_branches = (2 if rt.cfg > 1.0 else 1) if branches is None else int(branches)
+    sched = build_qwen_schedule("Native", len(images), steps=int(num_steps), branches=eff_branches)
+    cfg_enabled = eff_branches > 1
     with install_qwen_cachedit(
-        rt.model, cfg_spec=cfg_spec, num_steps=TOTAL_STEPS, cfg=cfg_enabled
+        rt.model, cfg_spec=cfg_spec, num_steps=int(num_steps), cfg=cfg_enabled
     ) as dc_stats:
         img, _, stats = rt.generate(
             images,
@@ -2248,15 +2258,18 @@ def run_qwen_online_plus_cachedit(
     use_c1_cache: bool = True,
     use_c2_vit_cache: bool = True,
     packed_int8: bool = True,
+    num_steps: int = TOTAL_STEPS,
+    branches: int | None = None,
 ) -> tuple[Image.Image | None, dict[str, Any]]:
     """Run orthogonal composition: Online-PerRef (spatial/ref KV reuse) + Cache-DiT (temporal middle-block skip)."""
-    from .qwen_runtime import TOTAL_STEPS, build_qwen_schedule
+    from .qwen_runtime import build_qwen_schedule
     from .v2_helpers import make_gpu_observer
 
     dev = rt.pipe._execution_device
-    sched = build_qwen_schedule("Native", len(images))
+    eff_branches = (2 if rt.cfg > 1.0 else 1) if branches is None else int(branches)
+    sched = build_qwen_schedule("Native", len(images), steps=int(num_steps), branches=eff_branches)
     obs = make_gpu_observer(cross_cfg, sketch_banks, len(images), dev)
-    cfg_enabled = rt.cfg > 1.0
+    cfg_enabled = eff_branches > 1
 
     def _active_sig() -> Any:
         ctx = getattr(rt, "_active_ctx", None)
@@ -2278,7 +2291,7 @@ def run_qwen_online_plus_cachedit(
     with install_qwen_cachedit(
         rt.model,
         cfg_spec=dbcache_cfg,
-        num_steps=TOTAL_STEPS,
+        num_steps=int(num_steps),
         cfg=cfg_enabled,
         force_compute_steps=frozenset({int(cross_cfg.probe_step)}),
         active_sig_fn=_active_sig,
@@ -2350,13 +2363,18 @@ def run_qwen_toca(
     prompt: str,
     seed: int,
     cfg_spec: ToCaConfig,
+    num_steps: int | None = None,
+    branches: int | None = None,
 ) -> tuple[Image.Image | None, dict[str, Any]]:
     """Run strictly naive pure-PyTorch ToCa (no C1+C2, no Triton) on Qwen-Image-Edit-2509."""
     from .qwen_runtime import build_qwen_schedule
 
-    sched = build_qwen_schedule("Native", len(images))
-    cfg_enabled = rt.cfg > 1.0
-    with install_qwen_toca(rt.model, cfg_spec=cfg_spec, cfg=cfg_enabled) as tc_stats:
+    eff_steps = int(cfg_spec.num_steps) if num_steps is None else int(num_steps)
+    eff_branches = (2 if rt.cfg > 1.0 else 1) if branches is None else int(branches)
+    eff_cfg_spec = cfg_spec if int(cfg_spec.num_steps) == eff_steps else replace(cfg_spec, num_steps=eff_steps)
+    sched = build_qwen_schedule("Native", len(images), steps=eff_steps, branches=eff_branches)
+    cfg_enabled = eff_branches > 1
+    with install_qwen_toca(rt.model, cfg_spec=eff_cfg_spec, cfg=cfg_enabled) as tc_stats:
         img, _, stats = rt.generate(
             images,
             prompt,

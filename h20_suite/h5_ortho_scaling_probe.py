@@ -764,8 +764,8 @@ def _run_k_scaling_probe(cfg: dict[str, Any]) -> dict[str, Any]:
                     imgs = [rec["variants"][str(res)]["image"] for rec in c["images"]]
                     hashes = [rec["variants"][str(res)]["rgb_sha"] for rec in c["images"]]
                     k_refs = len(imgs)
-                    p_r0 = str(c["prompts"]["P1"])
-                    p_r1 = str(c["prompts"]["P2_local"])
+                    p_r0 = str(c["prompts"]["P1"]).strip()
+                    p_r1 = f"{p_r0} {str(c['prompts']['P2_local']).strip()}"
 
                     c1 = Flux2C1Cache()
                     cap = run_flux2_request(
@@ -808,6 +808,7 @@ def _run_k_scaling_probe(cfg: dict[str, Any]) -> dict[str, Any]:
                         rows.append(
                             {
                                 "model": "flux2-klein-4b", "case_id": c["id"], "k_refs": k_refs, "resolution": res,
+                                "prompt_contract": "refinement_append", "prompt_r0": p_r0, "prompt_r1": p_r1,
                                 "arm": arm_lbl, "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                                 "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                                 "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
@@ -839,8 +840,8 @@ def _run_k_scaling_probe(cfg: dict[str, Any]) -> dict[str, Any]:
                     imgs = [rec["variants"][str(res)]["image"] for rec in c["images"]]
                     hashes = [rec["variants"][str(res)]["rgb_sha"] for rec in c["images"]]
                     k_refs = len(imgs)
-                    p_r0 = str(c["prompts"]["P1"])
-                    p_r1 = str(c["prompts"]["P2_local"])
+                    p_r0 = str(c["prompts"]["P1"]).strip()
+                    p_r1 = f"{p_r0} {str(c['prompts']['P2_local']).strip()}"
                     nat_sched = build_qwen_schedule("Native", k_refs)
 
                     fe = QwenZeroDriftFrontendCache()
@@ -889,6 +890,7 @@ def _run_k_scaling_probe(cfg: dict[str, Any]) -> dict[str, Any]:
                         rows.append(
                             {
                                 "model": "qwen-2509", "case_id": c["id"], "k_refs": k_refs, "resolution": res,
+                                "prompt_contract": "refinement_append", "prompt_r0": p_r0, "prompt_r1": p_r1,
                                 "arm": arm_lbl, "fallback_mode": dec.get("fallback_mode", "full_fresh" if arm_lbl == "Native" else "none"),
                                 "mse": float(qm["mse"]), "psnr": round(float(qm["psnr"]), 3), "exact_match": bool(qm["exact_rgb_match"]),
                                 "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
@@ -917,6 +919,7 @@ def _run_k_scaling_probe(cfg: dict[str, Any]) -> dict[str, Any]:
         "mode": mode,
         "gpu_idx": gpu_idx,
         "cal_source": cal_src,
+        "prompt_contract": "refinement_append",
         "load_info": load_info,
         "rows": rows,
         "wall_seconds": round(wall_s, 2),

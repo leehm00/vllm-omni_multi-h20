@@ -72,9 +72,19 @@ from .v2_helpers import (
 def _select_best_selector_cfg(
     samples: list[dict[str, Any]],
     base_cfg: OnlineSelectorConfig,
+    *,
+    tail_safe: bool = False,
+    max_mean_lpips: float = 0.04,
+    max_tail_lpips: float = 0.055,
+    min_pass_rate_05: float = 0.90,
 ) -> tuple[OnlineSelectorConfig, dict[str, Any]]:
-    """Sweep static + Cal12 data-driven threshold grid purely over Cal12 outcomes."""
-    grid = list(selector_search_grid(base_cfg.model))
+    """Sweep static + Cal12 data-driven threshold grid purely over Cal12 outcomes.
+
+    When ``tail_safe=True``, adds tail-risk constraints (max/p90 LPIPS and <=0.05 pass rate)
+    and prevents greedy collapse to unconditional Cross-WholeBundle when WholeBundle exhibits
+    tail failures on Cal12.
+    """
+    grid = list(selector_search_grid(base_cfg.model, mode=base_cfg.mode))
     all_scores = sorted(float(v) for smp in samples for v in smp["scores"].values())
     if all_scores:
         def _q(p: float) -> float:
@@ -88,8 +98,24 @@ def _select_best_selector_cfg(
                     for hr in (None, 1.20):
                         grid.append({"tau_reuse": tr, "tau_fallback": tf, "always_keep_top1_fresh_if_hetero": hr})
 
-    best_feasible: tuple[float, float, OnlineSelectorConfig, dict[str, Any]] | None = None
-    best_fallback: tuple[float, float, OnlineSelectorConfig, dict[str, Any]] | None = None
+    # Reference unconditional WholeBundle metrics on Cal12 for degeneracy check
+    wb_actions: list[tuple[str, tuple[int, ...]]] = []
+    wb_lps: list[float] = []
+    for smp in samples:
+        all_keys = tuple(sorted(int(k) for k in smp["scores"].keys()))
+        wb_key = ("reuse", all_keys) if ("reuse", all_keys) in smp["outcomes"] else ("full_fresh", ())
+        wb_actions.append(wb_key)
+        wb_lps.append(float(smp["outcomes"][wb_key]["lpips"]))
+    wb_mean_lp = float(statistics.mean(wb_lps)) if wb_lps else 0.0
+    wb_p90_lp = float(percentile(wb_lps, 0.90)) if wb_lps else 0.0
+    wb_max_lp = max(wb_lps) if wb_lps else 0.0
+    wb_pass_05 = (sum(1 for v in wb_lps if v <= 0.05) / len(wb_lps)) if wb_lps else 1.0
+
+    best_feasible: tuple[Any, OnlineSelectorConfig, dict[str, Any]] | None = None
+    best_fallback: tuple[Any, OnlineSelectorConfig, dict[str, Any]] | None = None
+    best_tier1: tuple[Any, OnlineSelectorConfig, dict[str, Any]] | None = None
+    best_tier2: tuple[Any, OnlineSelectorConfig, dict[str, Any]] | None = None
+    best_tier3: tuple[Any, OnlineSelectorConfig, dict[str, Any]] | None = None
 
     for cand in grid:
         cfg_c = OnlineSelectorConfig(
@@ -105,19 +131,22 @@ def _select_best_selector_cfg(
             qwen_fallback_mode=base_cfg.qwen_fallback_mode,
             reuse_start_cross=base_cfg.reuse_start_cross,
             within_anchor_step=base_cfg.within_anchor_step,
+            structural_guard_policy=base_cfg.structural_guard_policy,
+            anchor_step_stride=base_cfg.anchor_step_stride,
         )
         lpips_vals: list[float] = []
         mac_vals: list[float] = []
         e2e_vals: list[float] = []
         fb_cnt = 0
-        for smp in samples:
+        n_diff_wb = 0
+        for idx_s, smp in enumerate(samples):
             dec = decide_per_ref_action(smp["scores"], cfg_c)
             if dec.fallback_mode != "none":
                 fb_cnt += 1
             if dec.fallback_mode == "full_fresh":
-                outcome = smp["outcomes"][("full_fresh", ())]
+                rkey: tuple[str, tuple[int, ...]] = ("full_fresh", ())
             elif dec.fallback_mode == "late25":
-                outcome = smp["outcomes"].get(("late25", ()), smp["outcomes"][("full_fresh", ())])
+                rkey = ("late25", ()) if ("late25", ()) in smp["outcomes"] else ("full_fresh", ())
             else:
                 rkey = ("reuse", tuple(sorted(dec.reuse_refs)))
                 if rkey not in smp["outcomes"]:
@@ -125,33 +154,88 @@ def _select_best_selector_cfg(
                     rkey = ("reuse", (min(smp["scores"], key=lambda k: smp["scores"][k]),))
                     if rkey not in smp["outcomes"]:
                         rkey = ("full_fresh", ())
-                outcome = smp["outcomes"][rkey]
+            if rkey != wb_actions[idx_s]:
+                n_diff_wb += 1
+            outcome = smp["outcomes"][rkey]
             lpips_vals.append(float(outcome["lpips"]))
             mac_vals.append(float(outcome["mac_speedup"]))
             e2e_vals.append(float(outcome["e2e_speedup"]))
 
         mean_lp = float(statistics.mean(lpips_vals))
+        p90_lp = float(percentile(lpips_vals, 0.90)) if lpips_vals else 0.0
+        max_lp = max(lpips_vals) if lpips_vals else 0.0
+        pass_05 = (sum(1 for v in lpips_vals if v <= 0.05) / len(lpips_vals)) if lpips_vals else 1.0
         mean_mac = float(statistics.mean(mac_vals))
         mean_e2e = float(statistics.mean(e2e_vals))
         summary = {
             "cal_mean_lpips": round(mean_lp, 4),
-            "cal_max_lpips": round(max(lpips_vals), 4),
+            "cal_p90_lpips": round(p90_lp, 4),
+            "cal_max_lpips": round(max_lp, 4),
+            "cal_pass_rate_05": round(pass_05, 4),
             "cal_mean_mac_speedup": round(mean_mac, 4),
             "cal_mean_e2e_speedup": round(mean_e2e, 4),
             "cal_fallback_rate": round(fb_cnt / max(1, len(samples)), 3),
+            "wb_cal_mean_lpips": round(wb_mean_lp, 4),
+            "wb_cal_p90_lpips": round(wb_p90_lp, 4),
+            "wb_cal_max_lpips": round(wb_max_lp, 4),
+            "wb_cal_pass_rate_05": round(wb_pass_05, 4),
+            "n_diff_from_wb": int(n_diff_wb),
+            "degenerate_to_wholebundle": bool(n_diff_wb == 0),
+            "selection_tier": "legacy_mean" if not tail_safe else "unassigned",
         }
-        if mean_lp <= 0.04 and mean_mac > 1.02:
-            rank = (mean_mac, -mean_lp)
-            if best_feasible is None or rank > (best_feasible[0], best_feasible[1]):
-                best_feasible = (rank[0], rank[1], cfg_c, summary)
-        fb_rank = (-mean_lp, mean_mac) if (base_cfg.mode != "within" or mean_mac > 1.02) else (-999.0, mean_mac)
-        if best_fallback is None or fb_rank > (best_fallback[0], best_fallback[1]):
-            best_fallback = (fb_rank[0], fb_rank[1], cfg_c, summary)
+        if not tail_safe:
+            if mean_lp <= max_mean_lpips and mean_mac > 1.02:
+                rank = (mean_mac, -mean_lp)
+                if best_feasible is None or rank > best_feasible[0]:
+                    best_feasible = (rank, cfg_c, summary)
+            fb_rank = (-mean_lp, mean_mac) if (base_cfg.mode != "within" or mean_mac > 1.02) else (-999.0, mean_mac)
+            if best_fallback is None or fb_rank > best_fallback[0]:
+                best_fallback = (fb_rank, cfg_c, summary)
+            continue
 
+        # Tail-safe tiered calibration objective
+        wb_has_tail_risk = wb_max_lp > 0.05
+        if (
+            mean_lp <= min(0.030, max_mean_lpips)
+            and max_lp <= max_tail_lpips
+            and pass_05 >= min_pass_rate_05
+            and mean_mac > 1.02
+            and (not wb_has_tail_risk or (n_diff_wb >= 1 and max_lp < wb_max_lp))
+        ):
+            r1 = (round(pass_05, 4), round(mean_mac, 3), -mean_lp, -max_lp)
+            if best_tier1 is None or r1 > best_tier1[0]:
+                best_tier1 = (r1, cfg_c, {**summary, "selection_tier": "tier1_tail_safe"})
+        elif (
+            mean_lp <= max_mean_lpips
+            and pass_05 >= min_pass_rate_05
+            and mean_mac > 1.02
+        ):
+            r2 = (
+                1 if (not wb_has_tail_risk or n_diff_wb >= 1) else 0,
+                round(pass_05, 4),
+                round(mean_mac, 3),
+                -mean_lp,
+                -max_lp,
+            )
+            if best_tier2 is None or r2 > best_tier2[0]:
+                best_tier2 = (r2, cfg_c, {**summary, "selection_tier": "tier2_pass_safe"})
+        elif mean_lp <= max_mean_lpips and mean_mac > 1.02:
+            r3 = (pass_05, -max_lp, mean_mac, -mean_lp)
+            if best_tier3 is None or r3 > best_tier3[0]:
+                best_tier3 = (r3, cfg_c, {**summary, "selection_tier": "tier3_fallback_tail"})
+
+        fb_rank_ts = (pass_05, -max_lp, -mean_lp, mean_mac) if (base_cfg.mode != "within" or mean_mac > 1.02) else (-999.0, -999.0, -999.0, mean_mac)
+        if best_fallback is None or fb_rank_ts > best_fallback[0]:
+            best_fallback = (fb_rank_ts, cfg_c, {**summary, "selection_tier": "fallback_best_tail"})
+
+    if tail_safe:
+        for chosen in (best_tier1, best_tier2, best_tier3, best_fallback):
+            if chosen is not None:
+                return chosen[1], chosen[2]
     if best_feasible is not None:
-        return best_feasible[2], best_feasible[3]
+        return best_feasible[1], best_feasible[2]
     assert best_fallback is not None
-    return best_fallback[2], best_fallback[3]
+    return best_fallback[1], best_fallback[2]
 
 
 def _calibrate_flux2(

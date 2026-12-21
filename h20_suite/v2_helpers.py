@@ -135,16 +135,23 @@ def warmup_flux2_pipeline(pipe: Any, case: dict[str, Any], *, resolution: int = 
     clean_cuda(dev)
 
 
-def warmup_qwen_runtime(rt: PerRefQwenSCARuntime, case: dict[str, Any]) -> None:
+def warmup_qwen_runtime(
+    rt: PerRefQwenSCARuntime,
+    case: dict[str, Any],
+    *,
+    steps: int = TOTAL_STEPS,
+    branches: int | None = None,
+) -> None:
     """Warm up Qwen-Image-Edit CUDA allocators and Triton kernels before timed benchmarks."""
     imgs, hashes, _, _ = resize_case_images(case, resolution=rt.height)
     dev = rt.pipe._execution_device
     warmup_triton_kernels(dev)
+    eff_branches = (2 if rt.cfg > 1.0 else 1) if branches is None else int(branches)
     rt.generate(
         imgs,
         str(case["p1_prompt"]),
         image_hashes=hashes,
-        schedule=build_qwen_schedule("Native", len(imgs)),
+        schedule=build_qwen_schedule("Native", len(imgs), steps=int(steps), branches=eff_branches),
         seed=0,
         uninstrumented=True,
     )
@@ -232,7 +239,7 @@ def build_selective_flux2_plans(
 
 
 def remap_kv_bank_refs(bank: PreRopeQwenKVBank | Flux2PreRopeStepBank | PreRopeOmniGen2KVBank, ref_map: dict[int, int]) -> Any:
-    """Remap cached Pre-RoPE reference indices ``src_ref_k -> dst_ref_k`` without duplicating tensors."""
+    """Remap cached Pre-RoPE reference indices ``src_ref_k -> dst_ref_k`` while preserving source-set provenance."""
     if isinstance(bank, PreRopeOmniGen2KVBank):
         out_o = PreRopeOmniGen2KVBank(
             payload_dtype=bank.payload_dtype,
@@ -243,10 +250,15 @@ def remap_kv_bank_refs(bank: PreRopeQwenKVBank | Flux2PreRopeStepBank | PreRopeO
             group_sizes=None,
             n_layers=bank.n_layers,
             capture_calls=bank.capture_calls,
+            source_ref_hashes=tuple(bank.source_ref_hashes),
+            bank_version=bank.bank_version,
         )
         for (call_i, layer_i, src_k), val in bank.entries.items():
             if src_k in ref_map:
-                out_o.entries[(call_i, layer_i, int(ref_map[src_k]))] = val
+                dst_k = int(ref_map[src_k])
+                out_o.entries[(call_i, layer_i, dst_k)] = val
+                if src_k in bank.ref_sha_by_k:
+                    out_o.ref_sha_by_k[dst_k] = bank.ref_sha_by_k[src_k]
         return out_o
 
     if isinstance(bank, PreRopeQwenKVBank):
@@ -260,10 +272,15 @@ def remap_kv_bank_refs(bank: PreRopeQwenKVBank | Flux2PreRopeStepBank | PreRopeO
             n_layers=bank.n_layers,
             sigmas=list(bank.sigmas),
             capture_calls=bank.capture_calls,
+            source_ref_hashes=tuple(bank.source_ref_hashes),
+            bank_version=bank.bank_version,
         )
         for (call_i, layer_i, src_k), val in bank.entries.items():
             if src_k in ref_map:
-                out.entries[(call_i, layer_i, int(ref_map[src_k]))] = val
+                dst_k = int(ref_map[src_k])
+                out.entries[(call_i, layer_i, dst_k)] = val
+                if src_k in bank.ref_sha_by_k:
+                    out.ref_sha_by_k[dst_k] = bank.ref_sha_by_k[src_k]
         return out
 
     out_f = Flux2PreRopeStepBank(
@@ -273,6 +290,8 @@ def remap_kv_bank_refs(bank: PreRopeQwenKVBank | Flux2PreRopeStepBank | PreRopeO
         packed_int8=bank.packed_int8,
         keep_on_device=bank.keep_on_device,
         capture_steps=bank.capture_steps,
+        source_ref_hashes=tuple(bank.source_ref_hashes),
+        bank_version=bank.bank_version,
     )
     for (step_i, layer_i, src_k), val in bank.entries.items():
         if src_k in ref_map:
@@ -292,10 +311,14 @@ def remap_sketch_bank_refs(sketch: GpuSketchBank, ref_map: dict[int, int]) -> Gp
         probe_layers=sketch.probe_layers,
         pool_stride=sketch.pool_stride,
         n_refs=(max(ref_map.values()) + 1 if ref_map else 0),
+        source_ref_hashes=tuple(sketch.source_ref_hashes),
     )
     for (layer_i, src_k), ten in sketch.entries.items():
         if src_k in ref_map:
-            out.entries[(layer_i, int(ref_map[src_k]))] = ten
+            dst_k = int(ref_map[src_k])
+            out.entries[(layer_i, dst_k)] = ten
+            if src_k in sketch.ref_sha_by_k:
+                out.ref_sha_by_k[dst_k] = sketch.ref_sha_by_k[src_k]
     return out
 
 
@@ -330,7 +353,12 @@ def attn_token_masks_from_records(
     return masks
 
 
-def suggest_teacache_candidates(traces: list[list[float]], *, is_flux2: bool) -> list[float]:
+def suggest_teacache_candidates(
+    traces: list[list[float]],
+    *,
+    is_flux2: bool,
+    is_few_step: bool = False,
+) -> list[float]:
     """Pick 4 distinct relative-L1 threshold candidates directly from Cal12 trace quantiles."""
     flat = sorted(float(x) for tr in traces for x in tr if x > 0.0)
     if not flat:
@@ -339,6 +367,9 @@ def suggest_teacache_candidates(traces: list[list[float]], *, is_flux2: bool) ->
     if is_flux2:
         # 4-step FLUX.2: accumulated L1 jumps cleanly at thresholds slightly above step 1..3 values
         cands = [q(0.20) * 1.02, q(0.45) * 1.02, q(0.70) * 1.02, q(0.90) * 1.05]
+    elif is_few_step:
+        # 8-step few-step distilled Qwen: bracket 1..4 skipped steps cleanly
+        cands = [q(0.15) * 1.02, q(0.35) * 1.02, q(0.55) * 1.02, q(0.78) * 1.02]
     else:
         # 28-step Qwen: span conservative low-quantile thresholds (~10-25% skip) up to faster thresholds
         cands = [q(0.10) * 1.0, q(0.22) * 1.2, q(0.38) * 1.5, q(0.60) * 2.1]
@@ -399,14 +430,19 @@ def default_selector_config(model: str, *, mode: str = "cross") -> OnlineSelecto
     )
 
 
-def selector_search_grid(model: str) -> list[dict[str, Any]]:
+def selector_search_grid(model: str, *, mode: str = "cross") -> list[dict[str, Any]]:
     if model == "flux2":
-        tau_reuses = (0.18, 0.25, 0.32, 0.42, 0.60)
-        tau_fallbacks = (0.40, 0.55, 0.75, 1.20)
+        tau_reuses: tuple[float, ...] = (0.18, 0.25, 0.32, 0.42, 0.60)
+        tau_fallbacks: tuple[float, ...] = (0.40, 0.55, 0.75, 1.20)
+        heteros: tuple[float | None, ...] = (None, 1.15, 1.25)
+    elif model == "omnigen2" and mode == "cross":
+        tau_reuses = (0.14, 0.18, 0.22, 0.26, 0.30, 0.34, 0.38, 0.44, 0.52)
+        tau_fallbacks = (0.36, 0.46, 0.58, 0.72)
+        heteros = (1.05, 1.12, 1.20, 1.35, None)
     else:
         tau_reuses = (0.20, 0.28, 0.36, 0.48, 0.68)
         tau_fallbacks = (0.45, 0.60, 0.80, 1.20)
-    heteros = (None, 1.15, 1.25)
+        heteros = (None, 1.15, 1.25)
     out: list[dict[str, Any]] = []
     for tr in tau_reuses:
         for tf in tau_fallbacks:
@@ -460,14 +496,17 @@ def run_qwen_teacache(
     seed: int,
     rel_l1_thresh: float,
     coefficients: tuple[float, ...] = LINEAR_TEACACHE_COEFFS,
+    num_steps: int = TOTAL_STEPS,
+    branches: int | None = None,
 ) -> tuple[Image.Image | None, dict[str, Any]]:
-    sched = build_qwen_schedule("Native", len(images))
-    cfg_enabled = rt.cfg > 1.0
+    eff_branches = (2 if rt.cfg > 1.0 else 1) if branches is None else int(branches)
+    sched = build_qwen_schedule("Native", len(images), steps=int(num_steps), branches=eff_branches)
+    cfg_enabled = eff_branches > 1
     with install_qwen_teacache(
         rt.model,
         rel_l1_thresh=float(rel_l1_thresh),
         coefficients=coefficients,
-        num_steps=TOTAL_STEPS,
+        num_steps=int(num_steps),
         cfg=cfg_enabled,
     ) as tc_stats:
         img, _, stats = rt.generate(

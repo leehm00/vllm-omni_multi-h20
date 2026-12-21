@@ -39,6 +39,55 @@ V2_3_STAGE2_SHARDS = (
 ALL_V2_3_SHARDS = (*V2_3_STAGE1_SHARDS, *V2_3_STAGE2_SHARDS)
 
 V2_4_SUPP_SHARDS = ("H7O_ablation", "H7Q_ablation", "H7O_lifecycle", "H7O_audit", "H7F_ablation")
+V2_5_P0_GATE_SHARDS = (
+    "H8O_p0_val_guard",
+    "H8O_p0_mech_oracle",
+    "H8Q_p0_mech_oracle",
+    "H8Q_p0_sparse_stride",
+)
+V2_6_QWEN_LIGHTNING8_STAGE1_SHARDS = ("H9QL_cal",)
+V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS = (
+    "H9QL_val",
+    "H9QL_f36_a",
+    "H9QL_f36_b",
+    "H9QL_pub",
+    "H9QL_scale",
+    "H9QL_mech_oracle",
+)
+ALL_V2_6_SHARDS = (*V2_6_QWEN_LIGHTNING8_STAGE1_SHARDS, *V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS)
+
+SHARD_DEPS: dict[str, tuple[str, ...]] = {
+    **{sid: () for sid in V2_5_P0_GATE_SHARDS},
+    "H9QL_cal": (),
+    **{sid: ("H9QL_cal",) for sid in V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS},
+}
+SHARD_EST_MINUTES: dict[str, int] = {
+    "H8O_p0_val_guard": 35,
+    "H8O_p0_mech_oracle": 45,
+    "H8Q_p0_mech_oracle": 60,
+    "H8Q_p0_sparse_stride": 30,
+    "H9QL_cal": 15,
+    "H9QL_val": 20,
+    "H9QL_f36_a": 25,
+    "H9QL_f36_b": 25,
+    "H9QL_pub": 20,
+    "H9QL_scale": 20,
+    "H9QL_mech_oracle": 25,
+}
+SHARD_PREF_GPU: dict[str, str] = {
+    "H8O_p0_val_guard": "any_idle",
+    "H8O_p0_mech_oracle": "any_idle",
+    "H8Q_p0_mech_oracle": "h20_96gb",
+    "H8Q_p0_sparse_stride": "h20_96gb",
+    **{sid: "h20_96gb" for sid in ALL_V2_6_SHARDS},
+}
+SHARD_MODEL_NEEDS: dict[str, tuple[str, ...]] = {
+    "H8O_p0_val_guard": ("omnigen2",),
+    "H8O_p0_mech_oracle": ("omnigen2",),
+    "H8Q_p0_mech_oracle": ("qwen",),
+    "H8Q_p0_sparse_stride": ("qwen",),
+    **{sid: ("qwen", "qwen_lightning_lora") for sid in ALL_V2_6_SHARDS},
+}
 
 STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H6O_f36_a": 100,
@@ -51,16 +100,26 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H3FQ_b": 80,
     "H4BQ_f36_a": 80,
     "H4BQ_f36_b": 80,
+    "H8Q_p0_mech_oracle": 78,
     "H6O_val": 75,
     "H7O_lifecycle": 70,
+    "H8O_p0_mech_oracle": 68,
     "H2Q": 65,
+    "H8O_p0_val_guard": 62,
     "H6Q_scale_all": 60,
     "H6O_scale": 60,
+    "H9QL_f36_a": 60,
+    "H9QL_f36_b": 60,
+    "H8Q_p0_sparse_stride": 58,
     "H1Q": 55,
     "H4BQ_val": 55,
+    "H9QL_mech_oracle": 52,
     "H5Q_probe": 50,
     "H4DQ": 45,
     "H6O_pub": 45,
+    "H9QL_val": 45,
+    "H9QL_scale": 40,
+    "H9QL_pub": 35,
     "H7O_audit": 35,
     "H3S": 30,
     "H3FF": 25,
@@ -89,6 +148,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             + list(V2_2_PROBE_SHARDS)
             + list(ALL_V2_3_SHARDS)
             + list(V2_4_SUPP_SHARDS)
+            + list(V2_5_P0_GATE_SHARDS)
+            + list(ALL_V2_6_SHARDS)
         ),
     )
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -96,6 +157,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--check-inputs", action="store_true")
     parser.add_argument("--qwen-model", type=str, default=None)
+    parser.add_argument("--qwen-lightning-lora", type=str, default=None)
     parser.add_argument("--flux2-model", type=str, default=None)
     parser.add_argument("--omnigen2-model", type=str, default=None)
     parser.add_argument("--clip-model", type=str, default=None)
@@ -105,6 +167,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--imgedit-dir", type=str, default=None, help="Optional offline ImgEdit-Bench dataset dir for H4D")
     parser.add_argument("--enable-vlm-judge", action="store_true")
     parser.add_argument("--skip-qwen", action="store_true")
+    parser.add_argument("--skip-qwen-lightning", action="store_true")
     parser.add_argument("--skip-flux2", action="store_true")
     parser.add_argument("--skip-omnigen2", action="store_true")
     parser.add_argument("--force-shards", nargs="*", default=[])
@@ -163,6 +226,7 @@ def _run_stage(
                 "out_dir": str(shard_dir),
                 "results_root": str(run_dir),
                 "qwen_model": args.qwen_model,
+                "qwen_lightning_lora": args.qwen_lightning_lora,
                 "flux2_model": args.flux2_model,
                 "omnigen2_model": args.omnigen2_model,
                 "clip_model": args.clip_model,
@@ -172,6 +236,7 @@ def _run_stage(
                 "imgedit_dir": args.imgedit_dir,
                 "enable_vlm_judge": bool(args.enable_vlm_judge),
                 "skip_qwen": bool(args.skip_qwen),
+                "skip_qwen_lightning": bool(args.skip_qwen_lightning),
                 "skip_flux2": bool(args.skip_flux2),
                 "skip_omnigen2": bool(args.skip_omnigen2),
             }
@@ -243,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
 
     env_info = discover_environment(
         qwen_override=args.qwen_model,
+        qwen_lightning_lora_override=args.qwen_lightning_lora,
         flux2_override=args.flux2_model,
         omnigen2_override=args.omnigen2_model,
         clip_override=args.clip_model,
@@ -266,9 +332,23 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = default_results_root() / f"h20-v2-{args.mode}-{stamp}-{uuid4().hex[:6]}"
 
     req_set = list(dict.fromkeys(args.shards))
-    s1_all = [s for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS, *V2_3_STAGE1_SHARDS) if s in req_set]
+    s1_all = [
+        s
+        for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS, *V2_3_STAGE1_SHARDS, *V2_6_QWEN_LIGHTNING8_STAGE1_SHARDS)
+        if s in req_set
+    ]
     s2_raw = [
-        s for s in (*STAGE2_SHARDS, *V2_1_STAGE2_SHARDS, *V2_2_PROBE_SHARDS, *V2_3_STAGE2_SHARDS, *V2_4_SUPP_SHARDS) if s in req_set
+        s
+        for s in (
+            *STAGE2_SHARDS,
+            *V2_1_STAGE2_SHARDS,
+            *V2_2_PROBE_SHARDS,
+            *V2_3_STAGE2_SHARDS,
+            *V2_4_SUPP_SHARDS,
+            *V2_5_P0_GATE_SHARDS,
+            *V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS,
+        )
+        if s in req_set
     ]
     s2_all = [sid for _, sid in sorted(enumerate(s2_raw), key=lambda p: (-STAGE2_LPT_WEIGHT.get(p[1], 10), p[0]))]
 
@@ -309,8 +389,10 @@ def main(argv: list[str] | None = None) -> int:
         "skipped_resume": s1_skip + s2_skip,
         "resume_details": resume_reasons,
         "skip_qwen": bool(args.skip_qwen),
+        "skip_qwen_lightning": bool(args.skip_qwen_lightning),
         "skip_flux2": bool(args.skip_flux2),
         "skip_omnigen2": bool(args.skip_omnigen2),
+        "qwen_lightning_lora": args.qwen_lightning_lora,
         "omnigen2_model": args.omnigen2_model,
         "force_shards": list(args.force_shards or []),
         "enable_vlm_judge": bool(args.enable_vlm_judge),

@@ -53,6 +53,19 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H7Q_ablation": ("h20_suite.h7_supplementary_ablations", {"model": "qwen", "phase": "ablation"}),
     "H7F_ablation": ("h20_suite.h7_supplementary_ablations", {"model": "flux2", "phase": "ablation"}),
     "H7O_ablation": ("h20_suite.h7_supplementary_ablations", {"model": "omnigen2", "phase": "ablation"}),
+    # v2.5 P0 Gate Shards (Cal12 / Val12 only, zero Final36 leakage)
+    "H8O_p0_val_guard": ("h20_suite.h8_p0_gates", {"model": "omnigen2", "phase": "p0_val_guard"}),
+    "H8O_p0_mech_oracle": ("h20_suite.h8_p0_gates", {"model": "omnigen2", "phase": "p0_mech_oracle"}),
+    "H8Q_p0_mech_oracle": ("h20_suite.h8_p0_gates", {"model": "qwen", "phase": "p0_mech_oracle"}),
+    "H8Q_p0_sparse_stride": ("h20_suite.h8_p0_gates", {"model": "qwen", "phase": "p0_sparse_stride"}),
+    # v2.6 Qwen-Image-Edit-2509-Lightning-8Step Full Matrix (H9QL)
+    "H9QL_cal": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "cal"}),
+    "H9QL_val": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "val"}),
+    "H9QL_f36_a": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "f36", "case_slice": [0, 18]}),
+    "H9QL_f36_b": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "f36", "case_slice": [18, 36]}),
+    "H9QL_pub": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "pub"}),
+    "H9QL_scale": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "scale"}),
+    "H9QL_mech_oracle": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "mech_oracle"}),
 }
 
 

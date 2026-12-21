@@ -80,3 +80,33 @@ bash scripts/run_h20_v2_1.sh \
   - `--phase p1_p2` *(default)*: closes core method attribution (`H1Q_cal`, `H1F_cal` with automatic calibration reuse from `frozen_calibration_h4b_*.json`, `H0`, `H1Q`, `H1F`, `H4DQ`) + P2 mechanism probes (`H5Q_probe`: 4-arm `Online-PerRef + CacheDiT` discriminator & `TeaCache-Conservative`; `H5Q_scale` / `H5F_scale`: `K=1..4 × 512²/1024²` scaling).
   - `--phase all`: adds P3 (`H2Q`, `H2F`, `H3S`, `H3FF`, `H3FQ_a`, `H3FQ_b`).
   - Run `python scripts/summarize_h20_v2.py <existing_run_dir>` to retroactively render clean `MSE-PSNR / Fin-PSNR / Exact%` and `case_id`-clustered 95% CIs on already-finished `v2.1` directories.
+
+## P0 Diagnostic & Gate Suite (`H8O_p0_*` / `H8Q_p0_*`)
+
+Verifies the three P0 fixes and mechanism gates strictly on `Cal12` / `Val12` (zero `Final36` leakage): deterministic reference-hash/version guard (`stale_ref_reads == 0`), OmniGen2 `tail_safe` `Cal12` selector calibration, `C2-ViT` batch-exact cache parity (eliminating Qwen2.5-VL BF16 batch-size non-associativity drift), 3-source (`cross` / `within` / `fresh`) oracle headroom on OmniGen2 & Qwen, and Qwen temporal `anchor_step_stride=2` bank storage compression.
+
+```bash
+# 1. CPU preflight check
+bash scripts/run_h20_p0_gates.sh --dry-run --check-inputs
+
+# 2. Fast GPU smoke (~10-20 min)
+bash scripts/run_h20_p0_gates.sh --mode smoke
+
+# 3. Formal P0 gates (writes <run_dir>/P0_GATE_REPORT.md)
+bash scripts/run_h20_p0_gates.sh --mode formal
+```
+
+## Qwen-Image-Edit-2509-Lightning-8Step Full Matrix (`H9QL_*`)
+
+Evaluates the same 20B `Qwen-Image-Edit-2509` backbone under 8-step distilled inference (`cfg=1.0`, `branches=1`) using the LightX2V exponential-shift `FlowMatchEulerDiscreteScheduler` (`base_shift=max_shift=log(3)`) and pure-PyTorch zero-`peft` in-place LoRA fusion. Auto-discovers `/data7/homie/models/Qwen-Image-Edit-2509/Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors` (or override via `QWEN_LIGHTNING_LORA`). Runs all 7 shards (`H9QL_cal`, `H9QL_val`, `H9QL_f36_a`, `H9QL_f36_b`, `H9QL_pub`, `H9QL_scale`, `H9QL_mech_oracle`), also integrated into `scripts/run_h20_matrix_closure.sh` and `MAIN_TABLE_MATRIX.md`.
+
+```bash
+# 1. CPU preflight check (verifies Qwen base weights + Lightning 8-step LoRA)
+bash scripts/run_h20_qwen_lightning8.sh --dry-run --check-inputs
+
+# 2. Fast GPU smoke
+bash scripts/run_h20_qwen_lightning8.sh --mode smoke
+
+# 3. Full formal H9QL matrix
+bash scripts/run_h20_qwen_lightning8.sh --mode formal
+```
