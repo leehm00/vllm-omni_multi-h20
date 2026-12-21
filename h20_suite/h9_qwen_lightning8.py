@@ -40,6 +40,7 @@ from .h8_p0_gates import (
     _rel_l2,
     _select_oracle_combos,
     _summarize_3way_oracle,
+    _tail_swap_spec,
 )
 from .metrics import (
     OfflineClipImageMetric,
@@ -1598,8 +1599,9 @@ def _eval_lifecycle_guard_lightning8(
         sk0 = st0["sketch_bank"]
         assert bank0 is not None and sk0 is not None
 
+        sw_idx, sw_key, sw_slot_lbl = _tail_swap_spec(sp)
         sw_nodes = list(base_nodes)
-        sw_nodes[1] = sp["B_prime"]
+        sw_nodes[sw_idx] = sp[sw_key]
         sw_imgs = [n["variants"]["512"]["image"] for n in sw_nodes]
         sw_hashes = [n["variants"]["512"]["rgb_sha"] for n in sw_nodes]
         pr_sw = str(sp["prompt_round2"])
@@ -1607,7 +1609,7 @@ def _eval_lifecycle_guard_lightning8(
         assert nat_im is not None
         nat_tot = float(nat_st["timings"]["total_request_s"])
 
-        unchanged = [k for k in range(k_refs) if k != 1]
+        unchanged = [k for k in range(k_refs) if k != sw_idx]
         bank_remap = remap_kv_bank_refs(bank0, {k: k for k in unchanged})
         wb_swap_sched = build_3way_qwen_schedule(
             "Swap-WB",
@@ -1635,7 +1637,7 @@ def _eval_lifecycle_guard_lightning8(
         qm_wb = compute_image_metrics(nat_im, wb_im, lpips_metric=lpips_m)
         guard_rows.append(
             {
-                "op": f"S3_swap_{sp['swap_id']}_B",
+                "op": f"S3_swap_{sp['swap_id']}_{sw_slot_lbl}",
                 "arm": "Cross-WholeBundle-Unprotected",
                 "policy": "off",
                 "lifecycle_event": "swap_ref",
@@ -1671,7 +1673,7 @@ def _eval_lifecycle_guard_lightning8(
             assert int(sg_g.get("stale_ref_reads", 0)) == 0
             guard_rows.append(
                 {
-                    "op": f"S3_swap_{sp['swap_id']}_B",
+                    "op": f"S3_swap_{sp['swap_id']}_{sw_slot_lbl}",
                     "arm": f"Online-PerRef-Guard-{pol_name}",
                     "policy": pol_name,
                     "lifecycle_event": sg_g.get("lifecycle_event", "unknown"),

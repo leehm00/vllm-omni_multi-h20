@@ -342,6 +342,17 @@ def _select_oracle_combos(
     return combos
 
 
+def _tail_swap_spec(sp: dict[str, Any]) -> tuple[int, str, str]:
+    """Return ``(slot_idx, replacement_key, slot_label)`` for a waterfall swap pair."""
+    k_refs = int(sp["k"])
+    sw_idx = k_refs - 1
+    sw_key = "C_prime" if k_refs == 3 else "B_prime"
+    sw_slot_lbl = "C" if k_refs == 3 else "B"
+    if sw_key not in sp:
+        raise KeyError(f"swap_pair {sp.get('swap_id', sp.get('id', '?'))} (k={k_refs}) missing {sw_key!r}; keys={sorted(sp.keys())}")
+    return sw_idx, sw_key, sw_slot_lbl
+
+
 def _run_h8o_p0_val_guard(cfg: dict[str, Any]) -> dict[str, Any]:
     shard_id = str(cfg.get("shard_id", "H8O_p0_val_guard"))
     out_dir = Path(cfg["out_dir"])
@@ -525,8 +536,9 @@ def _run_h8o_p0_val_guard(cfg: dict[str, Any]) -> dict[str, Any]:
             sk0 = st0["sketch_bank"]
             assert bank0 is not None and sk0 is not None
 
+            sw_idx, sw_key, sw_slot_lbl = _tail_swap_spec(sp)
             sw_nodes = list(base_nodes)
-            sw_nodes[1] = sp["B_prime"]
+            sw_nodes[sw_idx] = sp[sw_key]
             sw_imgs = [n["variants"]["512"]["image"] for n in sw_nodes]
             sw_hashes = [n["variants"]["512"]["rgb_sha"] for n in sw_nodes]
             pr_sw = str(sp["prompt_round2"])
@@ -534,7 +546,7 @@ def _run_h8o_p0_val_guard(cfg: dict[str, Any]) -> dict[str, Any]:
             assert nat_im is not None
             nat_tot = float(nat_st["timings"]["total_request_s"])
             # Unprotected WholeBundle baseline uses remapped bank; guarded arms receive FULL original bank0 to verify SHA blocking!
-            unchanged = [k for k in range(k_refs) if k != 1]
+            unchanged = [k for k in range(k_refs) if k != sw_idx]
             bank_remap = remap_kv_bank_refs(bank0, {k: k for k in unchanged})
             wb_im, _, wb_st = rt.generate(
                 sw_imgs, pr_sw, image_hashes=sw_hashes,
@@ -546,7 +558,7 @@ def _run_h8o_p0_val_guard(cfg: dict[str, Any]) -> dict[str, Any]:
             qm_wb = compute_image_metrics(nat_im, wb_im, lpips_metric=lpips_m)
             guard_rows.append(
                 {
-                    "op": f"S3_swap_{sp['swap_id']}_B", "arm": "Cross-WholeBundle-Unprotected", "policy": "off",
+                    "op": f"S3_swap_{sp['swap_id']}_{sw_slot_lbl}", "arm": "Cross-WholeBundle-Unprotected", "policy": "off",
                     "lifecycle_event": "swap_ref", "blocked_slots": [], "reuse_refs": unchanged, "fallback_mode": "none",
                     "force_full_fresh": False, "stale_ref_reads": 0,
                     "psnr": round(float(qm_wb["psnr"]), 3), "lpips": None if qm_wb["lpips"] is None else round(float(qm_wb["lpips"]), 4),
@@ -568,7 +580,7 @@ def _run_h8o_p0_val_guard(cfg: dict[str, Any]) -> dict[str, Any]:
                 assert int(sg_g.get("stale_ref_reads", 0)) == 0
                 guard_rows.append(
                     {
-                        "op": f"S3_swap_{sp['swap_id']}_B", "arm": f"Online-PerRef-Guard-{pol_name}", "policy": pol_name,
+                        "op": f"S3_swap_{sp['swap_id']}_{sw_slot_lbl}", "arm": f"Online-PerRef-Guard-{pol_name}", "policy": pol_name,
                         "lifecycle_event": sg_g.get("lifecycle_event", "unknown"),
                         "blocked_slots": sg_g.get("blocked_slots", []),
                         "reuse_refs": list(dec_g.get("reuse_refs", [])),

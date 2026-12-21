@@ -708,3 +708,33 @@ def test_p0_worker_specs_and_launcher_dry_run() -> None:
     )
     plan = json.loads(p_run.stdout)
     assert set(expected).issubset(set(plan["stage2_shards"]))
+
+
+def test_waterfall_swap_pairs_tail_swap_schema_for_k2_and_k3() -> None:
+    from h20_suite.common import load_waterfall_bundle
+
+    wf = load_waterfall_bundle()
+    seen_ids = set()
+    for sp in wf["swap_pairs"]:
+        k_refs = int(sp["k"])
+        seen_ids.add(sp["swap_id"])
+        keys_base = ("A", "B") if k_refs == 2 else ("A", "B", "C")
+        base_nodes = [sp[k] for k in keys_base]
+        sw_idx, sw_key, sw_slot_lbl = h8_p0_gates._tail_swap_spec(sp)
+        if k_refs == 2:
+            assert (sw_idx, sw_key, sw_slot_lbl) == (1, "B_prime", "B")
+        else:
+            assert (sw_idx, sw_key, sw_slot_lbl) == (2, "C_prime", "C")
+        sw_nodes = list(base_nodes)
+        sw_nodes[sw_idx] = sp[sw_key]
+        for node in sw_nodes:
+            v512 = node["variants"]["512"]
+            assert v512["image"] is not None
+            assert isinstance(v512["rgb_sha"], str) and len(v512["rgb_sha"]) > 0
+        unchanged = [k for k in range(k_refs) if k != sw_idx]
+        assert len(unchanged) == k_refs - 1
+    assert {"swap2", "swap3"}.issubset(seen_ids)
+
+    for rel in ("h20_suite/h8_p0_gates.py", "h20_suite/h9_qwen_lightning8.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert 'sp["B_prime"]' not in src
