@@ -274,8 +274,11 @@ def test_h9ql_worker_specs_orchestrator_and_launchers_dry_run(tmp_path: Path) ->
         assert sid in _worker_v2.SHARD_SPECS
         assert _worker_v2.SHARD_SPECS[sid][0] == "h20_suite.h9_qwen_lightning8"
 
+    import struct
+
     fake_lora = tmp_path / "ql8.safetensors"
-    fake_lora.write_bytes(b"stub")
+    hdr = b'{"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}'
+    fake_lora.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 4)
 
     # 1. Direct run_h20_v2 --dry-run
     p_v2 = subprocess.run(

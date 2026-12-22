@@ -56,7 +56,7 @@ from .naive_baselines import (
 )
 from .online_selector import OnlineSelectorConfig
 from .qwen_runtime import PerRefQwenSCARuntime, QwenZeroDriftFrontendCache, build_qwen_schedule, load_qwen_pipeline
-from .teacache_baseline import LINEAR_TEACACHE_COEFFS
+from .teacache_baseline import LINEAR_TEACACHE_COEFFS, install_flux2_teacache, install_qwen_teacache
 from .v2_helpers import (
     FLUX2_PROBE_LAYERS,
     FLUX2_PROBE_STEP,
@@ -68,6 +68,7 @@ from .v2_helpers import (
     resize_case_images,
     run_flux2_teacache,
     run_qwen_teacache,
+    suggest_teacache_candidates,
     warmup_flux2_pipeline,
     warmup_qwen_runtime,
 )
@@ -112,10 +113,11 @@ def _pick_safe_and_fast(rows: list[dict[str, Any]], *, speed_key: str, thresh_ke
 
     faster_pool = [r for r in rows if float(r[speed_key]) > float(safe_row[speed_key]) + 1e-4]
     if faster_pool:
-        fast_row = max(
-            faster_pool,
-            key=lambda r: (-float(r["mean_lpips"]) if float(r["mean_lpips"]) <= 0.08 else -99.0, float(r[speed_key]), -float(r["mean_lpips"])),
-        )
+        fast_ok = [r for r in faster_pool if float(r["mean_lpips"]) <= 0.08]
+        if fast_ok:
+            fast_row = max(fast_ok, key=lambda r: (float(r[speed_key]), -float(r["mean_lpips"])))
+        else:
+            fast_row = min(faster_pool, key=lambda r: (float(r["mean_lpips"]), -float(r[speed_key])))
     elif len(rows) >= 2:
         others = [r for r in rows if r is not safe_row]
         fast_row = max(others, key=lambda r: (float(r[speed_key]), -float(r["mean_lpips"])))
@@ -193,6 +195,57 @@ def _calibrate_h4b_flux2(
         )
         clean_cuda(dev)
 
+    # 0. Re-calibrate TeaCache directly inside H4B_cal_F using fixed noisy-only trace
+    tc_traces: list[list[float]] = []
+    for s in samples:
+        with install_flux2_teacache(
+            pipe.transformer, rel_l1_thresh=0.0, coefficients=LINEAR_TEACACHE_COEFFS, num_steps=4
+        ) as tc0:
+            run_flux2_request(
+                pipe, images=s["imgs"], image_hashes=s["hashes"], prompt=s["prompt"], height=s["h"], width=s["w"],
+                num_inference_steps=4, seed=1, use_c1_cache=False, uninstrumented=True,
+            )
+        for tr in tc0.summary()["rel_l1_traces"].values():
+            tc_traces.append(tr)
+        clean_cuda(dev)
+
+    tc_cands = suggest_teacache_candidates(tc_traces, is_flux2=True)
+    if mode == "smoke":
+        tc_cands = tc_cands[:3]
+    tc_rows: list[dict[str, Any]] = []
+    for th in tc_cands:
+        lps, skips, spds = [], [], []
+        for s in samples:
+            r_tc = run_flux2_teacache(
+                pipe, images=s["imgs"], image_hashes=s["hashes"], prompt=s["prompt"],
+                height=s["h"], width=s["w"], seed=1, rel_l1_thresh=float(th), coefficients=LINEAR_TEACACHE_COEFFS,
+            )
+            lps.append(float(compute_image_metrics(s["nat_img"], r_tc["image"], lpips_metric=lpips_m)["lpips"] or 0.0))
+            skips.append(float(r_tc["teacache_stats"]["skip_rate"]))
+            spds.append(s["nat_tot"] / max(1e-6, float(r_tc["timings"]["total_request_s"])))
+            clean_cuda(dev)
+        tc_rows.append(
+            {
+                "thresh": round(float(th), 4),
+                "mean_lpips": round(float(statistics.mean(lps)), 4),
+                "mean_skip_rate": round(float(statistics.mean(skips)), 4),
+                "mean_e2e_speedup": round(float(statistics.mean(spds)), 4),
+            }
+        )
+    nonzero_tc = [r for r in tc_rows if r["mean_skip_rate"] > 0.0] or tc_rows
+    tc_safe_pool = [r for r in nonzero_tc if r["mean_lpips"] <= 0.05]
+    tc_safe_row = max(tc_safe_pool, key=lambda r: (r["mean_skip_rate"], -r["mean_lpips"])) if tc_safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
+    tc_cons_row = min(tc_safe_pool, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"])) if tc_safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
+    tc_faster_pool = [r for r in tc_rows if r["mean_skip_rate"] > tc_safe_row["mean_skip_rate"]]
+    tc_fast_row = min(tc_faster_pool, key=lambda r: abs(r["mean_skip_rate"] - 0.50)) if tc_faster_pool else max(tc_rows, key=lambda r: (r["mean_skip_rate"], r["thresh"]))
+    v2_cal["teacache"] = {
+        "coefficients": list(LINEAR_TEACACHE_COEFFS),
+        "safe_thresh": float(tc_safe_row["thresh"]),
+        "conservative_thresh": float(tc_cons_row["thresh"]),
+        "fast_thresh": float(tc_fast_row["thresh"]),
+        "candidates_eval": tc_rows,
+    }
+
     # 1. Cache-DiT sweep on Cal12
     dc_cands = suggest_cachedit_candidates(fn_traces, is_flux2=True)
     dc_rows: list[dict[str, Any]] = []
@@ -218,11 +271,11 @@ def _calibrate_h4b_flux2(
     dc_safe, dc_fast = _pick_safe_and_fast(dc_rows, speed_key="mean_mac_speedup", thresh_key="thresh")
 
     # 2. ToCa sweep on Cal12
-    toca_ratios = (0.10, 0.35) if mode == "smoke" else (0.10, 0.20, 0.35)
+    toca_grid = [(2, 0.35), (4, 0.35)] if mode == "smoke" else [(2, 0.50), (2, 0.35), (4, 0.35), (4, 0.20)]
     toca_rows: list[dict[str, Any]] = []
     n_tot_layers = len(pipe.transformer.transformer_blocks) + len(pipe.transformer.single_transformer_blocks)
-    for fr in toca_ratios:
-        tspec = ToCaConfig(num_steps=4, num_layers=n_tot_layers, fresh_ratio=float(fr), fresh_threshold=4)
+    for ft, fr in toca_grid:
+        tspec = ToCaConfig(num_steps=4, num_layers=n_tot_layers, fresh_ratio=float(fr), fresh_threshold=int(ft), warmup_steps=1)
         lps, macs, spds = [], [], []
         for s in samples:
             r = run_flux2_toca(pipe, images=s["imgs"], image_hashes=s["hashes"], prompt=s["prompt"], height=s["h"], width=s["w"], seed=1, cfg_spec=tspec)
@@ -232,6 +285,7 @@ def _calibrate_h4b_flux2(
             clean_cuda(dev)
         toca_rows.append(
             {
+                "fresh_threshold": int(ft),
                 "fresh_ratio": round(float(fr), 3),
                 "mean_lpips": round(float(statistics.mean(lps)), 4),
                 "mean_mac_speedup": round(float(statistics.mean(macs)), 4),
@@ -276,9 +330,17 @@ def _calibrate_h4b_flux2(
             "candidates_eval": dc_rows,
         },
         "toca": {
-            "base": ToCaConfig(num_steps=4, num_layers=n_tot_layers, fresh_threshold=4).to_dict(),
+            "base": ToCaConfig(
+                num_steps=4,
+                num_layers=n_tot_layers,
+                fresh_threshold=int(tc_safe["fresh_threshold"]),
+                warmup_steps=1,
+            ).to_dict(),
             "safe_fresh_ratio": float(tc_safe["fresh_ratio"]),
+            "safe_fresh_threshold": int(tc_safe["fresh_threshold"]),
             "fast_fresh_ratio": float(tc_fast["fresh_ratio"]),
+            "fast_fresh_threshold": int(tc_fast["fresh_threshold"]),
+            "warmup_steps": 1,
             "candidates_eval": toca_rows,
         },
         "regione": {
@@ -310,7 +372,7 @@ def _calibrate_h4b_qwen(
     sub_cases = cases[:2] if mode == "smoke" else cases[:4]
     samples: list[dict[str, Any]] = []
     fn_traces: list[list[float]] = []
-    probe_dc_cfg = DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=4, max_continuous_cached_steps=3, residual_diff_threshold=0.0)
+    probe_dc_cfg = DBCacheConfig(fn_blocks=6, bn_blocks=6, max_warmup_steps=4, max_continuous_cached_steps=3, residual_diff_threshold=0.0)
     for c in sub_cases:
         imgs, hashes, _, _ = resize_case_images(c, resolution=rt.height)
         pr = str(c["s1_prompt"])
@@ -334,11 +396,64 @@ def _calibrate_h4b_qwen(
         )
         clean_cuda(dev)
 
+    # 0. Re-calibrate TeaCache directly inside H4B_cal_Q using fixed noisy-only trace
+    tc_traces: list[list[float]] = []
+    for s in samples:
+        nat_sched = build_qwen_schedule("Native", len(s["imgs"]))
+        with install_qwen_teacache(
+            rt.model, rel_l1_thresh=0.0, coefficients=LINEAR_TEACACHE_COEFFS, num_steps=28, cfg=(rt.cfg > 1.0)
+        ) as tc0:
+            rt.generate(
+                s["imgs"], s["prompt"], image_hashes=s["hashes"], schedule=nat_sched, seed=1,
+                use_c1_cache=False, use_c2_vit_cache=False, uninstrumented=True,
+            )
+        for tr in tc0.summary()["rel_l1_traces"].values():
+            tc_traces.append(tr)
+        clean_cuda(dev)
+
+    tc_cands = suggest_teacache_candidates(tc_traces, is_flux2=False)
+    if mode == "smoke":
+        tc_cands = tc_cands[:3]
+    tc_rows: list[dict[str, Any]] = []
+    for th in tc_cands:
+        lps, skips, spds = [], [], []
+        for s in samples:
+            im_tc, st_tc = run_qwen_teacache(
+                rt, images=s["imgs"], image_hashes=s["hashes"], prompt=s["prompt"],
+                seed=1, rel_l1_thresh=float(th), coefficients=LINEAR_TEACACHE_COEFFS,
+            )
+            assert im_tc is not None
+            lps.append(float(compute_image_metrics(s["nat_img"], im_tc, lpips_metric=lpips_m)["lpips"] or 0.0))
+            skips.append(float(st_tc["teacache_stats"]["skip_rate"]))
+            spds.append(s["nat_tot"] / max(1e-6, float(st_tc["timings"]["total_request_s"])))
+            clean_cuda(dev)
+        tc_rows.append(
+            {
+                "thresh": round(float(th), 4),
+                "mean_lpips": round(float(statistics.mean(lps)), 4),
+                "mean_skip_rate": round(float(statistics.mean(skips)), 4),
+                "mean_e2e_speedup": round(float(statistics.mean(spds)), 4),
+            }
+        )
+    nonzero_tc = [r for r in tc_rows if r["mean_skip_rate"] > 0.0] or tc_rows
+    tc_safe_pool = [r for r in nonzero_tc if r["mean_lpips"] <= 0.05]
+    tc_safe_row = max(tc_safe_pool, key=lambda r: (r["mean_skip_rate"], -r["mean_lpips"])) if tc_safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
+    tc_cons_row = min(tc_safe_pool, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"])) if tc_safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
+    tc_faster_pool = [r for r in tc_rows if r["mean_skip_rate"] > tc_safe_row["mean_skip_rate"]]
+    tc_fast_row = min(tc_faster_pool, key=lambda r: abs(r["mean_skip_rate"] - 0.45)) if tc_faster_pool else max(tc_rows, key=lambda r: (r["mean_skip_rate"], r["thresh"]))
+    v2_cal["teacache"] = {
+        "coefficients": list(LINEAR_TEACACHE_COEFFS),
+        "safe_thresh": float(tc_safe_row["thresh"]),
+        "conservative_thresh": float(tc_cons_row["thresh"]),
+        "fast_thresh": float(tc_fast_row["thresh"]),
+        "candidates_eval": tc_rows,
+    }
+
     # 1. Cache-DiT sweep on Cal12
     dc_cands = suggest_cachedit_candidates(fn_traces, is_flux2=False)
     dc_rows: list[dict[str, Any]] = []
     for th in dc_cands:
-        spec = DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=4, max_continuous_cached_steps=3, residual_diff_threshold=float(th))
+        spec = DBCacheConfig(fn_blocks=6, bn_blocks=6, max_warmup_steps=4, max_continuous_cached_steps=3, residual_diff_threshold=float(th))
         lps, skips, spds, macs = [], [], [], []
         for s in samples:
             im, st = run_qwen_cachedit(rt, images=s["imgs"], image_hashes=s["hashes"], prompt=s["prompt"], seed=1, cfg_spec=spec)
@@ -360,10 +475,10 @@ def _calibrate_h4b_qwen(
     dc_safe, dc_fast = _pick_safe_and_fast(dc_rows, speed_key="mean_mac_speedup", thresh_key="thresh")
 
     # 2. ToCa sweep on Cal12
-    toca_ratios = (0.10, 0.35) if mode == "smoke" else (0.10, 0.20, 0.35)
+    toca_grid = [(2, 0.35), (4, 0.35)] if mode == "smoke" else [(2, 0.50), (2, 0.35), (3, 0.50), (3, 0.35), (4, 0.35), (4, 0.20)]
     toca_rows: list[dict[str, Any]] = []
-    for fr in toca_ratios:
-        tspec = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(fr), fresh_threshold=4)
+    for ft, fr in toca_grid:
+        tspec = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(fr), fresh_threshold=int(ft), warmup_steps=4)
         lps, macs, spds = [], [], []
         for s in samples:
             im, st = run_qwen_toca(rt, images=s["imgs"], image_hashes=s["hashes"], prompt=s["prompt"], seed=1, cfg_spec=tspec)
@@ -374,6 +489,7 @@ def _calibrate_h4b_qwen(
             clean_cuda(dev)
         toca_rows.append(
             {
+                "fresh_threshold": int(ft),
                 "fresh_ratio": round(float(fr), 3),
                 "mean_lpips": round(float(statistics.mean(lps)), 4),
                 "mean_mac_speedup": round(float(statistics.mean(macs)), 4),
@@ -382,11 +498,18 @@ def _calibrate_h4b_qwen(
         )
     toca_safe, toca_fast = _pick_safe_and_fast(toca_rows, speed_key="mean_mac_speedup", thresh_key="fresh_ratio")
 
-    # 3. RegionE sweep on Cal12
-    reg_grid = ((0.80, 0.02), (0.90, 0.04)) if mode == "smoke" else ((0.80, 0.02), (0.80, 0.04), (0.85, 0.02), (0.90, 0.03))
+    # 3. RegionE sweep on Cal12 (5 conservative-to-fast configs)
+    reg_candidates = [
+        RegionEConfig(num_inference_steps=28, warmup_step=12, post_step=2, refresh_steps=(20,), partition_threshold=0.90, cache_threshold=0.02, erosion_dilation=True, enable_avd=False, max_consecutive_avd_skips=2),
+        RegionEConfig(num_inference_steps=28, warmup_step=10, post_step=2, refresh_steps=(18,), partition_threshold=0.88, cache_threshold=0.02, erosion_dilation=True, enable_avd=False, max_consecutive_avd_skips=2),
+        RegionEConfig(num_inference_steps=28, warmup_step=8, post_step=2, refresh_steps=(16, 22), partition_threshold=0.88, cache_threshold=0.02, erosion_dilation=True, enable_avd=True, max_consecutive_avd_skips=2),
+        RegionEConfig(num_inference_steps=28, warmup_step=6, post_step=2, refresh_steps=(16,), partition_threshold=0.85, cache_threshold=0.02, erosion_dilation=True, enable_avd=True, max_consecutive_avd_skips=2),
+        RegionEConfig(num_inference_steps=28, warmup_step=6, post_step=2, refresh_steps=(16,), partition_threshold=0.80, cache_threshold=0.03, erosion_dilation=True, enable_avd=True, max_consecutive_avd_skips=2),
+    ]
+    if mode == "smoke":
+        reg_candidates = [reg_candidates[0], reg_candidates[3]]
     reg_rows: list[dict[str, Any]] = []
-    for pth, cth in reg_grid:
-        rspec = RegionEConfig(num_inference_steps=28, warmup_step=6, post_step=2, refresh_steps=(16,), partition_threshold=pth, cache_threshold=cth, erosion_dilation=True, enable_avd=True)
+    for rspec in reg_candidates:
         lps, macs, spds, eds = [], [], [], []
         for s in samples:
             im, st = run_qwen_naive_regione(rt, images=s["imgs"], image_hashes=s["hashes"], prompt=s["prompt"], seed=1, cfg_spec=rspec)
@@ -397,9 +520,10 @@ def _calibrate_h4b_qwen(
             clean_cuda(dev)
         reg_rows.append(
             {
-                "label": f"p{pth:.2f}_c{cth:.2f}",
-                "partition_threshold": float(pth),
-                "cache_threshold": float(cth),
+                "label": f"w{rspec.warmup_step}_p{rspec.partition_threshold:.2f}_c{rspec.cache_threshold:.2f}_avd{int(rspec.enable_avd)}",
+                "cfg": rspec.to_dict(),
+                "partition_threshold": float(rspec.partition_threshold),
+                "cache_threshold": float(rspec.cache_threshold),
                 "mean_lpips": round(float(statistics.mean(lps)), 4),
                 "mean_edited_ratio": round(float(statistics.mean(eds)), 4),
                 "mean_mac_speedup": round(float(statistics.mean(macs)), 4),
@@ -412,28 +536,28 @@ def _calibrate_h4b_qwen(
         **v2_cal,
         "v2_cal_source": v2_src,
         "cache_dit": {
-            "base": DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=4, max_continuous_cached_steps=3).to_dict(),
+            "base": DBCacheConfig(fn_blocks=6, bn_blocks=6, max_warmup_steps=4, max_continuous_cached_steps=3).to_dict(),
             "safe_thresh": float(dc_safe["thresh"]),
             "fast_thresh": float(dc_fast["thresh"]),
             "candidates_eval": dc_rows,
         },
         "toca": {
-            "base": ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_threshold=4).to_dict(),
+            "base": ToCaConfig(
+                num_steps=28,
+                num_layers=rt.n_layers,
+                fresh_threshold=int(toca_safe["fresh_threshold"]),
+                warmup_steps=4,
+            ).to_dict(),
             "safe_fresh_ratio": float(toca_safe["fresh_ratio"]),
+            "safe_fresh_threshold": int(toca_safe["fresh_threshold"]),
             "fast_fresh_ratio": float(toca_fast["fresh_ratio"]),
+            "fast_fresh_threshold": int(toca_fast["fresh_threshold"]),
+            "warmup_steps": 4,
             "candidates_eval": toca_rows,
         },
         "regione": {
-            "safe_cfg": {
-                "num_inference_steps": 28, "warmup_step": 6, "post_step": 2, "refresh_steps": [16],
-                "partition_threshold": float(reg_safe["partition_threshold"]), "cache_threshold": float(reg_safe["cache_threshold"]),
-                "erosion_dilation": True, "enable_avd": True,
-            },
-            "fast_cfg": {
-                "num_inference_steps": 28, "warmup_step": 6, "post_step": 2, "refresh_steps": [16],
-                "partition_threshold": float(reg_fast["partition_threshold"]), "cache_threshold": float(reg_fast["cache_threshold"]),
-                "erosion_dilation": True, "enable_avd": True,
-            },
+            "safe_cfg": dict(reg_safe["cfg"]),
+            "fast_cfg": dict(reg_fast["cfg"]),
             "candidates_eval": reg_rows,
         },
     }
@@ -592,8 +716,20 @@ def _flux2_eval_split(
     dc_safe = DBCacheConfig(fn_blocks=dc_base["fn_blocks"], bn_blocks=dc_base["bn_blocks"], max_warmup_steps=dc_base["max_warmup_steps"], max_continuous_cached_steps=dc_base["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
     dc_fast = DBCacheConfig(fn_blocks=dc_base["fn_blocks"], bn_blocks=dc_base["bn_blocks"], max_warmup_steps=dc_base["max_warmup_steps"], max_continuous_cached_steps=dc_base["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["fast_thresh"]))
     toca_base = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=4, num_layers=toca_base["num_layers"], fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_base["fresh_threshold"])
-    toca_fast = ToCaConfig(num_steps=4, num_layers=toca_base["num_layers"], fresh_ratio=float(cal["toca"]["fast_fresh_ratio"]), fresh_threshold=toca_base["fresh_threshold"])
+    toca_safe = ToCaConfig(
+        num_steps=4,
+        num_layers=toca_base["num_layers"],
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_base["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_base.get("warmup_steps")),
+    )
+    toca_fast = ToCaConfig(
+        num_steps=4,
+        num_layers=toca_base["num_layers"],
+        fresh_ratio=float(cal["toca"]["fast_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("fast_fresh_threshold", toca_base["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_base.get("warmup_steps")),
+    )
     reg_pth = float(cal["regione"]["partition_threshold"])
 
     rows: list[dict[str, Any]] = []
@@ -724,7 +860,13 @@ def _flux2_r5_sessions(
     dc_b = cal["cache_dit"]["base"]
     dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
     toca_b = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=4, num_layers=toca_b["num_layers"], fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+    toca_safe = ToCaConfig(
+        num_steps=4,
+        num_layers=toca_b["num_layers"],
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
     reg_pth = float(cal["regione"]["partition_threshold"])
 
     rows: list[dict[str, Any]] = []
@@ -857,12 +999,34 @@ def _qwen_eval_split(
     dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
     dc_fast = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["fast_thresh"]))
     toca_b = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
-    toca_fast = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(cal["toca"]["fast_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+    toca_safe = ToCaConfig(
+        num_steps=28,
+        num_layers=rt.n_layers,
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
+    toca_fast = ToCaConfig(
+        num_steps=28,
+        num_layers=rt.n_layers,
+        fresh_ratio=float(cal["toca"]["fast_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("fast_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
     rs_d = cal["regione"]["safe_cfg"]
     rf_d = cal["regione"]["fast_cfg"]
-    reg_safe = RegionEConfig(num_inference_steps=28, warmup_step=rs_d["warmup_step"], post_step=rs_d["post_step"], refresh_steps=tuple(rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]), cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]), enable_avd=bool(rs_d["enable_avd"]))
-    reg_fast = RegionEConfig(num_inference_steps=28, warmup_step=rf_d["warmup_step"], post_step=rf_d["post_step"], refresh_steps=tuple(rf_d["refresh_steps"]), partition_threshold=float(rf_d["partition_threshold"]), cache_threshold=float(rf_d["cache_threshold"]), erosion_dilation=bool(rf_d["erosion_dilation"]), enable_avd=bool(rf_d["enable_avd"]))
+    reg_safe = RegionEConfig(
+        num_inference_steps=28, warmup_step=int(rs_d["warmup_step"]), post_step=int(rs_d["post_step"]),
+        refresh_steps=tuple(int(x) for x in rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]),
+        cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]),
+        enable_avd=bool(rs_d["enable_avd"]), max_consecutive_avd_skips=int(rs_d.get("max_consecutive_avd_skips", 2)),
+    )
+    reg_fast = RegionEConfig(
+        num_inference_steps=28, warmup_step=int(rf_d["warmup_step"]), post_step=int(rf_d["post_step"]),
+        refresh_steps=tuple(int(x) for x in rf_d["refresh_steps"]), partition_threshold=float(rf_d["partition_threshold"]),
+        cache_threshold=float(rf_d["cache_threshold"]), erosion_dilation=bool(rf_d["erosion_dilation"]),
+        enable_avd=bool(rf_d["enable_avd"]), max_consecutive_avd_skips=int(rf_d.get("max_consecutive_avd_skips", 2)),
+    )
 
     rows: list[dict[str, Any]] = []
     for c in cases:
@@ -981,9 +1145,20 @@ def _qwen_r5_sessions(
     dc_b = cal["cache_dit"]["base"]
     dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
     toca_b = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+    toca_safe = ToCaConfig(
+        num_steps=28,
+        num_layers=rt.n_layers,
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
     rs_d = cal["regione"]["safe_cfg"]
-    reg_safe = RegionEConfig(num_inference_steps=28, warmup_step=rs_d["warmup_step"], post_step=rs_d["post_step"], refresh_steps=tuple(rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]), cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]), enable_avd=bool(rs_d["enable_avd"]))
+    reg_safe = RegionEConfig(
+        num_inference_steps=28, warmup_step=int(rs_d["warmup_step"]), post_step=int(rs_d["post_step"]),
+        refresh_steps=tuple(int(x) for x in rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]),
+        cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]),
+        enable_avd=bool(rs_d["enable_avd"]), max_consecutive_avd_skips=int(rs_d.get("max_consecutive_avd_skips", 2)),
+    )
 
     rows: list[dict[str, Any]] = []
     for c in cases:
@@ -1130,7 +1305,9 @@ def run_shard(cfg: dict[str, Any]) -> dict[str, Any]:
                 cal_obj = _calibrate_h4b_qwen(rt_q, cal_cases, mode=mode, existing_v2=existing_v2, v2_src=v2_src, lpips_m=lpips_m, dev=dev)
                 del pipe_q, rt_q
             clean_cuda(dev)
-            cal_path.write_text(json.dumps(cal_obj, indent=2) + "\n", encoding="utf-8")
+            tmp_cal = cal_path.with_suffix(".json.tmp")
+            tmp_cal.write_text(json.dumps(cal_obj, indent=2) + "\n", encoding="utf-8")
+            tmp_cal.replace(cal_path)
             wall_s = time.perf_counter() - t0
             payload = {
                 "shard": shard_id, "status": "ok", "phase": "cal", "model": model, "mode": mode, "gpu_idx": gpu_idx,

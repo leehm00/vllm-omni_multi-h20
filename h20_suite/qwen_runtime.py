@@ -1009,6 +1009,70 @@ def build_3way_qwen_schedule(
     )
 
 
+def build_aging_handoff_qwen_schedule(
+    name: str,
+    n_refs: int,
+    *,
+    start_step: int = 15,
+    within_anchor_step: int = 14,
+    handoff_age_by_ref: tuple[int | None, ...] | list[int | None],
+    refresh_steps: tuple[int, ...] = (),
+    steps: int = TOTAL_STEPS,
+    branches: int = BRANCHES,
+    anchor_step_stride: int = 1,
+) -> ArmSchedule:
+    """Build per-ref aging within->cross handoff Qwen schedule with optional refresh resets."""
+    n_refs_i = int(n_refs)
+    if len(handoff_age_by_ref) != n_refs_i:
+        raise ValueError(f"Expected {n_refs_i} handoff_age_by_ref entries, got {len(handoff_age_by_ref)}")
+    eff_stride = int(anchor_step_stride)
+    if eff_stride < 1:
+        raise ValueError(f"anchor_step_stride must be >= 1, got {anchor_step_stride}")
+
+    actions: list[list[list[Action]]] = [
+        [["fresh" for _ in range(n_refs_i)] for _ in range(branches)] for _ in range(steps)
+    ]
+    origins: list[list[list[int | None]]] = [
+        [[None for _ in range(n_refs_i)] for _ in range(branches)] for _ in range(steps)
+    ]
+    eff_start = max(0, min(int(start_step), steps))
+    eff_anc = max(0, min(int(within_anchor_step), max(0, eff_start - 1)))
+    refresh_set = {int(r) for r in refresh_steps if eff_start <= int(r) < steps}
+    cur_anchor = [eff_anc] * n_refs_i
+    has_cross = False
+
+    for s in range(eff_start, steps):
+        if s in refresh_set:
+            for k in range(n_refs_i):
+                cur_anchor[k] = s
+            continue
+        for k in range(n_refs_i):
+            h_k = handoff_age_by_ref[k]
+            if h_k is None:
+                continue
+            age = s - cur_anchor[k]
+            if age <= int(h_k):
+                for b in range(branches):
+                    actions[s][b][k] = "within"
+                    origins[s][b][k] = cur_anchor[k]
+            else:
+                has_cross = True
+                orig_s = eff_start + ((s - eff_start) // eff_stride) * eff_stride
+                for b in range(branches):
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = orig_s
+
+    return ArmSchedule(
+        name=name,
+        steps=steps,
+        branches=branches,
+        n_refs=n_refs_i,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        bank_source="same_asset" if has_cross else "none",
+    )
+
+
 def mutate_qwen_schedule_from_decision(
     base_schedule: ArmSchedule,
     decision: OnlineDecision,

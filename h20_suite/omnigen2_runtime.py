@@ -320,6 +320,68 @@ def build_3way_omnigen2_schedule(
     )
 
 
+def build_aging_handoff_omnigen2_schedule(
+    name: str,
+    n_refs: int,
+    *,
+    start_step: int = OMNIGEN2_LATE50_START_STEP,
+    within_anchor_step: int = OMNIGEN2_WITHIN_ANCHOR_STEP,
+    handoff_age_by_ref: tuple[int | None, ...] | list[int | None],
+    refresh_steps: tuple[int, ...] = (),
+    steps: int = OMNIGEN2_NUM_STEPS,
+    branches: int = OMNIGEN2_CFG_BRANCHES,
+    anchor_step_stride: int = 1,
+) -> ArmSchedule:
+    """Build per-ref aging within->cross handoff OmniGen2 schedule with optional refresh resets."""
+    n_refs_i = int(n_refs)
+    if len(handoff_age_by_ref) != n_refs_i:
+        raise ValueError(f"Expected {n_refs_i} handoff_age_by_ref entries, got {len(handoff_age_by_ref)}")
+    eff_stride = int(anchor_step_stride)
+    if eff_stride < 1:
+        raise ValueError(f"anchor_step_stride must be >= 1, got {anchor_step_stride}")
+
+    actions = [[["fresh" for _ in range(n_refs_i)] for _ in range(branches)] for _ in range(steps)]
+    origins: list[list[list[int | None]]] = [
+        [[None for _ in range(n_refs_i)] for _ in range(branches)] for _ in range(steps)
+    ]
+    eff_start = max(0, min(int(start_step), steps))
+    eff_anc = max(0, min(int(within_anchor_step), max(0, eff_start - 1)))
+    refresh_set = {int(r) for r in refresh_steps if eff_start <= int(r) < steps}
+    cur_anchor = [eff_anc] * n_refs_i
+    has_cross = False
+
+    for s in range(eff_start, steps):
+        if s in refresh_set:
+            for k in range(n_refs_i):
+                cur_anchor[k] = s
+            continue
+        for k in range(n_refs_i):
+            h_k = handoff_age_by_ref[k]
+            if h_k is None:
+                continue
+            age = s - cur_anchor[k]
+            if age <= int(h_k):
+                for b in range(branches):
+                    actions[s][b][k] = "within"
+                    origins[s][b][k] = cur_anchor[k]
+            else:
+                has_cross = True
+                orig_s = eff_start + ((s - eff_start) // eff_stride) * eff_stride
+                for b in range(branches):
+                    actions[s][b][k] = "cross"
+                    origins[s][b][k] = orig_s
+
+    return ArmSchedule(
+        name=name,
+        steps=steps,
+        branches=branches,
+        n_refs=n_refs_i,
+        actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
+        origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
+        bank_source="same_asset" if has_cross else "none",
+    )
+
+
 def mutate_omnigen2_schedule_from_decision(
     base_schedule: ArmSchedule,
     decision: OnlineDecision,
@@ -2035,8 +2097,10 @@ def install_omnigen2_teacache(
 
         blk0 = transformer.layers[0]
         mod_inp, _, _, _ = blk0.norm1(joint_hs, temb) if blk0.modulation else (blk0.norm1(joint_hs), None, None, None)
+        n_tail = int(l_eff_img_len[0]) if l_eff_img_len else 0
+        mod_cmp = mod_inp[:, -n_tail:] if 0 < n_tail < mod_inp.shape[1] else mod_inp
         should_compute = _should_compute_teacache(
-            state, mod_inp, rescale_fn=rescale_fn, rel_l1_thresh=rel_l1_thresh, total_steps=num_steps
+            state, mod_cmp, rescale_fn=rescale_fn, rel_l1_thresh=rel_l1_thresh, total_steps=num_steps
         )
         if not should_compute and state.prev_residual is not None and tuple(state.prev_residual.shape) == tuple(joint_hs.shape):
             joint_hs = joint_hs + state.prev_residual
@@ -2046,7 +2110,7 @@ def install_omnigen2_teacache(
                 joint_hs = layer(joint_hs, attn_mask, full_rot, temb)
             state.prev_residual = (joint_hs - ori).detach()
 
-        state.prev_modulated_input = mod_inp.detach()
+        state.prev_modulated_input = mod_cmp.detach()
         state.cnt += 1
 
         joint_hs = transformer.norm_out(joint_hs, temb)
@@ -2215,6 +2279,7 @@ def install_omnigen2_toca(
     orig_fwd = transformer.forward
     orig_layers = [blk.forward for blk in transformer.layers]
     stats = ToCaStats(model="omnigen2", config=cfg_spec)
+    w_steps = cfg_spec.effective_warmup_steps()
     state: dict[str, Any] = {
         "call_counter": 0,
         "step_by_branch": {},
@@ -2232,6 +2297,8 @@ def install_omnigen2_toca(
         ) -> torch.Tensor:
             branch = str(state["cur_branch"])
             step = int(state["cur_step"])
+            if branch == "b0" and step == 0 and layer_idx == 0:
+                stats.record_block_dims(hidden_states.shape[1], hidden_states.shape[2])
             nt = max(0, min(int(state.get("n_txt", 0)), max(0, int(hidden_states.shape[1]) - 1)))
             bstate: ToCaBranchState = stats.branches.setdefault(branch, ToCaBranchState())
             has_cache = (
@@ -2239,9 +2306,11 @@ def install_omnigen2_toca(
                 and layer_idx in bstate.mlp_cache
                 and tuple(bstate.img_attn_cache[layer_idx].shape) == tuple(hidden_states.shape)
             )
+            anchor_step = max(0, w_steps - 1)
             is_full = (
-                step >= int(cfg_spec.num_steps) - 1
-                or (step % max(1, int(cfg_spec.fresh_threshold)) == 0)
+                (step < w_steps)
+                or (step >= int(cfg_spec.num_steps) - 1)
+                or ((step - anchor_step) % max(1, int(cfg_spec.fresh_threshold)) == 0)
                 or not has_cache
             )
 
@@ -2275,6 +2344,7 @@ def install_omnigen2_toca(
 
                 bstate.img_attn_cache[layer_idx] = norm2_attn.detach()
                 bstate.mlp_cache[layer_idx] = mlp_norm_out.detach()
+                bstate.update_prev_tokens(layer_idx, hs_mid[:, nt:] if nt > 0 else hs_mid)
                 bstate.reset_freq(layer_idx, hidden_states.shape[0], max(1, hidden_states.shape[1] - nt), hidden_states.device)
                 return out
 
@@ -2344,7 +2414,12 @@ def install_omnigen2_toca(
         state["cur_step"] = step
         state["n_txt"] = int(text_attention_mask[0].sum().item()) if text_attention_mask is not None else 0
         if b_idx == 0:
-            if step >= int(cfg_spec.num_steps) - 1 or (step % max(1, int(cfg_spec.fresh_threshold)) == 0):
+            anchor_step = max(0, w_steps - 1)
+            if (
+                step < w_steps
+                or step >= int(cfg_spec.num_steps) - 1
+                or ((step - anchor_step) % max(1, int(cfg_spec.fresh_threshold)) == 0)
+            ):
                 stats.full_steps += 1
             else:
                 stats.toca_steps += 1
@@ -2589,7 +2664,7 @@ def run_omnigen2_naive_regione(
                 step_err = max(abs(ratio - 1.0), float(cfg_r.cache_threshold) * 0.5)
                 cand_acc = avd_accum + step_err
                 if (
-                    consec_avd_skips < 2
+                    consec_avd_skips < int(cfg_r.max_consecutive_avd_skips)
                     and abs(ratio - 1.0) <= float(cfg_r.cache_threshold) * 3.0
                     and cand_acc <= float(cfg_r.cache_threshold) * 4.0
                 ):

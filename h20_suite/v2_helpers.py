@@ -359,27 +359,40 @@ def suggest_teacache_candidates(
     is_flux2: bool,
     is_few_step: bool = False,
 ) -> list[float]:
-    """Pick 4 distinct relative-L1 threshold candidates directly from Cal12 trace quantiles."""
+    """Pick dense distinct relative-L1 threshold candidates directly from Cal12 trace quantiles."""
     flat = sorted(float(x) for tr in traces for x in tr if x > 0.0)
     if not flat:
-        return [0.15, 0.25, 0.40, 0.60] if is_flux2 else [0.10, 0.20, 0.35, 0.55]
+        if is_flux2:
+            return [0.10, 0.16, 0.24, 0.34, 0.46, 0.60]
+        if is_few_step:
+            return [0.06, 0.10, 0.16, 0.22, 0.30, 0.40, 0.52]
+        return [0.04, 0.07, 0.10, 0.15, 0.22, 0.32, 0.44, 0.58]
     q = lambda p: float(flat[min(len(flat) - 1, max(0, int(round(p * (len(flat) - 1)))))])
     if is_flux2:
-        # 4-step FLUX.2: accumulated L1 jumps cleanly at thresholds slightly above step 1..3 values
-        cands = [q(0.20) * 1.02, q(0.45) * 1.02, q(0.70) * 1.02, q(0.90) * 1.05]
+        # 4-step FLUX.2: 6-point grid
+        cands = [q(0.15) * 1.02, q(0.30) * 1.02, q(0.45) * 1.02, q(0.60) * 1.02, q(0.75) * 1.02, q(0.90) * 1.05]
     elif is_few_step:
-        # 8-step few-step distilled Qwen: bracket 1..4 skipped steps cleanly
-        cands = [q(0.15) * 1.02, q(0.35) * 1.02, q(0.55) * 1.02, q(0.78) * 1.02]
+        # 8-step few-step distilled Qwen: 7-point grid
+        cands = [q(0.08) * 0.8, q(0.15) * 1.02, q(0.25) * 1.02, q(0.38) * 1.02, q(0.52) * 1.02, q(0.68) * 1.02, q(0.82) * 1.02]
     else:
-        # 28-step Qwen: span conservative low-quantile thresholds (~10-25% skip) up to faster thresholds
-        cands = [q(0.10) * 1.0, q(0.22) * 1.2, q(0.38) * 1.5, q(0.60) * 2.1]
+        # 28-step Qwen: 8-point grid
+        cands = [
+            q(0.05) * 0.6,
+            q(0.08) * 0.85,
+            q(0.12) * 1.0,
+            q(0.18) * 1.1,
+            q(0.26) * 1.25,
+            q(0.38) * 1.45,
+            q(0.52) * 1.75,
+            q(0.70) * 2.1,
+        ]
     uniq: list[float] = []
     for c in cands:
-        v = max(0.02, round(c, 4))
-        if not uniq or v > uniq[-1] + 1e-3:
+        v = max(0.015, round(c, 4))
+        if not uniq or v >= round(uniq[-1] + 0.004, 4):
             uniq.append(v)
         else:
-            uniq.append(round(uniq[-1] + 0.04, 4))
+            uniq.append(round(uniq[-1] + 0.004, 4))
     return uniq
 
 

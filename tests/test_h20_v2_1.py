@@ -161,7 +161,7 @@ def test_cachedit_parity_skip_and_restore_on_real_tiny_transformers() -> None:
     with torch.no_grad():
         ref_f = mf(hs_f, enc_f, timestep=torch.tensor([1.0]), img_ids=img_ids_f, txt_ids=txt_ids_f, return_dict=False)[0]
         cands = suggest_cachedit_candidates([[0.05, 0.12]], is_flux2=True)
-        assert len(cands) == 4 and cands == sorted(cands)
+        assert len(cands) == 6 and cands == sorted(cands)
 
         cfg_f = DBCacheConfig(fn_blocks=1, bn_blocks=0, max_warmup_steps=1, max_continuous_cached_steps=2, residual_diff_threshold=5.0)
         with install_flux2_cachedit(mf, cfg_spec=cfg_f, num_steps=4) as st_f:

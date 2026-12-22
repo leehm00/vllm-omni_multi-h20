@@ -407,8 +407,9 @@ def _calibrate_flux2(
         )
 
     nonzero_tc = [r for r in tc_rows if r["mean_skip_rate"] > 0.0] or tc_rows
-    safe_pool = [r for r in nonzero_tc if r["mean_lpips"] <= 0.04]
+    safe_pool = [r for r in nonzero_tc if r["mean_lpips"] <= 0.05]
     safe_row = max(safe_pool, key=lambda r: (r["mean_skip_rate"], -r["mean_lpips"])) if safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
+    cons_row = min(safe_pool, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"])) if safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
     faster_pool = [r for r in tc_rows if r["mean_skip_rate"] > safe_row["mean_skip_rate"]]
     fast_row = min(faster_pool, key=lambda r: abs(r["mean_skip_rate"] - 0.50)) if faster_pool else max(tc_rows, key=lambda r: (r["mean_skip_rate"], r["thresh"]))
 
@@ -423,6 +424,7 @@ def _calibrate_flux2(
         "teacache": {
             "coefficients": list(LINEAR_TEACACHE_COEFFS),
             "safe_thresh": float(safe_row["thresh"]),
+            "conservative_thresh": float(cons_row["thresh"]),
             "fast_thresh": float(fast_row["thresh"]),
             "candidates_eval": tc_rows,
         },
@@ -616,8 +618,9 @@ def _calibrate_qwen(
         )
 
     nonzero_tc = [r for r in tc_rows if r["mean_skip_rate"] > 0.0] or tc_rows
-    safe_pool = [r for r in nonzero_tc if r["mean_lpips"] <= 0.04]
+    safe_pool = [r for r in nonzero_tc if r["mean_lpips"] <= 0.05]
     safe_row = max(safe_pool, key=lambda r: (r["mean_skip_rate"], -r["mean_lpips"])) if safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
+    cons_row = min(safe_pool, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"])) if safe_pool else min(nonzero_tc, key=lambda r: (r["mean_lpips"], -r["mean_skip_rate"]))
     faster_pool = [r for r in tc_rows if r["mean_skip_rate"] > safe_row["mean_skip_rate"]]
     fast_row = min(faster_pool, key=lambda r: abs(r["mean_skip_rate"] - 0.45)) if faster_pool else max(tc_rows, key=lambda r: (r["mean_skip_rate"], r["thresh"]))
 
@@ -632,6 +635,7 @@ def _calibrate_qwen(
         "teacache": {
             "coefficients": list(LINEAR_TEACACHE_COEFFS),
             "safe_thresh": float(safe_row["thresh"]),
+            "conservative_thresh": float(cons_row["thresh"]),
             "fast_thresh": float(fast_row["thresh"]),
             "candidates_eval": tc_rows,
         },

@@ -62,6 +62,7 @@ from .naive_baselines import (
     run_qwen_naive_regione,
     run_qwen_online_plus_cachedit,
     run_qwen_toca,
+    suggest_cachedit_candidates,
 )
 from .omnigen2_runtime import (
     OMNIGEN2_CFG_BRANCHES,
@@ -75,6 +76,7 @@ from .omnigen2_runtime import (
     OmniGen2ZeroDriftFrontendCache,
     PerRefOmniGen2SCARuntime,
     build_omnigen2_schedule,
+    install_omnigen2_cachedit,
     install_omnigen2_teacache,
     load_omnigen2_pipeline,
     run_omnigen2_cachedit,
@@ -516,7 +518,8 @@ def _default_cfg_from_cal(cal: dict[str, Any], n_layers: int) -> dict[str, Any]:
         num_steps=lay["steps"],
         num_layers=n_layers,
         fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
-        fresh_threshold=int(toca_b["fresh_threshold"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
     )
     rs = cal["regione"]["safe_cfg"]
     reg_safe = RegionEConfig(
@@ -528,6 +531,7 @@ def _default_cfg_from_cal(cal: dict[str, Any], n_layers: int) -> dict[str, Any]:
         cache_threshold=float(rs["cache_threshold"]),
         erosion_dilation=bool(rs["erosion_dilation"]),
         enable_avd=bool(rs["enable_avd"]),
+        max_consecutive_avd_skips=int(rs.get("max_consecutive_avd_skips", 2)),
     )
     return {
         "lay": lay,
@@ -901,8 +905,38 @@ def _calibrate_omnigen2(
     # CacheDiT (Vanilla DBCache)
     fn_b = max(1, min(4, max(1, rt.n_layers // 4)))
     bn_b = max(1, min(4, max(0, rt.n_layers - fn_b)))
+    fn_traces: list[list[float]] = []
+    probe_dc_cfg = DBCacheConfig(
+        fn_blocks=fn_b,
+        bn_blocks=bn_b,
+        max_warmup_steps=lay["db_warmup"],
+        max_continuous_cached_steps=3,
+        residual_diff_threshold=0.0,
+    )
+    for smp in cal_sub:
+        with install_omnigen2_cachedit(
+            rt.model,
+            rt.pipe.transformer_mod,
+            cfg_spec=probe_dc_cfg,
+            num_steps=n_steps,
+            branches_per_step=3,
+        ) as dc0:
+            rt.generate(
+                smp["imgs"],
+                smp["prompt"],
+                image_hashes=smp["hashes"],
+                schedule=build_omnigen2_schedule("Native", len(smp["imgs"]), steps=n_steps),
+                num_inference_steps=n_steps,
+                seed=1,
+                uninstrumented=True,
+            )
+        for tr in dc0.summary()["rel_l1_traces"].values():
+            fn_traces.append(tr)
+        clean_cuda(dev)
+
+    dc_cands = sorted(set(suggest_cachedit_candidates(fn_traces, is_flux2=False)) | {0.06, 0.08, 0.10, 0.12})
     dc_rows: list[dict[str, float]] = []
-    for th in (0.04, 0.07, 0.11, 0.16):
+    for th in dc_cands:
         lps, skips, spds = [], [], []
         dc_c = DBCacheConfig(
             fn_blocks=fn_b, bn_blocks=bn_b, max_warmup_steps=lay["db_warmup"], max_continuous_cached_steps=3, residual_diff_threshold=th
@@ -1038,10 +1072,12 @@ def _calibrate_omnigen2(
     }
 
     # ToCa
-    toca_rows: list[dict[str, float]] = []
-    for ratio in (0.50, 0.35, 0.15):
+    w_steps = 2 if mode == "smoke" else 4
+    toca_grid = [(2, 0.35), (4, 0.35)] if mode == "smoke" else [(2, 0.50), (2, 0.35), (3, 0.50), (3, 0.35), (4, 0.35)]
+    toca_rows: list[dict[str, float | int]] = []
+    for ft, ratio in toca_grid:
         lps, spds = [], []
-        tc_spec = ToCaConfig(num_steps=n_steps, num_layers=rt.n_layers, fresh_ratio=ratio, fresh_threshold=lay["toca_refresh"])
+        tc_spec = ToCaConfig(num_steps=n_steps, num_layers=rt.n_layers, fresh_ratio=float(ratio), fresh_threshold=int(ft), warmup_steps=w_steps)
         for smp in cal_sub:
             im_tc, st_tc = run_omnigen2_toca(
                 rt, images=smp["imgs"], image_hashes=smp["hashes"], prompt=smp["prompt"], seed=1, cfg_spec=tc_spec, num_inference_steps=n_steps
@@ -1049,23 +1085,40 @@ def _calibrate_omnigen2(
             qm_tc = compute_image_metrics(smp["nat_img"], im_tc, lpips_metric=lpips_m)
             lps.append(float(qm_tc["lpips"] or 0.0))
             spds.append(float(smp["nat_tot"]) / max(1e-6, float(st_tc["timings"]["total_request_s"])))
-        toca_rows.append({"ratio": float(ratio), "mean_lpips": float(statistics.mean(lps)), "mean_e2e_speedup": float(statistics.mean(spds))})
-    toca_safe_r = max([r for r in toca_rows if r["mean_lpips"] <= 0.05] or [min(toca_rows, key=lambda r: r["mean_lpips"])], key=lambda r: r["mean_e2e_speedup"])
-    toca_fast_r = max(toca_rows, key=lambda r: r["mean_e2e_speedup"])
+        toca_rows.append({"fresh_threshold": int(ft), "ratio": float(ratio), "mean_lpips": float(statistics.mean(lps)), "mean_e2e_speedup": float(statistics.mean(spds))})
+    toca_safe_r = max([r for r in toca_rows if float(r["mean_lpips"]) <= 0.05] or [min(toca_rows, key=lambda r: float(r["mean_lpips"]))], key=lambda r: float(r["mean_e2e_speedup"]))
+    toca_fast_r = max(toca_rows, key=lambda r: float(r["mean_e2e_speedup"]))
 
     # RegionE
-    reg_rows: list[dict[str, Any]] = []
-    for pth in (0.75, 0.85, 0.92):
-        rcfg = RegionEConfig(
+    reg_candidates: list[RegionEConfig] = [
+        RegionEConfig(
             num_inference_steps=n_steps,
-            warmup_step=lay["reg_warmup"],
+            warmup_step=min(10, max(2, n_steps - 4)),
             post_step=lay["reg_post"],
             refresh_steps=lay["reg_refresh"],
-            partition_threshold=float(pth),
-            cache_threshold=0.03,
+            partition_threshold=0.90,
+            cache_threshold=0.02,
             erosion_dilation=True,
-            enable_avd=True,
+            enable_avd=False,
+            max_consecutive_avd_skips=2,
         )
+    ]
+    for pth in (0.75, 0.85, 0.92):
+        reg_candidates.append(
+            RegionEConfig(
+                num_inference_steps=n_steps,
+                warmup_step=lay["reg_warmup"],
+                post_step=lay["reg_post"],
+                refresh_steps=lay["reg_refresh"],
+                partition_threshold=float(pth),
+                cache_threshold=0.03,
+                erosion_dilation=True,
+                enable_avd=True,
+                max_consecutive_avd_skips=2,
+            )
+        )
+    reg_rows: list[dict[str, Any]] = []
+    for rcfg in reg_candidates:
         lps, spds = [], []
         for smp in cal_sub:
             im_rg, st_rg = run_omnigen2_naive_regione(
@@ -1103,9 +1156,12 @@ def _calibrate_omnigen2(
             "combined_cache_dit": comb_cal_obj,
         },
         "toca": {
-            "base": {"num_layers": rt.n_layers, "fresh_threshold": lay["toca_refresh"]},
+            "base": {"num_layers": rt.n_layers, "fresh_threshold": int(toca_safe_r["fresh_threshold"]), "warmup_steps": int(w_steps)},
             "safe_fresh_ratio": float(toca_safe_r["ratio"]),
+            "safe_fresh_threshold": int(toca_safe_r["fresh_threshold"]),
             "fast_fresh_ratio": float(toca_fast_r["ratio"]),
+            "fast_fresh_threshold": int(toca_fast_r["fresh_threshold"]),
+            "warmup_steps": int(w_steps),
             "candidates": toca_rows,
         },
         "regione": {
@@ -1765,7 +1821,8 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
             num_steps=28,
             num_layers=rt.n_layers,
             fresh_ratio=float(cal_obj["toca"]["safe_fresh_ratio"]),
-            fresh_threshold=int(toca_b["fresh_threshold"]),
+            fresh_threshold=int(cal_obj["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+            warmup_steps=cal_obj["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
         )
         rs_d = cal_obj["regione"]["safe_cfg"]
         reg_safe = RegionEConfig(
@@ -1777,6 +1834,7 @@ def _run_h6_qwen_f36_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
             cache_threshold=float(rs_d["cache_threshold"]),
             erosion_dilation=bool(rs_d["erosion_dilation"]),
             enable_avd=bool(rs_d["enable_avd"]),
+            max_consecutive_avd_skips=int(rs_d.get("max_consecutive_avd_skips", 2)),
         )
         warmup_qwen_runtime(rt, f36_cases[0])
 
@@ -2184,7 +2242,13 @@ def _run_h6_flux2_ortho(cfg: dict[str, Any]) -> dict[str, Any]:
         tc_coeffs = tuple(float(x) for x in cal_obj["teacache"].get("coefficients", LINEAR_TEACACHE_COEFFS))
         tc_safe = float(cal_obj["teacache"]["safe_thresh"])
         toca_b = cal_obj["toca"]["base"]
-        toca_safe = ToCaConfig(num_steps=4, num_layers=int(toca_b["num_layers"]), fresh_ratio=float(cal_obj["toca"]["safe_fresh_ratio"]), fresh_threshold=int(toca_b["fresh_threshold"]))
+        toca_safe = ToCaConfig(
+            num_steps=4,
+            num_layers=int(toca_b["num_layers"]),
+            fresh_ratio=float(cal_obj["toca"]["safe_fresh_ratio"]),
+            fresh_threshold=int(cal_obj["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+            warmup_steps=cal_obj["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+        )
         reg_pth = float(cal_obj["regione"]["partition_threshold"])
         warmup_flux2_pipeline(pipe_f, val_cases[0], resolution=512)
 
@@ -2405,7 +2469,13 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
             dc_b = cal["cache_dit"]["base"]
             dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
             toca_b = cal["toca"]["base"]
-            toca_safe = ToCaConfig(num_steps=4, num_layers=toca_b["num_layers"], fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+            toca_safe = ToCaConfig(
+                num_steps=4,
+                num_layers=toca_b["num_layers"],
+                fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+                fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+                warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+            )
             reg_pth = float(cal["regione"]["partition_threshold"])
 
             w_c = wf["cases"][0]
@@ -2473,6 +2543,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                     for arm_lbl in ("Native", "TeaCache-Safe", "CacheDiT-Safe", "ToCa-Safe", "RegionE-4Step-NoAVD", "Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem"):
                         if arm_lbl == "Native":
                             rd = nat_r
+                            t_list = nat_tots
                             ts, ds = nat_tot, nat_den
                         else:
                             t_list, d_list = [], []
@@ -2495,6 +2566,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
                             "delta_clip_t": qm["delta_clip_t"], "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
                             "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
+                            "repeat_total_s": [round(x, 4) for x in t_list],
                             "denoise_speedup": round(nat_den / max(1e-6, ds), 4), "e2e_speedup": round(nat_tot / max(1e-6, ts), 4),
                             "mac_speedup": round(float(rd["theoretical_macs_speedup"]), 4),
                             "h2d_mib": round(float(rd.get("h2d_bytes", 0)) / (1024.0**2), 2), "peak_vram_mib": round(float(rd.get("peak_vram_mib", 0.0)), 1),
@@ -2519,9 +2591,25 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
             dc_b = cal["cache_dit"]["base"]
             dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
             toca_b = cal["toca"]["base"]
-            toca_safe = ToCaConfig(num_steps=28, num_layers=n_q_layers, fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+            toca_safe = ToCaConfig(
+                num_steps=28,
+                num_layers=n_q_layers,
+                fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+                fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+                warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+            )
             rs_d = cal["regione"]["safe_cfg"]
-            reg_safe = RegionEConfig(num_inference_steps=28, warmup_step=rs_d["warmup_step"], post_step=rs_d["post_step"], refresh_steps=tuple(rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]), cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]), enable_avd=bool(rs_d["enable_avd"]))
+            reg_safe = RegionEConfig(
+                num_inference_steps=28,
+                warmup_step=int(rs_d["warmup_step"]),
+                post_step=int(rs_d["post_step"]),
+                refresh_steps=tuple(int(x) for x in rs_d["refresh_steps"]),
+                partition_threshold=float(rs_d["partition_threshold"]),
+                cache_threshold=float(rs_d["cache_threshold"]),
+                erosion_dilation=bool(rs_d["erosion_dilation"]),
+                enable_avd=bool(rs_d["enable_avd"]),
+                max_consecutive_avd_skips=int(rs_d.get("max_consecutive_avd_skips", 2)),
+            )
 
             w_c = wf["cases"][0]
             rt_w = PerRefQwenSCARuntime(pipe_q, height=512, width=512, cfg=4.0)
@@ -2529,6 +2617,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
             del rt_w
 
             for res in resolutions:
+                n_repeats = 1 if mode == "smoke" else (3 if res == 512 else 2)
                 rt = PerRefQwenSCARuntime(pipe_q, height=res, width=res, cfg=4.0)
                 if res != 512:
                     w0 = target_cases[0]
@@ -2559,39 +2648,75 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                     )
                     sk0 = st_cap["sketch_bank"]
                     assert bank_bf is not None and sk_bf is not None and bank0 is not None and sk0 is not None
-                    nat_im, _, nat_st = rt.generate(imgs, p_r1, image_hashes=hashes, schedule=nat_sched, seed=1, uninstrumented=True)
-                    assert nat_im is not None
-                    nat_tot, nat_den = float(nat_st["timings"]["total_request_s"]), float(nat_st["timings"]["denoise_s"])
+
+                    def _run_q_arm(lbl: str) -> tuple[Any, dict[str, Any]]:
+                        if lbl == "Native":
+                            im_x, _, st_x = rt.generate(imgs, p_r1, image_hashes=hashes, schedule=nat_sched, seed=1, uninstrumented=True)
+                            return im_x, st_x
+                        if lbl == "TeaCache-Safe":
+                            return run_qwen_teacache(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, rel_l1_thresh=tc_safe, coefficients=tc_coeffs)
+                        if lbl == "CacheDiT-Safe":
+                            return run_qwen_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=dc_safe)
+                        if lbl == "ToCa-Safe":
+                            return run_qwen_toca(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=toca_safe)
+                        if lbl == "RegionE-Safe":
+                            return run_qwen_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=reg_safe)
+                        if lbl == "Online-PerRef-AlgoOnly":
+                            im_x, _, st_x = rt.generate(
+                                imgs, p_r1, image_hashes=hashes, schedule=nat_sched,
+                                supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
+                                use_c1_cache=False, use_c2_vit_cache=False,
+                                online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=1,
+                            )
+                            return im_x, st_x
+                        if lbl == "Online-PerRef-FullSystem":
+                            im_x, _, st_x = rt.generate(
+                                imgs, p_r1, image_hashes=hashes, schedule=nat_sched,
+                                supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+                                frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True,
+                                online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev), seed=1,
+                            )
+                            return im_x, st_x
+                        return run_qwen_online_plus_cachedit(
+                            rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1,
+                            cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_combined,
+                            frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True,
+                        )
+
+                    nat_tots: list[float] = []
+                    nat_dens: list[float] = []
+                    nat_im, nat_st = None, None
+                    for rep in range(n_repeats):
+                        im_tmp, st_tmp = _run_q_arm("Native")
+                        if rep == 0:
+                            nat_im, nat_st = im_tmp, st_tmp
+                        nat_tots.append(float(st_tmp["timings"]["total_request_s"]))
+                        nat_dens.append(float(st_tmp["timings"]["denoise_s"]))
+                    assert nat_im is not None and nat_st is not None
+                    nat_tot = float(statistics.median(nat_tots))
+                    nat_den = float(statistics.median(nat_dens))
                     nat_ct = clip_m.text_image_sim(nat_im, p_r1) if clip_m.available else None
                     nat_ci = clip_m.per_ref_subject_sims(nat_im, imgs) if clip_m.available else None
+                    clean_cuda(dev)
 
-                    al_im, _, al_st = rt.generate(
-                        imgs, p_r1, image_hashes=hashes, schedule=nat_sched,
-                        supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
-                        use_c1_cache=False, use_c2_vit_cache=False,
-                        online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=1,
-                    )
-                    on_im, _, on_st = rt.generate(
-                        imgs, p_r1, image_hashes=hashes, schedule=nat_sched,
-                        supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
-                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True,
-                        online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev), seed=1,
-                    )
-                    arm_runs = [
-                        ("Native", nat_im, nat_st),
-                        ("TeaCache-Safe", *run_qwen_teacache(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, rel_l1_thresh=tc_safe, coefficients=tc_coeffs)),
-                        ("CacheDiT-Safe", *run_qwen_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=dc_safe)),
-                        ("ToCa-Safe", *run_qwen_toca(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=toca_safe)),
-                        ("RegionE-Safe", *run_qwen_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=reg_safe)),
-                        ("Online-PerRef-AlgoOnly", al_im, al_st),
-                        ("Online-PerRef-FullSystem", on_im, on_st),
-                        ("Combined-Online+CacheDiT", *run_qwen_online_plus_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=dc_combined, frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True)),
-                    ]
-                    for arm_lbl, im_r, st_r in arm_runs:
-                        assert im_r is not None
+                    for arm_lbl in ("Native", "TeaCache-Safe", "CacheDiT-Safe", "ToCa-Safe", "RegionE-Safe", "Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+                        if arm_lbl == "Native":
+                            im_r, st_r = nat_im, nat_st
+                            t_list = nat_tots
+                            ts, ds = nat_tot, nat_den
+                        else:
+                            t_list, d_list = [], []
+                            im_r, st_r = None, None
+                            for rep in range(n_repeats):
+                                im_tmp, st_tmp = _run_q_arm(arm_lbl)
+                                if rep == 0:
+                                    im_r, st_r = im_tmp, st_tmp
+                                t_list.append(float(st_tmp["timings"]["total_request_s"]))
+                                d_list.append(float(st_tmp["timings"]["denoise_s"]))
+                            assert im_r is not None and st_r is not None
+                            ts, ds = float(statistics.median(t_list)), float(statistics.median(d_list))
                         qm = compute_full_quality_metrics(nat_im, im_r, prompt=p_r1, ref_images=imgs, lpips_metric=lpips_m, clip_metric=clip_m, cached_native_clip_t=nat_ct, cached_native_ref_sims=nat_ci)
                         dec = st_r.get("online_decision") or {}
-                        ts, ds = float(st_r["timings"]["total_request_s"]), float(st_r["timings"]["denoise_s"])
                         rows.append({
                             "model": "qwen-2509", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
                             "prompt_contract": "refinement_append", "prompt_r0": p_r0, "prompt_r1": p_r1,
@@ -2600,12 +2725,14 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
                             "delta_clip_t": qm["delta_clip_t"], "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
                             "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
+                            "repeat_total_s": [round(x, 4) for x in t_list],
                             "denoise_speedup": round(nat_den / max(1e-6, ds), 4), "e2e_speedup": round(nat_tot / max(1e-6, ts), 4),
                             "mac_speedup": round(float(st_r["theoretical_macs_speedup"]), 4),
                             "h2d_mib": round(float(st_r.get("h2d_bytes", 0)) / (1024.0**2), 2), "peak_vram_mib": round(float(st_r.get("peak_vram_mib", 0.0)), 1),
                             "bank_bf16_mib": round(float(bank_bf.nbytes) / (1024.0**2), 2),
                             "bank_int8_mib": round(float(bank0.nbytes) / (1024.0**2), 2),
                         })
+                        clean_cuda(dev)
                     bank_bf.clear()
                     sk_bf.clear()
                     bank0.clear()
@@ -2631,6 +2758,7 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
             del rt_w
 
             for res in resolutions:
+                n_repeats = 1 if mode == "smoke" else (3 if res == 512 else 2)
                 rt = PerRefOmniGen2SCARuntime(bundle, height=res, width=res)
                 if res != 512:
                     w0 = target_cases[0]
@@ -2661,39 +2789,75 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                     )
                     sk0 = st_cap["sketch_bank"]
                     assert bank_bf is not None and sk_bf is not None and bank0 is not None and sk0 is not None
-                    nat_im, _, nat_st = rt.generate(imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps, seed=1, uninstrumented=True)
-                    assert nat_im is not None
-                    nat_tot, nat_den = float(nat_st["timings"]["total_request_s"]), float(nat_st["timings"]["denoise_s"])
+
+                    def _run_o_arm(lbl: str) -> tuple[Any, dict[str, Any]]:
+                        if lbl == "Native":
+                            im_x, _, st_x = rt.generate(imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps, seed=1, uninstrumented=True)
+                            return im_x, st_x
+                        if lbl == "TeaCache-Safe":
+                            return run_omnigen2_teacache(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, rel_l1_thresh=pars["tc_safe"], coefficients=pars["tc_coeffs"], num_inference_steps=n_steps)
+                        if lbl == "CacheDiT-Safe":
+                            return run_omnigen2_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["dc_safe"], num_inference_steps=n_steps)
+                        if lbl == "ToCa-Safe":
+                            return run_omnigen2_toca(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["toca_safe"], num_inference_steps=n_steps)
+                        if lbl == "RegionE-Safe":
+                            return run_omnigen2_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["reg_safe"])
+                        if lbl == "Online-PerRef-AlgoOnly":
+                            im_x, _, st_x = rt.generate(
+                                imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                                supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
+                                use_c1_cache=False, use_c2_vit_cache=False,
+                                online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=1,
+                            )
+                            return im_x, st_x
+                        if lbl == "Online-PerRef-FullSystem":
+                            im_x, _, st_x = rt.generate(
+                                imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                                supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
+                                frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True,
+                                online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev), seed=1,
+                            )
+                            return im_x, st_x
+                        return run_omnigen2_online_plus_cachedit(
+                            rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1,
+                            cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=pars["dc_combined"],
+                            frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True, num_inference_steps=n_steps,
+                        )
+
+                    nat_tots: list[float] = []
+                    nat_dens: list[float] = []
+                    nat_im, nat_st = None, None
+                    for rep in range(n_repeats):
+                        im_tmp, st_tmp = _run_o_arm("Native")
+                        if rep == 0:
+                            nat_im, nat_st = im_tmp, st_tmp
+                        nat_tots.append(float(st_tmp["timings"]["total_request_s"]))
+                        nat_dens.append(float(st_tmp["timings"]["denoise_s"]))
+                    assert nat_im is not None and nat_st is not None
+                    nat_tot = float(statistics.median(nat_tots))
+                    nat_den = float(statistics.median(nat_dens))
                     nat_ct = clip_m.text_image_sim(nat_im, p_r1) if clip_m.available else None
                     nat_ci = clip_m.per_ref_subject_sims(nat_im, imgs) if clip_m.available else None
+                    clean_cuda(dev)
 
-                    al_im, _, al_st = rt.generate(
-                        imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
-                        supply_mode="resident", cross_bank=bank_bf, packed_int8=False,
-                        use_c1_cache=False, use_c2_vit_cache=False,
-                        online_observer=make_gpu_observer(cross_cfg, [sk_bf], k_refs, dev), seed=1,
-                    )
-                    on_im, _, on_st = rt.generate(
-                        imgs, p_r1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
-                        supply_mode="async_h2d_int8", cross_bank=bank0, packed_int8=True,
-                        frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True,
-                        online_observer=make_gpu_observer(cross_cfg, [sk0], k_refs, dev), seed=1,
-                    )
-                    arm_runs = [
-                        ("Native", nat_im, nat_st),
-                        ("TeaCache-Safe", *run_omnigen2_teacache(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, rel_l1_thresh=pars["tc_safe"], coefficients=pars["tc_coeffs"], num_inference_steps=n_steps)),
-                        ("CacheDiT-Safe", *run_omnigen2_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["dc_safe"], num_inference_steps=n_steps)),
-                        ("ToCa-Safe", *run_omnigen2_toca(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["toca_safe"], num_inference_steps=n_steps)),
-                        ("RegionE-Safe", *run_omnigen2_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cfg_spec=pars["reg_safe"])),
-                        ("Online-PerRef-AlgoOnly", al_im, al_st),
-                        ("Online-PerRef-FullSystem", on_im, on_st),
-                        ("Combined-Online+CacheDiT", *run_omnigen2_online_plus_cachedit(rt, images=imgs, image_hashes=hashes, prompt=p_r1, seed=1, cross_bank=bank0, sketch_banks=[sk0], cross_cfg=cross_cfg, dbcache_cfg=pars["dc_combined"], frontend_cache=fe, use_c1_cache=True, use_c2_vit_cache=True, packed_int8=True, num_inference_steps=n_steps)),
-                    ]
-                    for arm_lbl, im_r, st_r in arm_runs:
-                        assert im_r is not None
+                    for arm_lbl in ("Native", "TeaCache-Safe", "CacheDiT-Safe", "ToCa-Safe", "RegionE-Safe", "Online-PerRef-AlgoOnly", "Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+                        if arm_lbl == "Native":
+                            im_r, st_r = nat_im, nat_st
+                            t_list = nat_tots
+                            ts, ds = nat_tot, nat_den
+                        else:
+                            t_list, d_list = [], []
+                            im_r, st_r = None, None
+                            for rep in range(n_repeats):
+                                im_tmp, st_tmp = _run_o_arm(arm_lbl)
+                                if rep == 0:
+                                    im_r, st_r = im_tmp, st_tmp
+                                t_list.append(float(st_tmp["timings"]["total_request_s"]))
+                                d_list.append(float(st_tmp["timings"]["denoise_s"]))
+                            assert im_r is not None and st_r is not None
+                            ts, ds = float(statistics.median(t_list)), float(statistics.median(d_list))
                         qm = compute_full_quality_metrics(nat_im, im_r, prompt=p_r1, ref_images=imgs, lpips_metric=lpips_m, clip_metric=clip_m, cached_native_clip_t=nat_ct, cached_native_ref_sims=nat_ci)
                         dec = st_r.get("online_decision") or {}
-                        ts, ds = float(st_r["timings"]["total_request_s"]), float(st_r["timings"]["denoise_s"])
                         rows.append({
                             "model": "omnigen2", "case_id": c["id"], "k_refs": k_refs, "resolution": res, "arm": arm_lbl,
                             "prompt_contract": "refinement_append", "prompt_r0": p_r0, "prompt_r1": p_r1,
@@ -2702,12 +2866,14 @@ def _run_h6_scale_all(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                             "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
                             "delta_clip_t": qm["delta_clip_t"], "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
                             "denoise_s": round(ds, 4), "total_request_s": round(ts, 4),
+                            "repeat_total_s": [round(x, 4) for x in t_list],
                             "denoise_speedup": round(nat_den / max(1e-6, ds), 4), "e2e_speedup": round(nat_tot / max(1e-6, ts), 4),
                             "mac_speedup": round(float(st_r["theoretical_macs_speedup"]), 4),
                             "h2d_mib": round(float(st_r.get("h2d_bytes", 0)) / (1024.0**2), 2), "peak_vram_mib": round(float(st_r.get("peak_vram_mib", 0.0)), 1),
                             "bank_bf16_mib": round(float(bank_bf.nbytes) / (1024.0**2), 2),
                             "bank_int8_mib": round(float(bank0.nbytes) / (1024.0**2), 2),
                         })
+                        clean_cuda(dev)
                     bank_bf.clear()
                     sk_bf.clear()
                     bank0.clear()

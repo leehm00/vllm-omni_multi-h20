@@ -129,7 +129,13 @@ def _eval_sessions_flux2(
     dc_b = cal["cache_dit"]["base"]
     dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
     toca_b = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=4, num_layers=toca_b["num_layers"], fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+    toca_safe = ToCaConfig(
+        num_steps=4,
+        num_layers=toca_b["num_layers"],
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
     reg_pth = float(cal["regione"]["partition_threshold"])
 
     rows: list[dict[str, Any]] = []
@@ -335,9 +341,20 @@ def _eval_sessions_qwen(
     dc_safe = DBCacheConfig(fn_blocks=dc_b["fn_blocks"], bn_blocks=dc_b["bn_blocks"], max_warmup_steps=dc_b["max_warmup_steps"], max_continuous_cached_steps=dc_b["max_continuous_cached_steps"], residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]))
     eff_dc_combined = dc_combined if dc_combined is not None else dc_safe
     toca_b = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=toca_b["fresh_threshold"])
+    toca_safe = ToCaConfig(
+        num_steps=28,
+        num_layers=rt.n_layers,
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
     rs_d = cal["regione"]["safe_cfg"]
-    reg_safe = RegionEConfig(num_inference_steps=28, warmup_step=rs_d["warmup_step"], post_step=rs_d["post_step"], refresh_steps=tuple(rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]), cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]), enable_avd=bool(rs_d["enable_avd"]))
+    reg_safe = RegionEConfig(
+        num_inference_steps=28, warmup_step=int(rs_d["warmup_step"]), post_step=int(rs_d["post_step"]),
+        refresh_steps=tuple(int(x) for x in rs_d["refresh_steps"]), partition_threshold=float(rs_d["partition_threshold"]),
+        cache_threshold=float(rs_d["cache_threshold"]), erosion_dilation=bool(rs_d["erosion_dilation"]),
+        enable_avd=bool(rs_d["enable_avd"]), max_consecutive_avd_skips=int(rs_d.get("max_consecutive_avd_skips", 2)),
+    )
 
     rows: list[dict[str, Any]] = []
     arms = (

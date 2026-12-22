@@ -142,26 +142,34 @@ def _should_compute_dbcache(
 
 
 def suggest_cachedit_candidates(traces: list[list[float]], *, is_flux2: bool) -> list[float]:
-    """Select 4 distinct DBCache residual_diff_threshold candidates purely from Cal12 traces."""
+    """Select dense distinct DBCache residual_diff_threshold candidates purely from Cal12 traces."""
     flat = sorted(float(x) for tr in traces for x in tr if x > 0.0)
     if not flat:
-        return [0.08, 0.16, 0.28, 0.45] if is_flux2 else [0.06, 0.12, 0.20, 0.32]
+        return [0.08, 0.14, 0.22, 0.30, 0.40, 0.52] if is_flux2 else [0.05, 0.08, 0.12, 0.18, 0.25, 0.34, 0.45]
 
     def _q(p: float) -> float:
         return float(flat[min(len(flat) - 1, max(0, int(round(p * (len(flat) - 1)))))])
 
     if is_flux2:
-        raw = [_q(0.15) * 1.02, _q(0.35) * 1.02, _q(0.60) * 1.02, _q(0.85) * 1.05]
+        raw = [_q(0.15) * 1.02, _q(0.30) * 1.02, _q(0.45) * 1.02, _q(0.62) * 1.02, _q(0.78) * 1.02, _q(0.90) * 1.05]
     else:
-        raw = [_q(0.25) * 1.02, _q(0.45) * 1.02, _q(0.65) * 1.02, _q(0.82) * 1.05]
+        raw = [
+            _q(0.08) * 0.85,
+            _q(0.15) * 0.95,
+            _q(0.25) * 1.02,
+            _q(0.38) * 1.02,
+            _q(0.52) * 1.02,
+            _q(0.68) * 1.02,
+            _q(0.84) * 1.05,
+        ]
 
     uniq: list[float] = []
     for c in raw:
         v = max(0.015, round(c, 4))
-        if not uniq or v > uniq[-1] + 1e-3:
+        if not uniq or v >= round(uniq[-1] + 0.004, 4):
             uniq.append(v)
         else:
-            uniq.append(round(uniq[-1] + 0.03, 4))
+            uniq.append(round(uniq[-1] + 0.004, 4))
     return uniq
 
 
@@ -289,6 +297,8 @@ def install_qwen_cachedit(
             hs, enc = _run_blk(idx_b, hs, enc)
         fn_res = hs - orig_hs
         n_noisy = noisy_token_count_fn() if noisy_token_count_fn is not None else None
+        if n_noisy is None and img_shapes and len(img_shapes[0]) > 1:
+            n_noisy = int(math.prod(img_shapes[0][0]))
         fn_res_cmp = fn_res[:, :n_noisy] if (n_noisy is not None and 0 < int(n_noisy) <= fn_res.shape[1]) else fn_res
 
         has_mn_cache = (
@@ -389,6 +399,8 @@ def install_flux2_cachedit(
 
         i_ids = img_ids[0] if img_ids.ndim == 3 else img_ids
         t_ids = txt_ids[0] if txt_ids.ndim == 3 else txt_ids
+        noisy_mask = (i_ids[:, 0] == 0) if i_ids is not None else None
+        n_noisy_flux = int(noisy_mask.sum().item()) if noisy_mask is not None else 0
         img_rot = transformer.pos_embed(i_ids)
         txt_rot = transformer.pos_embed(t_ids)
         concat_rot = (
@@ -411,11 +423,17 @@ def install_flux2_cachedit(
 
         if fn <= n_dual:
             fn_res = hs - orig_hs
+            fn_res_cmp = (
+                fn_res[:, noisy_mask] if (noisy_mask is not None and 0 < n_noisy_flux < fn_res.shape[1]) else fn_res
+            )
             has_cache = (
                 state.cached_mn_joint_res is not None
+                and state.cached_mn_joint_res.ndim == 3
+                and int(state.cached_mn_joint_res.shape[0]) == int(hs.shape[0])
                 and int(state.cached_mn_joint_res.shape[1]) == (num_txt_tokens + int(hs.shape[1]))
+                and int(state.cached_mn_joint_res.shape[2]) == int(hs.shape[2])
             )
-            should_compute = _should_compute_dbcache(state, fn_res, cfg=eff_cfg, total_steps=num_steps)
+            should_compute = _should_compute_dbcache(state, fn_res_cmp, cfg=eff_cfg, total_steps=num_steps)
             single_tail_start = max(0, n_single - bn)
             if not should_compute and has_cache:
                 assert state.cached_mn_joint_res is not None
@@ -441,7 +459,7 @@ def install_flux2_cachedit(
                         joint_attention_kwargs=joint_attention_kwargs,
                     )
                 state.cached_mn_joint_res = (joint - joint_mid0).detach()
-                state.prev_fn_residual = fn_res.detach()
+                state.prev_fn_residual = fn_res_cmp.detach()
 
             for idx_s in range(single_tail_start, n_single):
                 joint = transformer.single_transformer_blocks[idx_s](
@@ -465,8 +483,11 @@ def install_flux2_cachedit(
                     joint_attention_kwargs=joint_attention_kwargs,
                 )
             fn_res = joint[:, num_txt_tokens:] - orig_joint_hs
+            fn_res_cmp = (
+                fn_res[:, noisy_mask] if (noisy_mask is not None and 0 < n_noisy_flux < fn_res.shape[1]) else fn_res
+            )
             has_cache = state.cached_mn_joint_res is not None and tuple(state.cached_mn_joint_res.shape) == tuple(joint.shape)
-            should_compute = _should_compute_dbcache(state, fn_res, cfg=eff_cfg, total_steps=num_steps)
+            should_compute = _should_compute_dbcache(state, fn_res_cmp, cfg=eff_cfg, total_steps=num_steps)
             single_tail_start = max(fn_single, n_single - bn)
             if not should_compute and has_cache:
                 assert state.cached_mn_joint_res is not None
@@ -482,7 +503,7 @@ def install_flux2_cachedit(
                         joint_attention_kwargs=joint_attention_kwargs,
                     )
                 state.cached_mn_joint_res = (joint - joint_mid0).detach()
-                state.prev_fn_residual = fn_res.detach()
+                state.prev_fn_residual = fn_res_cmp.detach()
             for idx_s in range(single_tail_start, n_single):
                 joint = transformer.single_transformer_blocks[idx_s](
                     hidden_states=joint,
@@ -522,6 +543,14 @@ class ToCaConfig:
     spatial_bonus_ratio: float = 0.6
     spatial_grid_size: int = 2
     token_scope: Literal["all_image"] = "all_image"
+    warmup_steps: int | None = None
+
+    def effective_warmup_steps(self) -> int:
+        max_w = max(0, int(self.num_steps) - 1)
+        if self.warmup_steps is not None:
+            return max(0, min(int(self.warmup_steps), max_w))
+        default_w = 1 if self.num_steps <= 4 else (2 if self.num_steps <= 10 else 4)
+        return max(0, min(default_w, max_w))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -534,6 +563,7 @@ class ToCaConfig:
             "spatial_bonus_ratio": float(self.spatial_bonus_ratio),
             "spatial_grid_size": int(self.spatial_grid_size),
             "token_scope": self.token_scope,
+            "warmup_steps": self.effective_warmup_steps(),
         }
 
 
@@ -548,13 +578,15 @@ def _toca_effective_ratio(cfg: ToCaConfig, *, step: int, layer: int, module: Lit
         w = 0.9
         ratio = base * (1.0 + w - 2.0 * w * step / num_steps)
     elif sched == "ToCa-ddim50":
-        step_factor = 1.0 + 2.0 - 4.0 * step / num_steps
-        layer_factor = 1.0 - 0.2 + 0.4 * layer / layer_den
-        module_factor = (1.0 - 0.4 * 2.5) if module == "attn" else (1.0 + 0.6 * 2.5)
+        progress = step / max(1, num_steps - 1)
+        step_factor = max(0.25, 1.5 - 1.0 * progress)
+        layer_factor = 0.8 + 0.4 * layer / layer_den
+        module_factor = 0.6 if module == "attn" else 1.0
         ratio = base * layer_factor * step_factor * module_factor
     else:
         ratio = base
-    return float(max(0.0, min(1.0, ratio)))
+    floor = 0.05 if base > 0.0 else 0.0
+    return float(max(floor, min(1.0, ratio)))
 
 
 def _apply_local_bonus_2d(
@@ -605,9 +637,13 @@ class ToCaBranchState:
     mlp_cache: dict[int, torch.Tensor] = field(default_factory=dict)
     single_attn_cache: dict[int, torch.Tensor] = field(default_factory=dict)
     single_proj_cache: dict[int, torch.Tensor] = field(default_factory=dict)
+    prev_tokens_cache: dict[int, torch.Tensor] = field(default_factory=dict)
 
     def reset_freq(self, layer_idx: int, bs: int, n_tok: int, device: torch.device) -> None:
         self.cache_freq[layer_idx] = torch.zeros((bs, n_tok), dtype=torch.int64, device=device)
+
+    def update_prev_tokens(self, layer_idx: int, tokens: torch.Tensor) -> None:
+        self.prev_tokens_cache[layer_idx] = tokens.detach()
 
     def select_fresh(
         self,
@@ -624,7 +660,22 @@ class ToCaBranchState:
         cf = self.cache_freq[layer_idx]
         zero_thr = cf.max().to(torch.float32) + 1.0
         st_score = 1.0 - (cf.to(torch.float32) / zero_thr)
-        soft_score = torch.full_like(st_score, 0.5)
+
+        prev = self.prev_tokens_cache.get(layer_idx)
+        has_prev = prev is not None and tuple(prev.shape) == tuple(tokens.shape)
+        if has_prev:
+            assert prev is not None
+            if prev.device != tokens.device:
+                prev = prev.to(tokens.device)
+            raw = (tokens.float() - prev.float()).norm(dim=-1) / prev.float().norm(dim=-1).clamp_min(1e-6)
+        else:
+            raw = tokens.float().norm(dim=-1)
+        r_min = raw.min(dim=-1, keepdim=True).values
+        r_max = raw.max(dim=-1, keepdim=True).values
+        span = r_max - r_min
+        normed = (raw - r_min) / span.clamp_min(1e-8)
+        soft_score = torch.where(span >= 1e-8, normed, torch.full_like(normed, 0.5))
+
         score = st_score + float(cfg.soft_fresh_weight) * soft_score
         score = _apply_local_bonus_2d(
             score,
@@ -643,6 +694,18 @@ class ToCaBranchState:
         cf.add_(1)
         if k_fresh > 0:
             cf.scatter_(1, fresh_idx, 0)
+        if has_prev:
+            assert prev is not None
+            if k_fresh >= n_tok:
+                self.prev_tokens_cache[layer_idx] = tokens.detach().clone()
+            elif k_fresh > 0:
+                updated_prev = prev.clone()
+                gidx_prev = fresh_idx.unsqueeze(-1).expand(-1, -1, tokens.shape[-1])
+                fresh_tok = torch.gather(tokens.detach().to(dtype=updated_prev.dtype), dim=1, index=gidx_prev)
+                updated_prev.scatter_(dim=1, index=gidx_prev, src=fresh_tok)
+                self.prev_tokens_cache[layer_idx] = updated_prev
+        else:
+            self.prev_tokens_cache[layer_idx] = tokens.detach().clone()
         return fresh_idx, float(k_fresh / max(1, n_tok))
 
 
@@ -653,7 +716,14 @@ class ToCaStats:
     full_steps: int = 0
     toca_steps: int = 0
     fresh_ratios_realized: list[float] = field(default_factory=list)
+    ffn_flop_fracs: list[float] = field(default_factory=list)
     branches: dict[str, ToCaBranchState] = field(default_factory=dict)
+
+    def record_block_dims(self, seq_len: int, hidden_dim: int, ffn_mult: float = 4.0) -> None:
+        attn_flops = 4.0 * hidden_dim * hidden_dim + 2.0 * seq_len * hidden_dim
+        ffn_flops = 2.0 * ffn_mult * hidden_dim * hidden_dim
+        ffn_frac = ffn_flops / max(1.0, attn_flops + ffn_flops)
+        self.ffn_flop_fracs.append(float(ffn_frac))
 
     @property
     def mean_fresh_ratio(self) -> float:
@@ -664,8 +734,9 @@ class ToCaStats:
         tot = self.full_steps + self.toca_steps
         if tot <= 0:
             return 1.0
-        # On ToCa steps: self-attention (~45% of block FLOPs) is skipped, FFN (~55%) runs at realized fresh_ratio.
-        toca_frac = 0.55 * self.mean_fresh_ratio
+        # On ToCa steps: self-attention is skipped, FFN runs at realized fresh_ratio.
+        ffn_frac = float(sum(self.ffn_flop_fracs) / len(self.ffn_flop_fracs)) if self.ffn_flop_fracs else 0.55
+        toca_frac = ffn_frac * self.mean_fresh_ratio
         rel_cost = (self.full_steps + self.toca_steps * toca_frac) / float(tot)
         return float(1.0 / max(1e-6, rel_cost))
 
@@ -700,6 +771,7 @@ def install_qwen_toca(
     orig_model_fwd = transformer.forward
     saved_blocks = [(blk, blk.forward) for blk in transformer.transformer_blocks]
     stats = ToCaStats(model="qwen-2509", config=cfg_spec)
+    w_steps = cfg_spec.effective_warmup_steps()
     state_ctx: dict[str, Any] = {"n": 0, "branch": "b0", "step": 0, "grid_shapes": None}
 
     def pre_step_fwd(*args: Any, **kwargs: Any):
@@ -714,7 +786,13 @@ def install_qwen_toca(
         else:
             state_ctx["grid_shapes"] = None
         if call_n % n_br == 0:
-            is_full = (state_ctx["step"] >= cfg_spec.num_steps - 1) or (state_ctx["step"] % max(1, cfg_spec.fresh_threshold) == 0)
+            step_i = state_ctx["step"]
+            anchor_step = max(0, w_steps - 1)
+            is_full = (
+                (step_i < w_steps)
+                or (step_i >= cfg_spec.num_steps - 1)
+                or ((step_i - anchor_step) % max(1, cfg_spec.fresh_threshold) == 0)
+            )
             if is_full:
                 stats.full_steps += 1
             else:
@@ -733,15 +811,22 @@ def install_qwen_toca(
             modulate_index: torch.Tensor | None = None,
         ):
             step = int(state_ctx["step"])
+            if layer_idx == 0 and step == 0 and state_ctx["branch"] == "b0":
+                stats.record_block_dims(
+                    int(hidden_states.shape[1]) + int(encoder_hidden_states.shape[1]),
+                    int(hidden_states.shape[2]),
+                )
             bstate = stats.branches.setdefault(str(state_ctx["branch"]), ToCaBranchState())
             has_cache = (
                 layer_idx in bstate.img_attn_cache
                 and layer_idx in bstate.mlp_cache
                 and tuple(bstate.img_attn_cache[layer_idx].shape) == tuple(hidden_states.shape)
             )
+            anchor_step = max(0, w_steps - 1)
             is_full = (
-                step >= cfg_spec.num_steps - 1
-                or (step % max(1, cfg_spec.fresh_threshold) == 0)
+                (step < w_steps)
+                or (step >= cfg_spec.num_steps - 1)
+                or ((step - anchor_step) % max(1, cfg_spec.fresh_threshold) == 0)
                 or not has_cache
             )
 
@@ -762,6 +847,7 @@ def install_qwen_toca(
                 )
                 hidden_states = hidden_states + img_gate1 * img_attn_out
                 encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_out
+                bstate.update_prev_tokens(layer_idx, hidden_states)
 
                 img_mod2_in, img_gate2 = module._modulate(module.img_norm2(hidden_states), img_mod2, modulate_index)
                 img_mlp_out = module.img_mlp(img_mod2_in)
@@ -840,6 +926,7 @@ def install_flux2_toca(
     saved_dual = [(blk, blk.forward) for blk in transformer.transformer_blocks]
     saved_single = [(sblk, sblk.forward) for sblk in transformer.single_transformer_blocks]
     stats = ToCaStats(model="flux2-klein-4b", config=cfg_spec)
+    w_steps = cfg_spec.effective_warmup_steps()
     state_ctx: dict[str, Any] = {"step": -1, "num_txt": 0, "grid_shapes": None}
 
     def model_wrapper(
@@ -882,7 +969,12 @@ def install_flux2_toca(
         state_ctx["grid_shapes"] = grid_shapes
 
         step = int(state_ctx["step"])
-        is_full = (step >= cfg_spec.num_steps - 1) or (step % max(1, cfg_spec.fresh_threshold) == 0)
+        anchor_step = max(0, w_steps - 1)
+        is_full = (
+            (step < w_steps)
+            or (step >= cfg_spec.num_steps - 1)
+            or ((step - anchor_step) % max(1, cfg_spec.fresh_threshold) == 0)
+        )
         if is_full:
             stats.full_steps += 1
         else:
@@ -912,15 +1004,22 @@ def install_flux2_toca(
             joint_attention_kwargs: dict[str, Any] | None = None,
         ):
             step = int(state_ctx["step"])
+            if layer_idx == 0 and step == 0:
+                stats.record_block_dims(
+                    int(hidden_states.shape[1]) + int(encoder_hidden_states.shape[1]),
+                    int(hidden_states.shape[2]),
+                )
             bstate = stats.branches.setdefault("default", ToCaBranchState())
             has_cache = (
                 layer_idx in bstate.img_attn_cache
                 and layer_idx in bstate.mlp_cache
                 and tuple(bstate.img_attn_cache[layer_idx].shape) == tuple(hidden_states.shape)
             )
+            anchor_step = max(0, w_steps - 1)
             is_full = (
-                step >= cfg_spec.num_steps - 1
-                or (step % max(1, cfg_spec.fresh_threshold) == 0)
+                (step < w_steps)
+                or (step >= cfg_spec.num_steps - 1)
+                or ((step - anchor_step) % max(1, cfg_spec.fresh_threshold) == 0)
                 or not has_cache
             )
             (shift_msa, scale_msa, gate_msa), (shift_mlp, scale_mlp, gate_mlp) = Flux2Modulation.split(temb_mod_img, 2)
@@ -939,6 +1038,7 @@ def install_flux2_toca(
                     **akw,
                 )
                 hidden_states = hidden_states + gate_msa * attn_out
+                bstate.update_prev_tokens(layer_idx, hidden_states)
                 norm_hs2 = module.norm2(hidden_states) * (1.0 + scale_mlp) + shift_mlp
                 ff_out = module.ff(norm_hs2)
                 hidden_states = hidden_states + gate_mlp * ff_out
@@ -1006,9 +1106,11 @@ def install_flux2_toca(
                 and g_layer in bstate.single_proj_cache
                 and tuple(bstate.single_proj_cache[g_layer].shape) == tuple(hidden_states.shape)
             )
+            anchor_step = max(0, w_steps - 1)
             is_full = (
-                step >= cfg_spec.num_steps - 1
-                or (step % max(1, cfg_spec.fresh_threshold) == 0)
+                (step < w_steps)
+                or (step >= cfg_spec.num_steps - 1)
+                or ((step - anchor_step) % max(1, cfg_spec.fresh_threshold) == 0)
                 or not has_cache
             )
             mod_shift, mod_scale, mod_gate = Flux2Modulation.split(temb_mod, 1)[0]
@@ -1016,6 +1118,11 @@ def install_flux2_toca(
             attn = module.attn
 
             if is_full:
+                bstate.update_prev_tokens(g_layer, hidden_states[:, n_txt:])
+                if idx_s == 0 and step == 0:
+                    s_hd = int(hidden_states.shape[2])
+                    s_ffn_h = int(attn.mlp_hidden_dim) * int(attn.mlp_mult_factor)
+                    stats.record_block_dims(int(hidden_states.shape[1]), s_hd, ffn_mult=float(s_ffn_h) / max(1.0, float(s_hd)))
                 qkv_mlp = attn.to_qkv_mlp_proj(norm_hs)
                 qkv_dim = 3 * int(attn.inner_dim)
                 qkv, mlp_hidden = torch.split(
@@ -1124,6 +1231,7 @@ class RegionEConfig:
     cache_threshold: float = 0.03
     erosion_dilation: bool = True
     enable_avd: bool = True
+    max_consecutive_avd_skips: int = 2
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1135,6 +1243,7 @@ class RegionEConfig:
             "cache_threshold": float(self.cache_threshold),
             "erosion_dilation": bool(self.erosion_dilation),
             "enable_avd": bool(self.enable_avd),
+            "max_consecutive_avd_skips": int(self.max_consecutive_avd_skips),
         }
 
 
@@ -1498,6 +1607,7 @@ def run_qwen_naive_regione(
     unedited_latents: torch.Tensor | None = None
     vel_cache: torch.Tensor | None = None
     avd_accum = 1.0
+    consec_avd_skips = 0
     prev_t: float | None = None
     sched_sigmas = pipe.scheduler.sigmas
 
@@ -1549,6 +1659,7 @@ def run_qwen_naive_regione(
                 and step_i > int(cfg_spec.warmup_step)
                 and prev_t is not None
                 and step_i - 1 < len(REGIONE_QWEN_GAMMA_FP16)
+                and consec_avd_skips < int(cfg_spec.max_consecutive_avd_skips)
             ):
                 ratio = REGIONE_QWEN_GAMMA_FP16[step_i - 1] * (1.0 + (cur_t - prev_t) / 1000.0)
                 if ratio < 1.0:
@@ -1573,7 +1684,9 @@ def run_qwen_naive_regione(
                 noise_pred = c_vel * avd_ratio
                 vel_cache = noise_pred.detach()
                 avd_hits_n += 1
+                consec_avd_skips += 1
             else:
+                consec_avd_skips = 0
                 latent_model_input = latents if is_local else torch.cat([latents, image_latents], dim=1)
                 ts_arg = t.expand(latents.shape[0]).to(latents.dtype)
                 shared_state["branch"] = "cond"

@@ -8,6 +8,7 @@ import glob
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -73,9 +74,43 @@ def find_qwen_model(override: str | Path | None = None) -> Path | None:
     return _first_existing_dir(candidates, marker_files=("model_index.json", "config.json"))
 
 
+def validate_safetensors_header(path: Path) -> tuple[bool, str]:
+    """Validate minimal safetensors binary header so LFS pointers, HTML errors, and truncated files fail fast."""
+    if not path.is_file():
+        return (False, f"missing file: {path}")
+    file_size = path.stat().st_size
+    if file_size < 16:
+        return (False, f"file too small ({file_size} bytes)")
+    with path.open("rb") as fh:
+        raw = fh.read(8)
+        if len(raw) < 8:
+            return (False, f"short safetensors header prefix ({len(raw)} bytes)")
+        header_len = struct.unpack("<Q", raw)[0]
+        if header_len == 0 or header_len >= 100 * 1024 * 1024 or (8 + header_len) > file_size:
+            return (
+                False,
+                f"invalid safetensors header_len={header_len} for file_size={file_size} "
+                "(likely Git LFS pointer, HTML error, or truncated download)",
+            )
+        read_len = header_len if header_len <= 16 * 1024 * 1024 else 4096
+        raw_hdr = fh.read(read_len)
+    if not raw_hdr.startswith(b"{"):
+        return (False, "invalid safetensors header (does not start with '{')")
+    if header_len <= 16 * 1024 * 1024:
+        try:
+            hdr_obj = json.loads(raw_hdr.decode("utf-8"))
+        except Exception as exc:
+            return (False, f"invalid safetensors JSON header: {exc}")
+        if not isinstance(hdr_obj, dict):
+            return (False, "invalid safetensors JSON header (expected object)")
+    return (True, "ok")
+
+
 def find_qwen_lightning_lora(
     override: str | Path | None = None,
     qwen_model_path: str | Path | None = None,
+    *,
+    validate: bool = False,
 ) -> Path | None:
     """Locate offline Qwen-Image-Edit-2509-Lightning 8-step LoRA safetensors."""
     eff_qwen_dir = Path(qwen_model_path).expanduser() if qwen_model_path else find_qwen_model()
@@ -86,7 +121,12 @@ def find_qwen_lightning_lora(
         (eff_qwen_dir / DEFAULT_QWEN_LIGHTNING_LORA_NAME) if eff_qwen_dir is not None else None,
         f"/mnt/sda1/models/Qwen-Image-Edit-2509/{DEFAULT_QWEN_LIGHTNING_LORA_NAME}",
     ]
-    return _first_existing_file(candidates)
+    found = _first_existing_file(candidates)
+    if found is not None and validate:
+        ok, reason = validate_safetensors_header(found)
+        if not ok:
+            raise ValueError(f"Corrupted Qwen Lightning LoRA safetensors at {found}: {reason}")
+    return found
 
 
 def find_flux2_model(override: str | Path | None = None) -> Path | None:
@@ -292,12 +332,17 @@ def discover_environment(
     magicbrush = find_magicbrush_dataset(magicbrush_override)
     imgedit = find_imgedit_dataset(imgedit_override)
     out_root = default_results_root(out_override)
+    ql_check: dict[str, Any] | None = None
+    if ql is not None:
+        ql_ok, ql_msg = validate_safetensors_header(ql)
+        ql_check = {"path": str(ql), "valid": bool(ql_ok), "reason": str(ql_msg)}
     return {
         "repo_root": str(REPO_ROOT),
         "assets_root": str(ASSETS_ROOT),
         "results_root": str(out_root),
         "qwen_model": str(qwen) if qwen is not None else None,
         "qwen_lightning_lora": str(ql) if ql else None,
+        "check_safetensors": {"qwen_lightning_lora": ql_check},
         "flux2_model": str(flux2) if flux2 is not None else None,
         "omnigen2_model": str(omnigen2) if omnigen2 is not None else None,
         "clip_model": str(clip) if clip is not None else None,
@@ -369,7 +414,13 @@ def verify_assets(assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
     return {"verified_files": checked, "bundles": details}
 
 
-def verify_v2_assets(assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
+def verify_v2_assets(
+    assets_root: Path = ASSETS_ROOT,
+    *,
+    qwen_lightning_lora_override: str | Path | None = None,
+    qwen_model_override: str | Path | None = None,
+    validate_qwen_lightning: bool = True,
+) -> dict[str, Any]:
     """Verify all 5 v1+v2 asset bundles (dev6, waterfall, holdout12, cal12, final36) & zero overlap."""
     base = verify_assets(assets_root)
     checked = int(base["verified_files"])
@@ -419,7 +470,23 @@ def verify_v2_assets(assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
                 if osh and osh in seen_orig_shas:
                     raise ValueError(f"Waterfall swap hash {osh} overlaps {seen_orig_shas[osh]}")
 
-    return {"verified_files": checked, "bundles": details, "disjoint_keys": len(seen_keys), "disjoint_hashes": len(seen_orig_shas)}
+    check_safetensors: dict[str, Any] = {"qwen_lightning_lora": None}
+    if validate_qwen_lightning:
+        eff_qwen = find_qwen_model(qwen_model_override)
+        lora_path = find_qwen_lightning_lora(qwen_lightning_lora_override, qwen_model_path=eff_qwen)
+        if lora_path is not None:
+            ok, reason = validate_safetensors_header(lora_path)
+            if not ok:
+                raise ValueError(f"Corrupted Qwen Lightning LoRA safetensors at {lora_path}: {reason}")
+            check_safetensors["qwen_lightning_lora"] = {"path": str(lora_path), "valid": True, "reason": reason}
+
+    return {
+        "verified_files": checked,
+        "bundles": details,
+        "disjoint_keys": len(seen_keys),
+        "disjoint_hashes": len(seen_orig_shas),
+        "check_safetensors": check_safetensors,
+    }
 
 
 def nvidia_smi_query(gpu_idx: int) -> dict[str, Any]:

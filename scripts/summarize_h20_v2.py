@@ -194,6 +194,7 @@ def _aggregate_matrix_arm(
             "mac_speedup": None,
             "e2e_speedup": None,
             "e2e_speedup_ci": {"mean": None, "ci_low": None, "ci_high": None},
+            "e2e_speedup_ratio_of_sums": None,
             "fallback_pct": None,
         }
         if extra_fields:
@@ -248,11 +249,30 @@ def _aggregate_matrix_arm(
         if have_psnr_signal and psnr_values
         else {"mse_psnr": None, "finite_psnr": None, "exact_match_rate": None}
     )
+    def _row_nat_key(r: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            r.get("shard"),
+            r.get("model"),
+            r.get("case_id"),
+            r.get("eval_id") or r.get("prompt_key") or r.get("round_idx"),
+            _coerce_round(r.get("resolution")),
+            _coerce_round(r.get("k_refs")),
+        )
+
+    nat_tot_by_key: dict[tuple[Any, ...], float] = {}
+    for r in rows:
+        if _normalise_arm(r.get("arm")) == "Native":
+            nt = _numeric(r, "total_request_s")
+            if nt is not None and nt > 0.0:
+                nat_tot_by_key[_row_nat_key(r)] = nt
+
     lp_by_case: dict[str, list[float]] = {}
     e2e_by_case: dict[str, list[float]] = {}
     dct: list[float] = []
     dci: list[float] = []
     macs: list[float] = []
+    sum_nat_tot = 0.0
+    sum_arm_tot = 0.0
     fb = 0.0
     for idx, row in enumerate(items):
         cid = str(row.get("case_id", row.get("eval_id", idx)))
@@ -262,6 +282,12 @@ def _aggregate_matrix_arm(
         spd = _numeric(row, "e2e_speedup", "amortized_speedup", "speedup")
         if spd is not None:
             e2e_by_case.setdefault(cid, []).append(spd)
+        arm_tot = _numeric(row, "total_request_s")
+        if arm_tot is not None and arm_tot > 0.0:
+            nat_tot_val = nat_tot_by_key.get(_row_nat_key(row))
+            if nat_tot_val is not None:
+                sum_nat_tot += nat_tot_val
+                sum_arm_tot += arm_tot
         value = _numeric(row, "delta_clip_t", "mean_delta_clip_t")
         if value is not None:
             dct.append(value)
@@ -277,6 +303,7 @@ def _aggregate_matrix_arm(
             fb += float(row.get("fallback_rate") or 0.0)
     lp_ci = cluster_bootstrap_ci(lp_by_case)
     e2e_ci = cluster_bootstrap_ci(e2e_by_case)
+    e2e_ratio_of_sums = (sum_nat_tot / sum_arm_tot) if sum_arm_tot > 0.0 else None
     pass_count = sum(1 for values in lp_by_case.values() for value in values if value <= 0.05)
     n_lp = sum(len(values) for values in lp_by_case.values())
     out_row = {
@@ -296,6 +323,7 @@ def _aggregate_matrix_arm(
         "mac_speedup": (sum(macs) / len(macs)) if macs else None,
         "e2e_speedup": e2e_ci.get("mean"),
         "e2e_speedup_ci": e2e_ci,
+        "e2e_speedup_ratio_of_sums": e2e_ratio_of_sums,
         "fallback_pct": (100.0 * fb / len(items)) if items else None,
     }
     if extra_fields:
@@ -699,6 +727,13 @@ def _write_main_matrix(
     for table in tables:
         ex_cols = tuple((a, b) for a, b in table.get("extra_cols", []))
         md_lines.extend(_render_matrix_md(table["title"], table["rows"], extra_cols=ex_cols))
+        if table["title"].startswith(("Table 1.", "Table 5.")):
+            md_lines.extend(
+                [
+                    "*Note: `E2E Spd` reports mean ratio across cases; aggregate ratio-of-sums `sum(nat_tot)/sum(arm_tot)` is tracked as `e2e_speedup_ratio_of_sums` in `MAIN_TABLE_MATRIX.json` and `h20_v2_summary.json`.*",
+                    "",
+                ]
+            )
         tex_lines.extend(_render_matrix_tex(table["title"], table["rows"], extra_cols=ex_cols))
     matrix = {
         "run_dir": str(run_dir),
@@ -1802,6 +1837,109 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         ]
         p0_lines.extend(sec_p5)
         md.extend(sec_p5)
+
+        aging_models = [
+            (sid_m, lbl_m, shards.get(sid_m))
+            for sid_m, lbl_m in (
+                ("H8O_p0_mech_oracle", "OmniGen2"),
+                ("H8Q_p0_mech_oracle", "Qwen-2509"),
+                ("H9QL_mech_oracle", "Qwen-Image-Edit-2509-Lightning-8Step"),
+            )
+            if shards.get(sid_m)
+            and shards[sid_m].get("status") == "ok"
+            and isinstance(shards[sid_m].get("aging_summary"), dict)
+            and any(
+                shards[sid_m]["aging_summary"].get(k)
+                for k in ("by_age", "post_refresh_by_age", "handoff_by_arm")
+            )
+        ]
+
+        if aging_models:
+            def _fmt_opt(val: Any, fmt: str = ".5f", suffix: str = "") -> str:
+                if val is None:
+                    return "—"
+                return f"{float(val):{fmt}}{suffix}"
+
+            sec_p6 = [
+                "## P0-6. Cache-Aging Curve (dT(age) vs dC(step)) & Post-Refresh Reset",
+                "",
+            ]
+            by_age_rows_md: list[str] = []
+            post_ref_rows_md: list[str] = []
+            for sid_m, lbl_m, hm in aging_models:
+                asum = hm["aging_summary"]
+                cs = asum.get("crossover_stats") or {}
+                sec_p6.append(
+                    f"- **{lbl_m} (`{sid_m}`)**: `n_ref_cases={cs.get('n_ref_cases')}`, "
+                    f"`pct_within_wins_at_age1={cs.get('pct_within_wins_at_age1')}%`, "
+                    f"`pct_cross_already_wins_at_age1={cs.get('pct_cross_already_wins_at_age1')}%`, "
+                    f"`pct_eventually_crosses_to_cross={cs.get('pct_eventually_crosses_to_cross')}%`, "
+                    f"`pct_never_crosses={cs.get('pct_never_crosses')}%`, "
+                    f"`median_crossover_age_pos_only={cs.get('median_crossover_age')}`"
+                )
+                for br in asum.get("by_age") or []:
+                    by_age_rows_md.append(
+                        f"| {lbl_m} | {br.get('age')} | {br.get('n')} | "
+                        f"{_fmt_opt(br.get('mean_delta_t_k'), '.5f')} | "
+                        f"{_fmt_opt(br.get('mean_delta_c_k'), '.5f')} | "
+                        f"{_fmt_opt(br.get('pct_cross_beats_within_k'), '.1f', '%')} | "
+                        f"{_fmt_opt(br.get('mean_ratio_dt_over_dc'), '.3f')} |"
+                    )
+                for pr in asum.get("post_refresh_by_age") or []:
+                    post_ref_rows_md.append(
+                        f"| {lbl_m} | {pr.get('post_refresh_age')} | {pr.get('n')} | "
+                        f"{_fmt_opt(pr.get('mean_delta_t_post_refresh_k'), '.5f')} | "
+                        f"{_fmt_opt(pr.get('mean_delta_c_k'), '.5f')} | "
+                        f"{_fmt_opt(pr.get('pct_within_wins_after_refresh'), '.1f', '%')} |"
+                    )
+            sec_p6.append("")
+            if by_age_rows_md:
+                sec_p6.extend(
+                    [
+                        "| Model | Age | N | dT(age) K | dC(step) K | Cross Beats Within% | dT/dC |",
+                        "|---|---:|---:|---:|---:|---:|---:|",
+                        *by_age_rows_md,
+                        "",
+                    ]
+                )
+            if post_ref_rows_md:
+                sec_p6.extend(
+                    [
+                        "| Model | Post-Refresh Age | N | dT_post K | dC(step) K | Within Wins After Refresh% |",
+                        "|---|---:|---:|---:|---:|---:|",
+                        *post_ref_rows_md,
+                        "",
+                    ]
+                )
+            p0_lines.extend(sec_p6)
+            md.extend(sec_p6)
+
+            handoff_rows_md: list[str] = []
+            for _, lbl_m, hm in aging_models:
+                asum = hm["aging_summary"]
+                for hr in asum.get("handoff_by_arm") or []:
+                    handoff_rows_md.append(
+                        f"| {lbl_m} | {hr.get('arm')} | {hr.get('n')} | "
+                        f"{_fmt_opt(hr.get('mean_lpips'), '.4f')} | "
+                        f"{hr.get('pass_str_05', '—')} | "
+                        f"{_fmt_opt(hr.get('mean_mac_speedup'), '.3f', 'x')} | "
+                        f"{_fmt_opt(hr.get('mean_e2e_speedup'), '.3f', 'x')} | "
+                        f"{_fmt_opt(hr.get('mean_cross_calls_needed'), '.1f')} | "
+                        f"{_fmt_opt(hr.get('mean_cross_ram_saving_pct'), '.1f', '%')} |"
+                    )
+            if handoff_rows_md:
+                sec_p7 = [
+                    "## P0-7. Within→Cross Age-Handoff Verification (Matched-MAC + Post-Hoc Oracle & +1-Refresh Control)",
+                    "",
+                    "> Note: `Handoff-h*` are fixed matched-MAC handoff policies; `Handoff-KVPred-Oracle` uses future probe KV trajectories (post-hoc diagnostic); `Within-MidRefresh` adds +1 extra refresh step (not matched-MAC).",
+                    "",
+                    "| Model | Arm | N | Mean LPIPS | <=0.05 | MAC Spd | E2E Spd | Cross Calls | Cross-RAM Saved% |",
+                    "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+                    *handoff_rows_md,
+                    "",
+                ]
+                p0_lines.extend(sec_p7)
+                md.extend(sec_p7)
 
         p0_report_path = run_dir / "P0_GATE_REPORT.md"
         p0_report_path.write_text("\n".join(p0_lines).rstrip() + "\n", encoding="utf-8")

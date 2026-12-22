@@ -1663,7 +1663,13 @@ def _run_flux2_ablation(
         residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]),
     )
     toca_b = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=4, num_layers=int(toca_b["num_layers"]), fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=int(toca_b["fresh_threshold"]))
+    toca_safe = ToCaConfig(
+        num_steps=4,
+        num_layers=int(toca_b["num_layers"]),
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
     reg_pth = float(cal["regione"]["partition_threshold"])
 
     warmup_flux2_pipeline(pipe, val_cases[0], resolution=512)
@@ -1904,7 +1910,13 @@ def _run_flux2_ablation(
 
                 toca_safe_added = False
                 for ft, fr in toca_pts:
-                    tc_c = ToCaConfig(num_steps=4, num_layers=int(toca_safe.num_layers), fresh_ratio=float(fr), fresh_threshold=int(ft))
+                    tc_c = ToCaConfig(
+                        num_steps=4,
+                        num_layers=int(toca_safe.num_layers),
+                        fresh_ratio=float(fr),
+                        fresh_threshold=int(ft),
+                        warmup_steps=toca_safe.warmup_steps,
+                    )
                     rr = run_flux2_toca(pipe, images=imgs, image_hashes=hashes, prompt=pr, height=h, width=w, seed=ev_seed, cfg_spec=tc_c)
                     pr_r = _make_row(
                         model_lbl=m_lbl, case=c, eval_id=eval_id, seed=ev_seed, arm=f"ToCa(ft={ft},fr={fr:.2f})",
@@ -2019,7 +2031,13 @@ def _run_qwen_ablation(
         residual_diff_threshold=float(cal["cache_dit"]["safe_thresh"]),
     )
     toca_b = cal["toca"]["base"]
-    toca_safe = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]), fresh_threshold=int(toca_b["fresh_threshold"]))
+    toca_safe = ToCaConfig(
+        num_steps=28,
+        num_layers=rt.n_layers,
+        fresh_ratio=float(cal["toca"]["safe_fresh_ratio"]),
+        fresh_threshold=int(cal["toca"].get("safe_fresh_threshold", toca_b["fresh_threshold"])),
+        warmup_steps=cal["toca"].get("warmup_steps", toca_b.get("warmup_steps")),
+    )
     rs_d = cal["regione"]["safe_cfg"]
     reg_safe = RegionEConfig(
         num_inference_steps=28,
@@ -2030,6 +2048,7 @@ def _run_qwen_ablation(
         cache_threshold=float(rs_d["cache_threshold"]),
         erosion_dilation=bool(rs_d["erosion_dilation"]),
         enable_avd=bool(rs_d["enable_avd"]),
+        max_consecutive_avd_skips=int(rs_d.get("max_consecutive_avd_skips", 2)),
     )
 
     warmup_qwen_runtime(rt, val_cases[0])
@@ -2306,7 +2325,13 @@ def _run_qwen_ablation(
 
                 toca_safe_added = False
                 for ft, fr in toca_pts:
-                    tc_c = ToCaConfig(num_steps=28, num_layers=rt.n_layers, fresh_ratio=float(fr), fresh_threshold=int(ft))
+                    tc_c = ToCaConfig(
+                        num_steps=28,
+                        num_layers=rt.n_layers,
+                        fresh_ratio=float(fr),
+                        fresh_threshold=int(ft),
+                        warmup_steps=toca_safe.warmup_steps,
+                    )
                     im_x, st_x = run_qwen_toca(rt, images=imgs, image_hashes=hashes, prompt=pr, seed=ev_seed, cfg_spec=tc_c)
                     assert im_x is not None
                     pr_r = _make_row(
@@ -2330,6 +2355,7 @@ def _run_qwen_ablation(
                         num_inference_steps=28, warmup_step=reg_safe.warmup_step, post_step=reg_safe.post_step,
                         refresh_steps=reg_safe.refresh_steps, partition_threshold=float(pth),
                         cache_threshold=reg_safe.cache_threshold, erosion_dilation=reg_safe.erosion_dilation, enable_avd=reg_safe.enable_avd,
+                        max_consecutive_avd_skips=reg_safe.max_consecutive_avd_skips,
                     )
                     im_x, st_x = run_qwen_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=pr, seed=ev_seed, cfg_spec=rc)
                     assert im_x is not None
@@ -2709,7 +2735,13 @@ def _run_omnigen2_ablation(
 
                 toca_safe_added = False
                 for ft, fr in toca_pts:
-                    tc_c = ToCaConfig(num_steps=n_steps, num_layers=rt.n_layers, fresh_ratio=float(fr), fresh_threshold=int(ft))
+                    tc_c = ToCaConfig(
+                        num_steps=n_steps,
+                        num_layers=rt.n_layers,
+                        fresh_ratio=float(fr),
+                        fresh_threshold=int(ft),
+                        warmup_steps=toca_safe.warmup_steps,
+                    )
                     im_x, st_x = run_omnigen2_toca(rt, images=imgs, image_hashes=hashes, prompt=pr, seed=ev_seed, cfg_spec=tc_c, num_inference_steps=n_steps)
                     assert im_x is not None
                     pr_r = _make_row(
@@ -2733,6 +2765,7 @@ def _run_omnigen2_ablation(
                         num_inference_steps=n_steps, warmup_step=reg_safe.warmup_step, post_step=reg_safe.post_step,
                         refresh_steps=reg_safe.refresh_steps, partition_threshold=float(pth),
                         cache_threshold=reg_safe.cache_threshold, erosion_dilation=reg_safe.erosion_dilation, enable_avd=reg_safe.enable_avd,
+                        max_consecutive_avd_skips=reg_safe.max_consecutive_avd_skips,
                     )
                     im_x, st_x = run_omnigen2_naive_regione(rt, images=imgs, image_hashes=hashes, prompt=pr, seed=ev_seed, cfg_spec=rc)
                     pr_r = _make_row(

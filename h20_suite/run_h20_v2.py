@@ -317,7 +317,12 @@ def main(argv: list[str] | None = None) -> int:
         imgedit_override=args.imgedit_dir,
         out_override=args.out_dir,
     )
-    asset_info = verify_v2_assets()
+    need_ql = any(s in ALL_V2_6_SHARDS for s in args.shards) and not bool(getattr(args, "skip_qwen_lightning", False))
+    asset_info = verify_v2_assets(
+        qwen_lightning_lora_override=args.qwen_lightning_lora,
+        qwen_model_override=args.qwen_model,
+        validate_qwen_lightning=need_ql,
+    )
 
     gpu_req = args.gpu if args.gpu is not None else args.gpus
     gpu_inv = list_gpus()

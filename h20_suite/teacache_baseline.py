@@ -166,8 +166,14 @@ def install_qwen_teacache(
         img_mod1, _ = block0.img_mod(temb).chunk(2, dim=-1)
         modulated_inp, _ = block0._modulate(block0.img_norm1(hs), img_mod1, modulate_index)
 
+        mod_cmp = modulated_inp
+        if img_shapes and len(img_shapes[0]) > 1:
+            n_noisy = int(np.prod(img_shapes[0][0]))
+            if 0 < n_noisy < modulated_inp.shape[1]:
+                mod_cmp = modulated_inp[:, :n_noisy]
+
         should_compute = _should_compute_teacache(
-            state, modulated_inp, rescale_fn=rescale_fn, rel_l1_thresh=rel_l1_thresh, total_steps=num_steps
+            state, mod_cmp, rescale_fn=rescale_fn, rel_l1_thresh=rel_l1_thresh, total_steps=num_steps
         )
         if not should_compute and state.prev_residual is not None and tuple(state.prev_residual.shape) == tuple(hs.shape):
             hs = hs + state.prev_residual
@@ -194,7 +200,7 @@ def install_qwen_teacache(
                     hs = hs + controlnet_block_samples[idx_b // interval]
             state.prev_residual = (hs - ori_hs).detach()
 
-        state.prev_modulated_input = modulated_inp.detach()
+        state.prev_modulated_input = mod_cmp.detach()
         state.cnt += 1
 
         temb_out = temb.chunk(2, dim=0)[0] if zero_cond_t else temb
@@ -264,8 +270,15 @@ def install_flux2_teacache(
         enc = transformer.context_embedder(encoder_hidden_states)
         modulated_inp = _extract_flux2_modulated_input(transformer, hs, double_mod_img)
 
+        mod_cmp = modulated_inp
+        if img_ids is not None:
+            i_ids_cmp = img_ids[0] if img_ids.ndim == 3 else img_ids
+            noisy_mask = i_ids_cmp[:, 0] == 0
+            if 0 < int(noisy_mask.sum().item()) < modulated_inp.shape[1]:
+                mod_cmp = modulated_inp[:, noisy_mask]
+
         should_compute = _should_compute_teacache(
-            state, modulated_inp, rescale_fn=rescale_fn, rel_l1_thresh=rel_l1_thresh, total_steps=num_steps
+            state, mod_cmp, rescale_fn=rescale_fn, rel_l1_thresh=rel_l1_thresh, total_steps=num_steps
         )
         if not should_compute and state.prev_residual is not None and tuple(state.prev_residual.shape) == tuple(hs.shape):
             hs = hs + state.prev_residual
@@ -300,7 +313,7 @@ def install_flux2_teacache(
             hs = joint[:, num_txt_tokens:, ...]
             state.prev_residual = (hs - ori_hs).detach()
 
-        state.prev_modulated_input = modulated_inp.detach()
+        state.prev_modulated_input = mod_cmp.detach()
         state.cnt += 1
 
         hs = transformer.norm_out(hs, temb)
