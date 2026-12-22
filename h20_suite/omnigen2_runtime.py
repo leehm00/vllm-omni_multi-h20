@@ -394,19 +394,31 @@ def mutate_omnigen2_schedule_from_decision(
     actions = [[list(r) for r in sr] for sr in base_schedule.actions]
     origins = [[list(r) for r in sr] for sr in base_schedule.origins]
 
+    h_age = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
+    has_cross = False
     late25_s = OMNIGEN2_LATE25_START_STEP if steps == OMNIGEN2_NUM_STEPS else max(1, (3 * steps) // 4)
     start_step = max(
         int(cfg.probe_step) + 1,
         late25_s if decision.fallback_mode == "late25" else int(cfg.reuse_start_cross),
     )
     anchor_step = min(int(cfg.within_anchor_step), start_step - 1) if start_step > 0 else 0
+    handoff_anc = max(0, start_step - 1)
+    can_handoff_within = (h_age > 0) and (handoff_anc > int(cfg.probe_step))
     for s in range(start_step, steps):
+        if cfg.mode == "within":
+            act, orig = "within", anchor_step
+        elif can_handoff_within and (s - handoff_anc) <= h_age:
+            act, orig = "within", handoff_anc
+        else:
+            act, orig = "cross", s
+            has_cross = True
         for b in range(branches):
             for rk in decision.reuse_refs:
                 if 0 <= int(rk) < n_refs:
-                    actions[s][b][int(rk)] = "within" if cfg.mode == "within" else "cross"
-                    origins[s][b][int(rk)] = anchor_step if cfg.mode == "within" else s
+                    actions[s][b][int(rk)] = act
+                    origins[s][b][int(rk)] = orig
 
+    bank_source = "same_asset" if (cfg.mode == "cross" and (has_cross or h_age == 0)) else "none"
     return ArmSchedule(
         name=f"{base_schedule.name}+{cfg.mode}_{decision.fallback_mode}",
         steps=steps,
@@ -414,7 +426,7 @@ def mutate_omnigen2_schedule_from_decision(
         n_refs=n_refs,
         actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
         origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
-        bank_source="none" if cfg.mode == "within" else "same_asset",
+        bank_source=bank_source,
         recompute_layers=base_schedule.recompute_layers,
         retire_steps_by_ref=base_schedule.retire_steps_by_ref,
     )
@@ -1952,8 +1964,8 @@ class PerRefOmniGen2SCARuntime:
                         capture_bank.finalize_stream(capture_stream)
                 th_nat = max(1, ctx.theoretical_native)
                 th_meth = max(1, ctx.theoretical_method)
-                h2d_bytes = ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else ctx.h2d_bytes
-                h2d_wait_s = ctx.h2d_sync_wait_s + (ctx.ring_buf.wait_event_s if ctx.ring_buf is not None else 0.0)
+                h2d_bytes = (ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else 0) + ctx.h2d_bytes
+                h2d_wait_s = ctx.h2d_sync_wait_s
                 ring_stats = ctx.ring_buf.profile_stats() if ctx.ring_buf is not None else None
             finally:
                 ctx.within_bank.clear()

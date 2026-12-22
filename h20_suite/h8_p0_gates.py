@@ -42,6 +42,7 @@ from .metrics import (
     OfflineLpipsMetric,
     compute_full_quality_metrics,
     compute_image_metrics,
+    paired_bootstrap_ci,
     rgb_sha256,
 )
 from .omnigen2_runtime import (
@@ -54,6 +55,7 @@ from .omnigen2_runtime import (
     build_aging_handoff_omnigen2_schedule,
     build_omnigen2_schedule,
     load_omnigen2_pipeline,
+    mutate_omnigen2_schedule_from_decision,
 )
 from .online_selector import OnlineDecision, OnlineSelectorConfig
 from .public_datasets import PublicMultiTurnCase, load_imgedit_sessions, load_magicbrush_sessions
@@ -80,6 +82,30 @@ from .v2_helpers import (
     warmup_omnigen2_runtime,
     warmup_qwen_runtime,
 )
+
+
+def _extract_h2d_metrics(st: dict[str, Any]) -> tuple[float, float]:
+    h2d_mib = round(float(st.get("h2d_bytes", 0)) / (1024.0**2), 2)
+    wait_s = float((st.get("timings") or {}).get("h2d_sync_wait_s", 0.0))
+    return h2d_mib, round(wait_s * 1000.0, 2)
+
+
+def _select_stratified_cal_cases(cal_all: list[dict[str, Any]], *, mode: str, n_formal: int = 4) -> list[dict[str, Any]]:
+    if mode == "smoke":
+        return cal_all[:2]
+    k2 = [c for c in cal_all if len(c.get("images") or []) == 2]
+    k3 = [c for c in cal_all if len(c.get("images") or []) >= 3]
+    picked: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for bucket in (k2[:2], k3[:2], cal_all):
+        for c in bucket:
+            cid = str(c.get("id"))
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                picked.append(c)
+            if len(picked) >= n_formal:
+                return picked
+    return picked
 
 
 def _entry_to_f32_kv(entry: Any) -> tuple[torch.Tensor, torch.Tensor]:
@@ -286,89 +312,95 @@ def _compute_aging_crossover_curve(
     std_start_step: int,
     n_steps: int,
     mid_refresh_step: int,
+    eval_branches: tuple[int, ...] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, int | None]]:
     """Compute per-step cache-aging curve dT(age) vs cross-round drift dC(step) and crossover age."""
     rows: list[dict[str, Any]] = []
     per_ref_crossover: dict[int, int | None] = {}
+    branch_list = tuple(int(b) for b in eval_branches) if eval_branches else (0,)
+    primary_b = branch_list[0]
     for k in range(n_refs):
-        ref_rows: list[dict[str, Any]] = []
-        for s in range(std_start_step, n_steps):
-            age = s - within_anchor_step
-            c = s * branches
-            c_anc = within_anchor_step * branches
-            c_prev = max(0, s - 1) * branches
-            c_mid = mid_refresh_step * branches
+        primary_ref_rows: list[dict[str, Any]] = []
+        for b in branch_list:
+            for s in range(std_start_step, n_steps):
+                age = s - within_anchor_step
+                c = s * branches + b
+                c_anc = within_anchor_step * branches + b
+                c_prev = max(0, s - 1) * branches + b
+                c_mid = mid_refresh_step * branches + b
 
-            dt_age_k_vals: list[float] = []
-            dt_age_v_vals: list[float] = []
-            dc_step_k_vals: list[float] = []
-            dc_step_v_vals: list[float] = []
-            dt_adj1_k_vals: list[float] = []
-            dt_pr_k_vals: list[float] = []
+                dt_age_k_vals: list[float] = []
+                dt_age_v_vals: list[float] = []
+                dc_step_k_vals: list[float] = []
+                dc_step_v_vals: list[float] = []
+                dt_adj1_k_vals: list[float] = []
+                dt_pr_k_vals: list[float] = []
 
-            for li in probe_layers:
-                e1 = probe_r1.entries.get((c, li, k))
-                if e1 is None:
+                for li in probe_layers:
+                    e1 = probe_r1.entries.get((c, li, k))
+                    if e1 is None:
+                        continue
+                    k1, v1 = _entry_to_f32_kv(e1)
+                    e_anc = probe_r1.entries.get((c_anc, li, k))
+                    if e_anc is not None:
+                        ka, va = _entry_to_f32_kv(e_anc)
+                        dt_age_k_vals.append(_rel_l2(k1, ka))
+                        dt_age_v_vals.append(_rel_l2(v1, va))
+                    e0 = probe_r0.entries.get((c, li, k))
+                    if e0 is not None:
+                        k0, v0 = _entry_to_f32_kv(e0)
+                        dc_step_k_vals.append(_rel_l2(k1, k0))
+                        dc_step_v_vals.append(_rel_l2(v1, v0))
+                    e_prev = probe_r1.entries.get((c_prev, li, k))
+                    if e_prev is not None and s > 0:
+                        kp, _ = _entry_to_f32_kv(e_prev)
+                        dt_adj1_k_vals.append(_rel_l2(k1, kp))
+                    if s > mid_refresh_step:
+                        e_mid = probe_r1.entries.get((c_mid, li, k))
+                        if e_mid is not None:
+                            km, _ = _entry_to_f32_kv(e_mid)
+                            dt_pr_k_vals.append(_rel_l2(k1, km))
+
+                if not dt_age_k_vals or not dc_step_k_vals:
                     continue
-                k1, v1 = _entry_to_f32_kv(e1)
-                e_anc = probe_r1.entries.get((c_anc, li, k))
-                if e_anc is not None:
-                    ka, va = _entry_to_f32_kv(e_anc)
-                    dt_age_k_vals.append(_rel_l2(k1, ka))
-                    dt_age_v_vals.append(_rel_l2(v1, va))
-                e0 = probe_r0.entries.get((c, li, k))
-                if e0 is not None:
-                    k0, v0 = _entry_to_f32_kv(e0)
-                    dc_step_k_vals.append(_rel_l2(k1, k0))
-                    dc_step_v_vals.append(_rel_l2(v1, v0))
-                e_prev = probe_r1.entries.get((c_prev, li, k))
-                if e_prev is not None and s > 0:
-                    kp, _ = _entry_to_f32_kv(e_prev)
-                    dt_adj1_k_vals.append(_rel_l2(k1, kp))
-                if s > mid_refresh_step:
-                    e_mid = probe_r1.entries.get((c_mid, li, k))
-                    if e_mid is not None:
-                        km, _ = _entry_to_f32_kv(e_mid)
-                        dt_pr_k_vals.append(_rel_l2(k1, km))
 
-            if not dt_age_k_vals or not dc_step_k_vals:
-                continue
+                dtk = float(statistics.mean(dt_age_k_vals))
+                dtv = float(statistics.mean(dt_age_v_vals))
+                dck = float(statistics.mean(dc_step_k_vals))
+                dcv = float(statistics.mean(dc_step_v_vals))
+                dt1k = float(statistics.mean(dt_adj1_k_vals)) if dt_adj1_k_vals else None
+                cross_beats_within_k = bool(dck < dtk)
 
-            dtk = float(statistics.mean(dt_age_k_vals))
-            dtv = float(statistics.mean(dt_age_v_vals))
-            dck = float(statistics.mean(dc_step_k_vals))
-            dcv = float(statistics.mean(dc_step_v_vals))
-            dt1k = float(statistics.mean(dt_adj1_k_vals)) if dt_adj1_k_vals else None
-            cross_beats_within_k = bool(dck < dtk)
+                if s > mid_refresh_step and dt_pr_k_vals:
+                    post_refresh_age: int | None = s - mid_refresh_step
+                    dt_pr: float | None = float(statistics.mean(dt_pr_k_vals))
+                    post_refresh_within_wins_k: bool | None = bool(dt_pr < dck)
+                else:
+                    post_refresh_age = None
+                    dt_pr = None
+                    post_refresh_within_wins_k = None
 
-            if s > mid_refresh_step and dt_pr_k_vals:
-                post_refresh_age: int | None = s - mid_refresh_step
-                dt_pr: float | None = float(statistics.mean(dt_pr_k_vals))
-                post_refresh_within_wins_k: bool | None = bool(dt_pr < dck)
-            else:
-                post_refresh_age = None
-                dt_pr = None
-                post_refresh_within_wins_k = None
+                row = {
+                    "case_id": case_id,
+                    "ref_k": k,
+                    "branch": int(b),
+                    "step": s,
+                    "age": age,
+                    "delta_t_age_k": round(dtk, 5),
+                    "delta_t_age_v": round(dtv, 5),
+                    "delta_c_step_k": round(dck, 5),
+                    "delta_c_step_v": round(dcv, 5),
+                    "delta_t_adj1_k": None if dt1k is None else round(dt1k, 5),
+                    "cross_beats_within_k": cross_beats_within_k,
+                    "post_refresh_age": post_refresh_age,
+                    "delta_t_post_refresh_k": None if dt_pr is None else round(dt_pr, 5),
+                    "post_refresh_within_wins_k": post_refresh_within_wins_k,
+                }
+                rows.append(row)
+                if int(b) == primary_b:
+                    primary_ref_rows.append(row)
 
-            row = {
-                "case_id": case_id,
-                "ref_k": k,
-                "step": s,
-                "age": age,
-                "delta_t_age_k": round(dtk, 5),
-                "delta_t_age_v": round(dtv, 5),
-                "delta_c_step_k": round(dck, 5),
-                "delta_c_step_v": round(dcv, 5),
-                "delta_t_adj1_k": None if dt1k is None else round(dt1k, 5),
-                "cross_beats_within_k": cross_beats_within_k,
-                "post_refresh_age": post_refresh_age,
-                "delta_t_post_refresh_k": None if dt_pr is None else round(dt_pr, 5),
-                "post_refresh_within_wins_k": post_refresh_within_wins_k,
-            }
-            ref_rows.append(row)
-            rows.append(row)
-
-        ordered = sorted(ref_rows, key=lambda r: int(r["age"]))
+        ordered = sorted(primary_ref_rows, key=lambda r: int(r["age"]))
         if not ordered:
             per_ref_crossover[k] = None
         elif float(ordered[0]["delta_c_step_k"]) < float(ordered[0]["delta_t_age_k"]):
@@ -389,11 +421,19 @@ def _handoff_arm_sort_key(arm: str) -> tuple[int, int, str]:
             return (0, int(arm[len("Handoff-h"):]), arm)
         except ValueError:
             return (0, 10**6, arm)
-    if arm in ("Handoff-KVPred", "Handoff-KVPred-Oracle"):
+    if arm == "Handoff-Cal12":
         return (1, 0, arm)
-    if arm == "Within-MidRefresh":
+    if arm in ("Handoff-KVPred", "Handoff-KVPred-Oracle"):
         return (2, 0, arm)
-    return (3, 0, arm)
+    if arm == "Within-MidRefresh-MatchedMAC":
+        return (3, 0, arm)
+    if arm == "Within-MidRefresh":
+        return (4, 0, arm)
+    if arm == "Online-PerRef-h0":
+        return (5, 0, arm)
+    if arm == "Online-PerRef-Aging-Cal12":
+        return (6, 0, arm)
+    return (7, 0, arm)
 
 
 def _summarize_aging_crossover(
@@ -401,11 +441,17 @@ def _summarize_aging_crossover(
     handoff_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Summarize cache-aging curves, post-refresh resets, crossover stats, and causal handoff arms."""
+    primary_rows = [r for r in aging_rows if int(r.get("branch", 0)) == 0] or aging_rows
     by_age_map: dict[int, list[dict[str, Any]]] = {}
     post_refresh_map: dict[int, list[dict[str, Any]]] = {}
     ref_groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    branch_age_map: dict[int, dict[int, list[dict[str, Any]]]] = {}
 
     for r in aging_rows:
+        br = int(r.get("branch", 0))
+        branch_age_map.setdefault(br, {}).setdefault(int(r["age"]), []).append(r)
+
+    for r in primary_rows:
         age = int(r["age"])
         by_age_map.setdefault(age, []).append(r)
         ref_groups.setdefault((str(r["case_id"]), int(r["ref_k"])), []).append(r)
@@ -429,6 +475,25 @@ def _summarize_aging_crossover(
                 "mean_ratio_dt_over_dc": round(float(statistics.mean(ratios)), 4) if ratios else None,
             }
         )
+
+    by_branch_age: dict[str, list[dict[str, Any]]] = {}
+    for br in sorted(branch_age_map):
+        br_list: list[dict[str, Any]] = []
+        for age in sorted(branch_age_map[br]):
+            grp = branch_age_map[br][age]
+            dts = [float(r["delta_t_age_k"]) for r in grp]
+            dcs = [float(r["delta_c_step_k"]) for r in grp]
+            cross_wins = sum(1 for r in grp if bool(r.get("cross_beats_within_k")))
+            br_list.append(
+                {
+                    "age": age,
+                    "n": len(grp),
+                    "mean_delta_t_k": round(float(statistics.mean(dts)), 5),
+                    "mean_delta_c_k": round(float(statistics.mean(dcs)), 5),
+                    "pct_cross_beats_within_k": round(100.0 * cross_wins / len(grp), 2),
+                }
+            )
+        by_branch_age[f"b{br}"] = br_list
 
     post_refresh_by_age: list[dict[str, Any]] = []
     for pr_age in sorted(post_refresh_map):
@@ -496,6 +561,8 @@ def _summarize_aging_crossover(
         e2es = [float(r["e2e_speedup"]) for r in sub if r.get("e2e_speedup") is not None]
         calls = [float(r["cross_calls_needed"]) for r in sub if r.get("cross_calls_needed") is not None]
         rams = [float(r["cross_ram_saving_pct"]) for r in sub if r.get("cross_ram_saving_pct") is not None]
+        h2ds = [float(r["h2d_mib"]) for r in sub if r.get("h2d_mib") is not None]
+        h2d_waits = [float(r["h2d_wait_ms"]) for r in sub if r.get("h2d_wait_ms") is not None]
         pass05 = sum(1 for v in lps if v <= 0.05)
         handoff_by_arm.append(
             {
@@ -508,11 +575,14 @@ def _summarize_aging_crossover(
                 "mean_e2e_speedup": round(float(statistics.mean(e2es)), 4) if e2es else None,
                 "mean_cross_calls_needed": round(float(statistics.mean(calls)), 2) if calls else None,
                 "mean_cross_ram_saving_pct": round(float(statistics.mean(rams)), 2) if rams else None,
+                "mean_h2d_mib": round(float(statistics.mean(h2ds)), 2) if h2ds else None,
+                "mean_h2d_wait_ms": round(float(statistics.mean(h2d_waits)), 2) if h2d_waits else None,
             }
         )
 
     return {
         "by_age": by_age,
+        "by_branch_age": by_branch_age,
         "post_refresh_by_age": post_refresh_by_age,
         "crossover_stats": crossover_stats,
         "handoff_by_arm": handoff_by_arm,
@@ -535,6 +605,7 @@ def _summarize_3way_oracle(oracle_rows: list[dict[str, Any]], *, budgets: tuple[
     for b in budgets:
         cf_macs, wf_macs, tw_macs = [], [], []
         cf_lps, wf_lps, tw_lps = [], [], []
+        sm_dlps: list[float] = []
         mixed_wins = 0
         for _, c_rows in sorted(by_case.items()):
             cf = _pick_best(c_rows, {"cross", "fresh"}, b)
@@ -546,23 +617,47 @@ def _summarize_3way_oracle(oracle_rows: list[dict[str, Any]], *, budgets: tuple[
             cf_lps.append(float(cf["lpips"]))
             wf_lps.append(float(wf["lpips"]))
             tw_lps.append(float(tw["lpips"]))
+            cf_mac = float(cf["mac_speedup"])
+            same_mac_pool = [r for r in c_rows if abs(float(r["mac_speedup"]) - cf_mac) <= 1e-3]
+            best_3way_sm = min(same_mac_pool, key=lambda r: float(r["lpips"]), default=cf)
+            sm_dlps.append(float(best_3way_sm["lpips"]) - float(cf["lpips"]))
             acts = set(tw["ref_actions"])
             if "cross" in acts and "within" in acts and (
                 float(tw["mac_speedup"]) > float(cf["mac_speedup"]) + 1e-4 or float(tw["lpips"]) < float(cf["lpips"]) - 0.002
             ):
                 mixed_wins += 1
         n_c = max(1, len(by_case))
-        d_mac = float(statistics.mean(tw_macs) - statistics.mean(cf_macs))
-        d_lp = float(statistics.mean(tw_lps) - statistics.mean(cf_lps))
-        if b in (0.04, 0.05) and (d_mac >= 0.04 or d_lp <= -0.005):
+        d_macs = [tw - cf for tw, cf in zip(tw_macs, cf_macs)]
+        d_lps = [tw - cf for tw, cf in zip(tw_lps, cf_lps)]
+        d_mac = float(statistics.mean(d_macs)) if d_macs else 0.0
+        d_lp = float(statistics.mean(d_lps)) if d_lps else 0.0
+        sm_dlp = float(statistics.mean(sm_dlps)) if sm_dlps else 0.0
+        if b in (0.04, 0.05) and (
+            (d_mac >= 0.04 and d_lp <= 0.005)
+            or (d_lp <= -0.005 and d_mac >= -0.01)
+            or sm_dlp <= -0.005
+        ):
             open_gate = True
         per_budget[f"{b:.2f}"] = {
             "n_cases": len(by_case),
-            "oracle_cross_fresh": {"mean_mac_speedup": round(float(statistics.mean(cf_macs)), 4), "mean_lpips": round(float(statistics.mean(cf_lps)), 4)},
-            "oracle_within_fresh": {"mean_mac_speedup": round(float(statistics.mean(wf_macs)), 4), "mean_lpips": round(float(statistics.mean(wf_lps)), 4)},
-            "oracle_3way": {"mean_mac_speedup": round(float(statistics.mean(tw_macs)), 4), "mean_lpips": round(float(statistics.mean(tw_lps)), 4)},
+            "oracle_cross_fresh": {
+                "mean_mac_speedup": round(float(statistics.mean(cf_macs)), 4) if cf_macs else 1.0,
+                "mean_lpips": round(float(statistics.mean(cf_lps)), 4) if cf_lps else 0.0,
+            },
+            "oracle_within_fresh": {
+                "mean_mac_speedup": round(float(statistics.mean(wf_macs)), 4) if wf_macs else 1.0,
+                "mean_lpips": round(float(statistics.mean(wf_lps)), 4) if wf_lps else 0.0,
+            },
+            "oracle_3way": {
+                "mean_mac_speedup": round(float(statistics.mean(tw_macs)), 4) if tw_macs else 1.0,
+                "mean_lpips": round(float(statistics.mean(tw_lps)), 4) if tw_lps else 0.0,
+            },
             "delta_mac_3way_vs_cf": round(d_mac, 4),
+            "delta_mac_3way_vs_cf_ci": paired_bootstrap_ci(d_macs),
             "delta_lpips_3way_vs_cf": round(d_lp, 4),
+            "delta_lpips_3way_vs_cf_ci": paired_bootstrap_ci(d_lps),
+            "same_mac_delta_lpips_3way_vs_cf": round(float(statistics.mean(sm_dlps)), 4) if sm_dlps else 0.0,
+            "same_mac_delta_lpips_3way_vs_cf_ci": paired_bootstrap_ci(sm_dlps),
             "mixed_cross_within_win_rate": round(mixed_wins / n_c, 4),
         }
     return {
@@ -1156,6 +1251,8 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
 
     val_all = load_multiref_bundle("multiref_holdout12")["cases"]
     val_cases = val_all[:2] if mode == "smoke" else val_all
+    cal_all = load_multiref_bundle("multiref_cal12")["cases"]
+    cal_cases = _select_stratified_cal_cases(cal_all, mode=mode, n_formal=4)
     n_steps = 10 if mode == "smoke" else OMNIGEN2_NUM_STEPS
     matched_starts = (5, 4, 2) if mode == "smoke" else (14, 10, 6)
     std_start = matched_starts[0]
@@ -1163,9 +1260,34 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
     probe_step = 2 if mode == "smoke" else 7
     late25_s = 7 if mode == "smoke" else 21
     min_start = min(matched_starts)
-    cap_calls = tuple(s * 2 + b for s in range(min_start, n_steps) for b in (0, 1))
+    try:
+        cal_obj, online_cal_src = _load_frozen_cal("omnigen2", cfg, out_dir)
+        if (cal_obj.get("online_cross") or {}).get("model") != "omnigen2":
+            raise ValueError("Frozen cal is not for omnigen2")
+        base_online_cfg = OnlineSelectorConfig.from_dict(cal_obj["online_cross"])
+        if mode == "formal" and (
+            base_online_cfg.mode != "cross"
+            or int(base_online_cfg.reuse_start_cross) != std_start
+            or not (int(base_online_cfg.probe_step) + 1 < int(base_online_cfg.reuse_start_cross) < n_steps)
+        ):
+            raise ValueError("Frozen omnigen2 cal layout incompatible with mech oracle")
+    except Exception:
+        online_cal_src = "default_omnigen2_selector"
+        base_online_cfg = default_selector_config("omnigen2", mode="cross")
+    if mode == "smoke":
+        base_online_cfg = OnlineSelectorConfig.from_dict(
+            {
+                **base_online_cfg.to_dict(),
+                "probe_step": probe_step,
+                "reuse_start_cross": std_start,
+                "within_anchor_step": within_anc,
+            }
+        )
+
+    cap_start = min(min_start, int(base_online_cfg.reuse_start_cross))
+    cap_calls = tuple(s * 2 + b for s in range(cap_start, n_steps) for b in (0, 1))
     probe_steps_set = sorted({probe_step, *range(within_anc, n_steps)})
-    probe_calls = tuple(s * 2 for s in probe_steps_set)
+    probe_calls = tuple(s * 2 + b for s in probe_steps_set for b in (0, 1))
     mid_refresh_step = std_start + (n_steps - std_start) // 2
 
     lpips_m = OfflineLpipsMetric(enabled=True)
@@ -1180,6 +1302,56 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
         bundle, load_info = load_omnigen2_pipeline(str(model_path), device=lease.torch_device)
         rt = PerRefOmniGen2SCARuntime(bundle, height=512, width=512)
         warmup_omnigen2_runtime(rt, val_cases[0], num_inference_steps=n_steps)
+
+        # Zero-leakage Cal12 Handoff Calibration BEFORE Val12 loop
+        max_h = n_steps - std_start
+        cal_h_grid = sorted({h for h in ((0, 2, max_h) if mode == "smoke" else (0, 2, 4, 6, 8, max_h)) if 0 <= h <= max_h})
+        cal_cap_calls = tuple(s * 2 + b for s in range(std_start, n_steps) for b in (0, 1))
+        cal_lps_by_h: dict[int, list[float]] = {h: [] for h in cal_h_grid}
+        for cal_c in cal_cases:
+            cal_imgs, cal_hashes, _, _ = resize_case_images(cal_c, resolution=512)
+            cal_k = len(cal_imgs)
+            cal_nat_sched = build_omnigen2_schedule("Native", cal_k, steps=n_steps)
+            _, cal_cross_bank, _ = rt.generate(
+                cal_imgs, str(cal_c["p1_prompt"]), image_hashes=cal_hashes, schedule=cal_nat_sched,
+                num_inference_steps=n_steps, capture_cross_calls=cal_cap_calls,
+                capture_dtype="int8", packed_int8=True, seed=0,
+            )
+            cal_nat_im, _, _ = rt.generate(
+                cal_imgs, str(cal_c["s1_prompt"]), image_hashes=cal_hashes, schedule=cal_nat_sched,
+                num_inference_steps=n_steps, seed=1, uninstrumented=True,
+            )
+            assert cal_cross_bank is not None and cal_nat_im is not None
+            for h in cal_h_grid:
+                sc_cal = build_aging_handoff_omnigen2_schedule(
+                    f"Cal12-Handoff-h{h}", cal_k, handoff_age_by_ref=[h] * cal_k,
+                    start_step=std_start, within_anchor_step=within_anc, steps=n_steps,
+                )
+                needed_cal = sc_cal.cross_calls_needed()
+                has_c_cal = len(needed_cal) > 0
+                im_cal, _, _ = rt.generate(
+                    cal_imgs, str(cal_c["s1_prompt"]), image_hashes=cal_hashes, schedule=sc_cal,
+                    num_inference_steps=n_steps,
+                    supply_mode=("async_h2d_int8" if has_c_cal else "native"),
+                    cross_bank=(cal_cross_bank if has_c_cal else None), packed_int8=has_c_cal, seed=1,
+                )
+                assert im_cal is not None
+                qm_cal = compute_image_metrics(cal_nat_im, im_cal, lpips_metric=lpips_m)
+                cal_lps_by_h[h].append(float(qm_cal["lpips"] or 0.0))
+                clean_cuda(dev)
+            cal_cross_bank.clear()
+            clean_cuda(dev)
+
+        raw_cal_h = [(h, float(statistics.mean(cal_lps_by_h[h]))) for h in cal_h_grid]
+        h_cal = int(min(raw_cal_h, key=lambda pair: (pair[1], -pair[0]))[0])
+        cal_h_rows = [{"h": h, "mean_lpips": round(v, 4)} for h, v in raw_cal_h]
+        cal12_handoff_selection = {
+            "n_cal_cases": len(cal_cases),
+            "selected_h_cal": h_cal,
+            "candidates": cal_h_rows,
+        }
+        online_cfg_h0 = OnlineSelectorConfig.from_dict({**base_online_cfg.to_dict(), "handoff_age": 0})
+        online_cfg_aging = OnlineSelectorConfig.from_dict({**base_online_cfg.to_dict(), "handoff_age": h_cal})
 
         for c in val_cases:
             imgs, hashes, _, _ = resize_case_images(c, resolution=512)
@@ -1206,7 +1378,7 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
             a_case, per_ref_co = _compute_aging_crossover_curve(
                 probe_r0, probe_r1, case_id=c["id"], n_refs=k_refs, probe_layers=OMNIGEN2_PROBE_LAYERS,
                 branches=2, within_anchor_step=within_anc, std_start_step=std_start,
-                n_steps=n_steps, mid_refresh_step=mid_refresh_step,
+                n_steps=n_steps, mid_refresh_step=mid_refresh_step, eval_branches=(0, 1),
             )
             aging_curve_rows.extend(a_case)
             ref_score_map: dict[int, list[float]] = {k: [] for k in range(k_refs)}
@@ -1217,11 +1389,15 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
             probe_r1.clear()
             clean_cuda(dev)
 
-            _, cross_bank, _ = rt.generate(
+            _, cross_bank, st_cap = rt.generate(
                 imgs, str(c["p1_prompt"]), image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
                 capture_cross_calls=cap_calls, capture_dtype="int8", packed_int8=True, seed=0,
+                capture_sketch_step=int(online_cfg_h0.probe_step),
+                capture_sketch_layers=online_cfg_h0.probe_layers,
+                capture_sketch_pool_stride=int(online_cfg_h0.pool_stride),
             )
-            assert cross_bank is not None
+            sk0 = st_cap.get("sketch_bank")
+            assert cross_bank is not None and sk0 is not None
 
             # Part B: Matched-Start-Step Cross vs Within
             cached_std_results: dict[tuple[str, ...], dict[str, Any]] = {}
@@ -1236,12 +1412,15 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     )
                     assert im_m is not None
                     qm = compute_image_metrics(nat_im, im_m, lpips_metric=lpips_m)
+                    h2d_mib_m, h2d_wait_m = _extract_h2d_metrics(st_m)
                     rec = {
                         "case_id": c["id"], "k_refs": k_refs, "start_step": st_s, "source": src,
                         "lpips": round(float(qm["lpips"] or 0.0), 4),
                         "psnr": round(float(qm["psnr"]), 3),
                         "mac_speedup": round(float(st_m["theoretical_macs_speedup"]), 4),
                         "e2e_speedup": round(nat_tot / max(1e-6, float(st_m["timings"]["total_request_s"])), 4),
+                        "h2d_mib": h2d_mib_m,
+                        "h2d_wait_ms": h2d_wait_m,
                     }
                     matched_rows.append(rec)
                     if st_s == std_start:
@@ -1277,36 +1456,34 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                 )
                 clean_cuda(dev)
 
-            # Part F: Within->Cross Age-Handoff Sweep (matched-MAC fixed h + post-hoc KV oracle + +1-refresh control)
+            # Part F: Within->Cross Age-Handoff Sweep (matched-MAC fixed h + Cal12 + post-hoc KV oracle + MatchedMAC/+1-refresh controls + live Online A/B)
             full_cross_calls = len(range(std_start, n_steps)) * 2
-            max_h = n_steps - std_start
             raw_ages = (0, 2, max_h) if mode == "smoke" else (0, 2, 4, 6, 8, max_h)
             handoff_ages = sorted({h for h in raw_ages if 0 <= h <= max_h})
+            case_h_rows: dict[int, dict[str, Any]] = {}
             for h in handoff_ages:
                 arm_lbl = f"Handoff-h{h}"
                 h_by_ref = [h] * k_refs
                 if h == 0:
                     ref_rec = cached_std_results[tuple(["cross"] * k_refs)]
-                    aging_handoff_rows.append(
-                        {
-                            "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
-                            "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
-                            "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
-                            "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
-                            "cross_calls_needed": full_cross_calls, "cross_ram_saving_pct": 0.0,
-                        }
-                    )
+                    h_row = {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
+                        "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
+                        "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
+                        "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
+                        "cross_calls_needed": full_cross_calls, "cross_ram_saving_pct": 0.0,
+                        "h2d_mib": ref_rec["h2d_mib"], "h2d_wait_ms": ref_rec["h2d_wait_ms"],
+                    }
                 elif h >= max_h:
                     ref_rec = cached_std_results[tuple(["within"] * k_refs)]
-                    aging_handoff_rows.append(
-                        {
-                            "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
-                            "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
-                            "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
-                            "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
-                            "cross_calls_needed": 0, "cross_ram_saving_pct": 100.0,
-                        }
-                    )
+                    h_row = {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
+                        "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
+                        "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
+                        "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
+                        "cross_calls_needed": 0, "cross_ram_saving_pct": 100.0,
+                        "h2d_mib": ref_rec["h2d_mib"], "h2d_wait_ms": ref_rec["h2d_wait_ms"],
+                    }
                 else:
                     sc = build_aging_handoff_omnigen2_schedule(
                         arm_lbl, k_refs, handoff_age_by_ref=h_by_ref,
@@ -1321,19 +1498,25 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     )
                     assert im_h is not None
                     qm_h = compute_image_metrics(nat_im, im_h, lpips_metric=lpips_m)
-                    aging_handoff_rows.append(
-                        {
-                            "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
-                            "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
-                            "lpips": round(float(qm_h["lpips"] or 0.0), 4),
-                            "psnr": round(float(qm_h["psnr"]), 3),
-                            "mac_speedup": round(float(st_h["theoretical_macs_speedup"]), 4),
-                            "e2e_speedup": round(nat_tot / max(1e-6, float(st_h["timings"]["total_request_s"])), 4),
-                            "cross_calls_needed": len(needed_calls),
-                            "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_calls) / max(1, full_cross_calls)), 2),
-                        }
-                    )
+                    h2d_mib_h, h2d_wait_h = _extract_h2d_metrics(st_h)
+                    h_row = {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
+                        "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
+                        "lpips": round(float(qm_h["lpips"] or 0.0), 4),
+                        "psnr": round(float(qm_h["psnr"]), 3),
+                        "mac_speedup": round(float(st_h["theoretical_macs_speedup"]), 4),
+                        "e2e_speedup": round(nat_tot / max(1e-6, float(st_h["timings"]["total_request_s"])), 4),
+                        "cross_calls_needed": len(needed_calls),
+                        "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_calls) / max(1, full_cross_calls)), 2),
+                        "h2d_mib": h2d_mib_h,
+                        "h2d_wait_ms": h2d_wait_h,
+                    }
                     clean_cuda(dev)
+                case_h_rows[h] = h_row
+                aging_handoff_rows.append(h_row)
+
+            cal_src_row = case_h_rows[h_cal]
+            aging_handoff_rows.append({**cal_src_row, "arm": "Handoff-Cal12", "selected_h_cal": h_cal})
 
             kv_pred_h = [
                 0 if co == 0 else (n_steps if co is None else max(0, co - 1))
@@ -1353,6 +1536,7 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
             )
             assert im_kvp is not None
             qm_kvp = compute_image_metrics(nat_im, im_kvp, lpips_metric=lpips_m)
+            h2d_mib_kvp, h2d_wait_kvp = _extract_h2d_metrics(st_kvp)
             aging_handoff_rows.append(
                 {
                     "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
@@ -1363,11 +1547,48 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     "e2e_speedup": round(nat_tot / max(1e-6, float(st_kvp["timings"]["total_request_s"])), 4),
                     "cross_calls_needed": len(needed_kvp),
                     "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_kvp) / max(1, full_cross_calls)), 2),
+                    "h2d_mib": h2d_mib_kvp,
+                    "h2d_wait_ms": h2d_wait_kvp,
                 }
             )
             clean_cuda(dev)
 
             mid_h_by_ref = [n_steps] * k_refs
+            matched_ref_start = max(1, std_start - 1)
+            matched_ref_anc = max(0, matched_ref_start - 1)
+            matched_ref_steps = (mid_refresh_step,) if matched_ref_start < mid_refresh_step < n_steps else ()
+            sc_mrm = build_aging_handoff_omnigen2_schedule(
+                "Within-MidRefresh-MatchedMAC", k_refs, handoff_age_by_ref=mid_h_by_ref,
+                start_step=matched_ref_start, within_anchor_step=matched_ref_anc,
+                refresh_steps=matched_ref_steps, steps=n_steps,
+            )
+            needed_mrm = sc_mrm.cross_calls_needed()
+            has_c_mrm = len(needed_mrm) > 0
+            im_mrm, _, st_mrm = rt.generate(
+                imgs, s1, image_hashes=hashes, schedule=sc_mrm, num_inference_steps=n_steps,
+                supply_mode=("async_h2d_int8" if has_c_mrm else "native"),
+                cross_bank=(cross_bank if has_c_mrm else None), packed_int8=has_c_mrm, seed=1,
+            )
+            assert im_mrm is not None
+            qm_mrm = compute_image_metrics(nat_im, im_mrm, lpips_metric=lpips_m)
+            h2d_mib_mrm, h2d_wait_mrm = _extract_h2d_metrics(st_mrm)
+            aging_handoff_rows.append(
+                {
+                    "case_id": c["id"], "k_refs": k_refs, "start_step": matched_ref_start,
+                    "arm": "Within-MidRefresh-MatchedMAC", "handoff_age_by_ref": mid_h_by_ref,
+                    "refresh_steps": list(matched_ref_steps),
+                    "lpips": round(float(qm_mrm["lpips"] or 0.0), 4),
+                    "psnr": round(float(qm_mrm["psnr"]), 3),
+                    "mac_speedup": round(float(st_mrm["theoretical_macs_speedup"]), 4),
+                    "e2e_speedup": round(nat_tot / max(1e-6, float(st_mrm["timings"]["total_request_s"])), 4),
+                    "cross_calls_needed": len(needed_mrm),
+                    "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_mrm) / max(1, full_cross_calls)), 2),
+                    "h2d_mib": h2d_mib_mrm,
+                    "h2d_wait_ms": h2d_wait_mrm,
+                }
+            )
+            clean_cuda(dev)
+
             sc_mr = build_aging_handoff_omnigen2_schedule(
                 "Within-MidRefresh", k_refs, handoff_age_by_ref=mid_h_by_ref,
                 start_step=std_start, within_anchor_step=within_anc,
@@ -1382,6 +1603,7 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
             )
             assert im_mr is not None
             qm_mr = compute_image_metrics(nat_im, im_mr, lpips_metric=lpips_m)
+            h2d_mib_mr, h2d_wait_mr = _extract_h2d_metrics(st_mr)
             aging_handoff_rows.append(
                 {
                     "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
@@ -1393,10 +1615,57 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     "e2e_speedup": round(nat_tot / max(1e-6, float(st_mr["timings"]["total_request_s"])), 4),
                     "cross_calls_needed": len(needed_mr),
                     "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_mr) / max(1, full_cross_calls)), 2),
+                    "h2d_mib": h2d_mib_mr,
+                    "h2d_wait_ms": h2d_wait_mr,
                 }
             )
             clean_cuda(dev)
 
+            for arm_on, cfg_on in (
+                ("Online-PerRef-h0", online_cfg_h0),
+                ("Online-PerRef-Aging-Cal12", online_cfg_aging),
+            ):
+                im_on, _, st_on = rt.generate(
+                    imgs, s1, image_hashes=hashes, schedule=nat_sched, num_inference_steps=n_steps,
+                    supply_mode="async_h2d_int8", cross_bank=cross_bank, packed_int8=True,
+                    online_observer=make_gpu_observer(cfg_on, [sk0], k_refs, dev), seed=1,
+                )
+                assert im_on is not None
+                qm_on = compute_image_metrics(nat_im, im_on, lpips_metric=lpips_m)
+                h2d_mib_on, h2d_wait_on = _extract_h2d_metrics(st_on)
+                dec_on = st_on.get("online_decision") or {}
+                if isinstance(st_on.get("schedule_summary"), dict) and "cross_calls_needed" in st_on["schedule_summary"]:
+                    needed_on_n = int(st_on["schedule_summary"]["cross_calls_needed"])
+                else:
+                    frozen_dec_on = OnlineDecision(
+                        per_ref_scores={int(k): float(v) for k, v in (dec_on.get("per_ref_scores") or {}).items()},
+                        sensitive_ref=int(dec_on.get("sensitive_ref", 0)),
+                        heterogeneity_ratio=float(dec_on.get("heterogeneity_ratio", 1.0)),
+                        reuse_refs=tuple(int(x) for x in dec_on.get("reuse_refs", [])),
+                        fresh_refs=tuple(int(x) for x in dec_on.get("fresh_refs", [])),
+                        fallback_mode=dec_on.get("fallback_mode", "full_fresh"),
+                        selected_anchor_idx=int(dec_on.get("selected_anchor_idx", 0)),
+                    )
+                    needed_on_n = len(mutate_omnigen2_schedule_from_decision(nat_sched, frozen_dec_on, cfg_on).cross_calls_needed())
+                aging_handoff_rows.append(
+                    {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": int(cfg_on.reuse_start_cross),
+                        "arm": arm_on, "handoff_age": int(cfg_on.handoff_age),
+                        "handoff_age_by_ref": [], "refresh_steps": [],
+                        "fallback_mode": dec_on.get("fallback_mode"),
+                        "lpips": round(float(qm_on["lpips"] or 0.0), 4),
+                        "psnr": round(float(qm_on["psnr"]), 3),
+                        "mac_speedup": round(float(st_on["theoretical_macs_speedup"]), 4),
+                        "e2e_speedup": round(nat_tot / max(1e-6, float(st_on["timings"]["total_request_s"])), 4),
+                        "cross_calls_needed": needed_on_n,
+                        "cross_ram_saving_pct": round(100.0 * (1.0 - needed_on_n / max(1, full_cross_calls)), 2),
+                        "h2d_mib": h2d_mib_on,
+                        "h2d_wait_ms": h2d_wait_on,
+                    }
+                )
+                clean_cuda(dev)
+
+            sk0.clear()
             cross_bank.clear()
             clean_cuda(dev)
 
@@ -1412,6 +1681,7 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
         "model": "omnigen2",
         "mode": mode,
         "gpu_idx": gpu_idx,
+        "online_cal_source": online_cal_src,
         "finished_at": utc_now(),
         "wall_seconds": round(wall_s, 2),
         "drift_summary": {
@@ -1423,6 +1693,7 @@ def _run_h8o_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
         "matched_start_rows": matched_rows,
         "oracle_summary": oracle_summary,
         "oracle_rows": oracle_rows,
+        "cal12_handoff_selection": cal12_handoff_selection,
         "aging_curve_rows": aging_curve_rows,
         "aging_handoff_rows": aging_handoff_rows,
         "aging_summary": aging_summary,
@@ -1461,6 +1732,8 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
 
     val_all = load_multiref_bundle("multiref_holdout12")["cases"]
     val_cases = val_all[:2] if mode == "smoke" else val_all
+    cal_all = load_multiref_bundle("multiref_cal12")["cases"]
+    cal_cases = _select_stratified_cal_cases(cal_all, mode=mode, n_formal=4)
     n_steps = 10 if mode == "smoke" else QWEN_TOTAL_STEPS
     matched_starts = (5, 4, 2) if mode == "smoke" else (15, 10, 6)
     std_start = matched_starts[0]
@@ -1468,9 +1741,34 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
     probe_step = 2 if mode == "smoke" else 7
     late25_s = 7 if mode == "smoke" else 22
     min_start = min(matched_starts)
-    cap_calls = tuple(s * QWEN_BRANCHES + b for s in range(min_start, n_steps) for b in range(QWEN_BRANCHES))
+    try:
+        cal_obj, online_cal_src = _load_frozen_cal("qwen", cfg, out_dir)
+        if (cal_obj.get("online_cross") or {}).get("model") != "qwen":
+            raise ValueError("Frozen cal is not for qwen")
+        base_online_cfg = OnlineSelectorConfig.from_dict(cal_obj["online_cross"])
+        if mode == "formal" and (
+            base_online_cfg.mode != "cross"
+            or int(base_online_cfg.reuse_start_cross) != std_start
+            or not (int(base_online_cfg.probe_step) + 1 < int(base_online_cfg.reuse_start_cross) < n_steps)
+        ):
+            raise ValueError("Frozen qwen cal layout incompatible with mech oracle")
+    except Exception:
+        online_cal_src = "default_qwen_selector"
+        base_online_cfg = default_selector_config("qwen", mode="cross")
+    if mode == "smoke":
+        base_online_cfg = OnlineSelectorConfig.from_dict(
+            {
+                **base_online_cfg.to_dict(),
+                "probe_step": probe_step,
+                "reuse_start_cross": std_start,
+                "within_anchor_step": within_anc,
+            }
+        )
+
+    cap_start = min(min_start, int(base_online_cfg.reuse_start_cross))
+    cap_calls = tuple(s * QWEN_BRANCHES + b for s in range(cap_start, n_steps) for b in range(QWEN_BRANCHES))
     probe_steps_set = sorted({probe_step, *range(within_anc, n_steps)})
-    probe_calls = tuple(s * QWEN_BRANCHES for s in probe_steps_set)
+    probe_calls = tuple(s * QWEN_BRANCHES + b for s in probe_steps_set for b in range(QWEN_BRANCHES))
     mid_refresh_step = std_start + (n_steps - std_start) // 2
 
     lpips_m = OfflineLpipsMetric(enabled=True)
@@ -1486,6 +1784,55 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
         pipe_q, load_info = load_qwen_pipeline(str(model_path), device=lease.torch_device)
         rt = PerRefQwenSCARuntime(pipe_q, height=512, width=512, cfg=4.0)
         warmup_qwen_runtime(rt, val_cases[0])
+
+        # Zero-leakage Cal12 Handoff Calibration BEFORE Val12 loop
+        max_h = n_steps - std_start
+        cal_h_grid = sorted({h for h in ((0, 2, max_h) if mode == "smoke" else (0, 2, 4, 6, 8, max_h)) if 0 <= h <= max_h})
+        cal_cap_calls = tuple(s * QWEN_BRANCHES + b for s in range(std_start, n_steps) for b in range(QWEN_BRANCHES))
+        cal_lps_by_h: dict[int, list[float]] = {h: [] for h in cal_h_grid}
+        for cal_c in cal_cases:
+            cal_imgs, cal_hashes, _, _ = resize_case_images(cal_c, resolution=512)
+            cal_k = len(cal_imgs)
+            cal_nat_sched = build_qwen_schedule("Native", cal_k, steps=n_steps)
+            _, cal_cross_bank, _ = rt.generate(
+                cal_imgs, str(cal_c["p1_prompt"]), image_hashes=cal_hashes, schedule=cal_nat_sched,
+                capture_cross_calls=cal_cap_calls, capture_dtype="int8", packed_int8=True, seed=0,
+            )
+            cal_nat_im, _, _ = rt.generate(
+                cal_imgs, str(cal_c["s1_prompt"]), image_hashes=cal_hashes, schedule=cal_nat_sched,
+                seed=1, uninstrumented=True,
+            )
+            assert cal_cross_bank is not None and cal_nat_im is not None
+            for h in cal_h_grid:
+                sc_cal = build_aging_handoff_qwen_schedule(
+                    f"Cal12-Handoff-h{h}", cal_k, handoff_age_by_ref=[h] * cal_k,
+                    start_step=std_start, within_anchor_step=within_anc,
+                    steps=n_steps, branches=QWEN_BRANCHES,
+                )
+                needed_cal = sc_cal.cross_calls_needed()
+                has_c_cal = len(needed_cal) > 0
+                im_cal, _, _ = rt.generate(
+                    cal_imgs, str(cal_c["s1_prompt"]), image_hashes=cal_hashes, schedule=sc_cal,
+                    supply_mode=("async_h2d_int8" if has_c_cal else "native"),
+                    cross_bank=(cal_cross_bank if has_c_cal else None), packed_int8=has_c_cal, seed=1,
+                )
+                assert im_cal is not None
+                qm_cal = compute_image_metrics(cal_nat_im, im_cal, lpips_metric=lpips_m)
+                cal_lps_by_h[h].append(float(qm_cal["lpips"] or 0.0))
+                clean_cuda(dev)
+            cal_cross_bank.clear()
+            clean_cuda(dev)
+
+        raw_cal_h = [(h, float(statistics.mean(cal_lps_by_h[h]))) for h in cal_h_grid]
+        h_cal = int(min(raw_cal_h, key=lambda pair: (pair[1], -pair[0]))[0])
+        cal_h_rows = [{"h": h, "mean_lpips": round(v, 4)} for h, v in raw_cal_h]
+        cal12_handoff_selection = {
+            "n_cal_cases": len(cal_cases),
+            "selected_h_cal": h_cal,
+            "candidates": cal_h_rows,
+        }
+        online_cfg_h0 = OnlineSelectorConfig.from_dict({**base_online_cfg.to_dict(), "handoff_age": 0})
+        online_cfg_aging = OnlineSelectorConfig.from_dict({**base_online_cfg.to_dict(), "handoff_age": h_cal})
 
         for c in val_cases:
             imgs, hashes, _, _ = resize_case_images(c, resolution=512)
@@ -1513,6 +1860,7 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                 probe_r0, probe_r1, case_id=c["id"], n_refs=k_refs, probe_layers=QWEN_PROBE_LAYERS,
                 branches=QWEN_BRANCHES, within_anchor_step=within_anc, std_start_step=std_start,
                 n_steps=n_steps, mid_refresh_step=mid_refresh_step,
+                eval_branches=tuple(range(QWEN_BRANCHES)),
             )
             aging_curve_rows.extend(a_case)
             # Extract probe-step K, V, K+V mean/max for Part D
@@ -1539,11 +1887,15 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
             probe_r1.clear()
             clean_cuda(dev)
 
-            _, cross_bank, _ = rt.generate(
+            _, cross_bank, st_cap = rt.generate(
                 imgs, str(c["p1_prompt"]), image_hashes=hashes, schedule=nat_sched,
                 capture_cross_calls=cap_calls, capture_dtype="int8", packed_int8=True, seed=0,
+                capture_sketch_step=int(online_cfg_h0.probe_step),
+                capture_sketch_layers=online_cfg_h0.probe_layers,
+                capture_sketch_pool_stride=int(online_cfg_h0.pool_stride),
             )
-            assert cross_bank is not None
+            sk0 = st_cap.get("sketch_bank")
+            assert cross_bank is not None and sk0 is not None
 
             cached_std_results: dict[tuple[str, ...], dict[str, Any]] = {}
             for st_s in matched_starts:
@@ -1557,11 +1909,14 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     )
                     assert im_m is not None
                     qm = compute_image_metrics(nat_im, im_m, lpips_metric=lpips_m)
+                    h2d_mib_m, h2d_wait_m = _extract_h2d_metrics(st_m)
                     rec = {
                         "case_id": c["id"], "k_refs": k_refs, "start_step": st_s, "source": src,
                         "lpips": round(float(qm["lpips"] or 0.0), 4), "psnr": round(float(qm["psnr"]), 3),
                         "mac_speedup": round(float(st_m["theoretical_macs_speedup"]), 4),
                         "e2e_speedup": round(nat_tot / max(1e-6, float(st_m["timings"]["total_request_s"])), 4),
+                        "h2d_mib": h2d_mib_m,
+                        "h2d_wait_ms": h2d_wait_m,
                     }
                     matched_rows.append(rec)
                     if st_s == std_start:
@@ -1606,6 +1961,8 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     if hit is not None:
                         loo_lp[k_keep] = float(hit["lpips"])
                 if len(loo_lp) >= 2:
+                    # target_combo keeps ONLY k_keep fresh and reuses all other refs via cross;
+                    # keeping the most sensitive ref fresh yields the lowest LPIPS (argmin == most sensitive).
                     gt_sens = min(loo_lp, key=lambda k: loo_lp[k])
                     kv_probe_rows.append(
                         {
@@ -1620,36 +1977,34 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                         }
                     )
 
-            # Part F: Within->Cross Age-Handoff Sweep (matched-MAC fixed h + post-hoc KV oracle + +1-refresh control)
+            # Part F: Within->Cross Age-Handoff Sweep (matched-MAC fixed h + Cal12 + post-hoc KV oracle + MatchedMAC/+1-refresh controls + live Online A/B)
             full_cross_calls = len(range(std_start, n_steps)) * QWEN_BRANCHES
-            max_h = n_steps - std_start
             raw_ages = (0, 2, max_h) if mode == "smoke" else (0, 2, 4, 6, 8, max_h)
             handoff_ages = sorted({h for h in raw_ages if 0 <= h <= max_h})
+            case_h_rows: dict[int, dict[str, Any]] = {}
             for h in handoff_ages:
                 arm_lbl = f"Handoff-h{h}"
                 h_by_ref = [h] * k_refs
                 if h == 0:
                     ref_rec = cached_std_results[tuple(["cross"] * k_refs)]
-                    aging_handoff_rows.append(
-                        {
-                            "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
-                            "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
-                            "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
-                            "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
-                            "cross_calls_needed": full_cross_calls, "cross_ram_saving_pct": 0.0,
-                        }
-                    )
+                    h_row = {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
+                        "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
+                        "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
+                        "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
+                        "cross_calls_needed": full_cross_calls, "cross_ram_saving_pct": 0.0,
+                        "h2d_mib": ref_rec["h2d_mib"], "h2d_wait_ms": ref_rec["h2d_wait_ms"],
+                    }
                 elif h >= max_h:
                     ref_rec = cached_std_results[tuple(["within"] * k_refs)]
-                    aging_handoff_rows.append(
-                        {
-                            "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
-                            "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
-                            "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
-                            "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
-                            "cross_calls_needed": 0, "cross_ram_saving_pct": 100.0,
-                        }
-                    )
+                    h_row = {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
+                        "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
+                        "lpips": ref_rec["lpips"], "psnr": ref_rec["psnr"],
+                        "mac_speedup": ref_rec["mac_speedup"], "e2e_speedup": ref_rec["e2e_speedup"],
+                        "cross_calls_needed": 0, "cross_ram_saving_pct": 100.0,
+                        "h2d_mib": ref_rec["h2d_mib"], "h2d_wait_ms": ref_rec["h2d_wait_ms"],
+                    }
                 else:
                     sc = build_aging_handoff_qwen_schedule(
                         arm_lbl, k_refs, handoff_age_by_ref=h_by_ref,
@@ -1665,19 +2020,25 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     )
                     assert im_h is not None
                     qm_h = compute_image_metrics(nat_im, im_h, lpips_metric=lpips_m)
-                    aging_handoff_rows.append(
-                        {
-                            "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
-                            "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
-                            "lpips": round(float(qm_h["lpips"] or 0.0), 4),
-                            "psnr": round(float(qm_h["psnr"]), 3),
-                            "mac_speedup": round(float(st_h["theoretical_macs_speedup"]), 4),
-                            "e2e_speedup": round(nat_tot / max(1e-6, float(st_h["timings"]["total_request_s"])), 4),
-                            "cross_calls_needed": len(needed_calls),
-                            "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_calls) / max(1, full_cross_calls)), 2),
-                        }
-                    )
+                    h2d_mib_h, h2d_wait_h = _extract_h2d_metrics(st_h)
+                    h_row = {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
+                        "arm": arm_lbl, "handoff_age_by_ref": h_by_ref, "refresh_steps": [],
+                        "lpips": round(float(qm_h["lpips"] or 0.0), 4),
+                        "psnr": round(float(qm_h["psnr"]), 3),
+                        "mac_speedup": round(float(st_h["theoretical_macs_speedup"]), 4),
+                        "e2e_speedup": round(nat_tot / max(1e-6, float(st_h["timings"]["total_request_s"])), 4),
+                        "cross_calls_needed": len(needed_calls),
+                        "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_calls) / max(1, full_cross_calls)), 2),
+                        "h2d_mib": h2d_mib_h,
+                        "h2d_wait_ms": h2d_wait_h,
+                    }
                     clean_cuda(dev)
+                case_h_rows[h] = h_row
+                aging_handoff_rows.append(h_row)
+
+            cal_src_row = case_h_rows[h_cal]
+            aging_handoff_rows.append({**cal_src_row, "arm": "Handoff-Cal12", "selected_h_cal": h_cal})
 
             kv_pred_h = [
                 0 if co == 0 else (n_steps if co is None else max(0, co - 1))
@@ -1698,6 +2059,7 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
             )
             assert im_kvp is not None
             qm_kvp = compute_image_metrics(nat_im, im_kvp, lpips_metric=lpips_m)
+            h2d_mib_kvp, h2d_wait_kvp = _extract_h2d_metrics(st_kvp)
             aging_handoff_rows.append(
                 {
                     "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
@@ -1708,11 +2070,48 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     "e2e_speedup": round(nat_tot / max(1e-6, float(st_kvp["timings"]["total_request_s"])), 4),
                     "cross_calls_needed": len(needed_kvp),
                     "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_kvp) / max(1, full_cross_calls)), 2),
+                    "h2d_mib": h2d_mib_kvp,
+                    "h2d_wait_ms": h2d_wait_kvp,
                 }
             )
             clean_cuda(dev)
 
             mid_h_by_ref = [n_steps] * k_refs
+            matched_ref_start = max(1, std_start - 1)
+            matched_ref_anc = max(0, matched_ref_start - 1)
+            matched_ref_steps = (mid_refresh_step,) if matched_ref_start < mid_refresh_step < n_steps else ()
+            sc_mrm = build_aging_handoff_qwen_schedule(
+                "Within-MidRefresh-MatchedMAC", k_refs, handoff_age_by_ref=mid_h_by_ref,
+                start_step=matched_ref_start, within_anchor_step=matched_ref_anc,
+                refresh_steps=matched_ref_steps, steps=n_steps, branches=QWEN_BRANCHES,
+            )
+            needed_mrm = sc_mrm.cross_calls_needed()
+            has_c_mrm = len(needed_mrm) > 0
+            im_mrm, _, st_mrm = rt.generate(
+                imgs, s1, image_hashes=hashes, schedule=sc_mrm,
+                supply_mode=("async_h2d_int8" if has_c_mrm else "native"),
+                cross_bank=(cross_bank if has_c_mrm else None), packed_int8=has_c_mrm, seed=1,
+            )
+            assert im_mrm is not None
+            qm_mrm = compute_image_metrics(nat_im, im_mrm, lpips_metric=lpips_m)
+            h2d_mib_mrm, h2d_wait_mrm = _extract_h2d_metrics(st_mrm)
+            aging_handoff_rows.append(
+                {
+                    "case_id": c["id"], "k_refs": k_refs, "start_step": matched_ref_start,
+                    "arm": "Within-MidRefresh-MatchedMAC", "handoff_age_by_ref": mid_h_by_ref,
+                    "refresh_steps": list(matched_ref_steps),
+                    "lpips": round(float(qm_mrm["lpips"] or 0.0), 4),
+                    "psnr": round(float(qm_mrm["psnr"]), 3),
+                    "mac_speedup": round(float(st_mrm["theoretical_macs_speedup"]), 4),
+                    "e2e_speedup": round(nat_tot / max(1e-6, float(st_mrm["timings"]["total_request_s"])), 4),
+                    "cross_calls_needed": len(needed_mrm),
+                    "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_mrm) / max(1, full_cross_calls)), 2),
+                    "h2d_mib": h2d_mib_mrm,
+                    "h2d_wait_ms": h2d_wait_mrm,
+                }
+            )
+            clean_cuda(dev)
+
             sc_mr = build_aging_handoff_qwen_schedule(
                 "Within-MidRefresh", k_refs, handoff_age_by_ref=mid_h_by_ref,
                 start_step=std_start, within_anchor_step=within_anc,
@@ -1727,6 +2126,7 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
             )
             assert im_mr is not None
             qm_mr = compute_image_metrics(nat_im, im_mr, lpips_metric=lpips_m)
+            h2d_mib_mr, h2d_wait_mr = _extract_h2d_metrics(st_mr)
             aging_handoff_rows.append(
                 {
                     "case_id": c["id"], "k_refs": k_refs, "start_step": std_start,
@@ -1738,10 +2138,57 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
                     "e2e_speedup": round(nat_tot / max(1e-6, float(st_mr["timings"]["total_request_s"])), 4),
                     "cross_calls_needed": len(needed_mr),
                     "cross_ram_saving_pct": round(100.0 * (1.0 - len(needed_mr) / max(1, full_cross_calls)), 2),
+                    "h2d_mib": h2d_mib_mr,
+                    "h2d_wait_ms": h2d_wait_mr,
                 }
             )
             clean_cuda(dev)
 
+            for arm_on, cfg_on in (
+                ("Online-PerRef-h0", online_cfg_h0),
+                ("Online-PerRef-Aging-Cal12", online_cfg_aging),
+            ):
+                im_on, _, st_on = rt.generate(
+                    imgs, s1, image_hashes=hashes, schedule=nat_sched,
+                    supply_mode="async_h2d_int8", cross_bank=cross_bank, packed_int8=True,
+                    online_observer=make_gpu_observer(cfg_on, [sk0], k_refs, dev), seed=1,
+                )
+                assert im_on is not None
+                qm_on = compute_image_metrics(nat_im, im_on, lpips_metric=lpips_m)
+                h2d_mib_on, h2d_wait_on = _extract_h2d_metrics(st_on)
+                dec_on = st_on.get("online_decision") or {}
+                if isinstance(st_on.get("schedule_summary"), dict) and "cross_calls_needed" in st_on["schedule_summary"]:
+                    needed_on_n = int(st_on["schedule_summary"]["cross_calls_needed"])
+                else:
+                    frozen_dec_on = OnlineDecision(
+                        per_ref_scores={int(k): float(v) for k, v in (dec_on.get("per_ref_scores") or {}).items()},
+                        sensitive_ref=int(dec_on.get("sensitive_ref", 0)),
+                        heterogeneity_ratio=float(dec_on.get("heterogeneity_ratio", 1.0)),
+                        reuse_refs=tuple(int(x) for x in dec_on.get("reuse_refs", [])),
+                        fresh_refs=tuple(int(x) for x in dec_on.get("fresh_refs", [])),
+                        fallback_mode=dec_on.get("fallback_mode", "full_fresh"),
+                        selected_anchor_idx=int(dec_on.get("selected_anchor_idx", 0)),
+                    )
+                    needed_on_n = len(mutate_qwen_schedule_from_decision(nat_sched, frozen_dec_on, cfg_on).cross_calls_needed())
+                aging_handoff_rows.append(
+                    {
+                        "case_id": c["id"], "k_refs": k_refs, "start_step": int(cfg_on.reuse_start_cross),
+                        "arm": arm_on, "handoff_age": int(cfg_on.handoff_age),
+                        "handoff_age_by_ref": [], "refresh_steps": [],
+                        "fallback_mode": dec_on.get("fallback_mode"),
+                        "lpips": round(float(qm_on["lpips"] or 0.0), 4),
+                        "psnr": round(float(qm_on["psnr"]), 3),
+                        "mac_speedup": round(float(st_on["theoretical_macs_speedup"]), 4),
+                        "e2e_speedup": round(nat_tot / max(1e-6, float(st_on["timings"]["total_request_s"])), 4),
+                        "cross_calls_needed": needed_on_n,
+                        "cross_ram_saving_pct": round(100.0 * (1.0 - needed_on_n / max(1, full_cross_calls)), 2),
+                        "h2d_mib": h2d_mib_on,
+                        "h2d_wait_ms": h2d_wait_on,
+                    }
+                )
+                clean_cuda(dev)
+
+            sk0.clear()
             cross_bank.clear()
             clean_cuda(dev)
 
@@ -1764,6 +2211,7 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
         "model": "qwen-2509",
         "mode": mode,
         "gpu_idx": gpu_idx,
+        "online_cal_source": online_cal_src,
         "finished_at": utc_now(),
         "wall_seconds": round(wall_s, 2),
         "drift_summary": {
@@ -1776,6 +2224,7 @@ def _run_h8q_p0_mech_oracle(cfg: dict[str, Any]) -> dict[str, Any]:
         "oracle_summary": oracle_summary,
         "oracle_rows": oracle_rows,
         "kv_sketch_diagnostic": {"n_cases": len(kv_probe_rows), "top1_accuracy": kv_acc, "rows": kv_probe_rows},
+        "cal12_handoff_selection": cal12_handoff_selection,
         "aging_curve_rows": aging_curve_rows,
         "aging_handoff_rows": aging_handoff_rows,
         "aging_summary": aging_summary,

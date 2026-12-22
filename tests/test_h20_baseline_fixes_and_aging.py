@@ -885,3 +885,273 @@ def test_safetensors_header_preflight(tmp_path: Path) -> None:
     ok_tiny, msg_tiny = validate_safetensors_header(tiny_path)
     assert ok_tiny is False
     assert "too small" in msg_tiny
+
+
+# ---------------------------------------------------------------------------
+# 8. OnlineSelectorConfig.handoff_age & schedule mutators
+# ---------------------------------------------------------------------------
+
+
+def test_online_selector_handoff_age_and_mutators() -> None:
+    from h20_suite.omnigen2_runtime import build_omnigen2_schedule, mutate_omnigen2_schedule_from_decision
+    from h20_suite.online_selector import OnlineDecision, OnlineSelectorConfig
+    from h20_suite.qwen_runtime import build_qwen_schedule, mutate_qwen_schedule_from_decision
+
+    cfg_def = OnlineSelectorConfig(model="qwen", mode="cross", probe_step=7, probe_layers=(0, 1))
+    assert cfg_def.handoff_age == 0
+    assert cfg_def.to_dict()["handoff_age"] == 0
+    assert OnlineSelectorConfig.from_dict({k: v for k, v in cfg_def.to_dict().items() if k != "handoff_age"}).handoff_age == 0
+    assert OnlineSelectorConfig.from_dict({**cfg_def.to_dict(), "handoff_age": None}).handoff_age == 0
+    cfg_rt = OnlineSelectorConfig.from_dict({**cfg_def.to_dict(), "handoff_age": 4})
+    assert cfg_rt.handoff_age == 4
+
+    dec_reuse = OnlineDecision(
+        per_ref_scores={0: 0.1, 1: 0.1},
+        sensitive_ref=0,
+        heterogeneity_ratio=1.0,
+        reuse_refs=(0, 1),
+        fresh_refs=(),
+        fallback_mode="none",
+        selected_anchor_idx=0,
+    )
+    dec_l25 = OnlineDecision(
+        per_ref_scores={0: 0.1, 1: 0.1},
+        sensitive_ref=0,
+        heterogeneity_ratio=1.0,
+        reuse_refs=(0, 1),
+        fresh_refs=(),
+        fallback_mode="late25",
+        selected_anchor_idx=0,
+    )
+
+    # Qwen: normal reuse start=15, anchor=14; handoff_age=4 => steps 15..18 within(14), 19..27 cross(s)
+    q_base = build_qwen_schedule("Native", 2, steps=28, branches=2)
+    q_h0 = mutate_qwen_schedule_from_decision(
+        q_base, dec_reuse, OnlineSelectorConfig(model="qwen", mode="cross", probe_step=7, probe_layers=(0,), reuse_start_cross=15, within_anchor_step=14, handoff_age=0)
+    )
+    assert q_h0.bank_source == "same_asset"
+    assert all(q_h0.actions[s][0][0] == "cross" for s in range(15, 28))
+
+    q_h4 = mutate_qwen_schedule_from_decision(
+        q_base, dec_reuse, OnlineSelectorConfig(model="qwen", mode="cross", probe_step=7, probe_layers=(0,), reuse_start_cross=15, within_anchor_step=14, handoff_age=4)
+    )
+    assert q_h4.bank_source == "same_asset"
+    assert all(q_h4.actions[s][b][k] == "within" and q_h4.origins[s][b][k] == 14 for s in range(15, 19) for b in (0, 1) for k in (0, 1))
+    assert all(q_h4.actions[s][b][k] == "cross" and q_h4.origins[s][b][k] == s for s in range(19, 28) for b in (0, 1) for k in (0, 1))
+    assert q_h4.within_capture_refs_for_call(14 * 2) == (0, 1)
+
+    q_l25 = mutate_qwen_schedule_from_decision(
+        q_base, dec_l25, OnlineSelectorConfig(model="qwen", mode="cross", probe_step=7, probe_layers=(0,), reuse_start_cross=15, within_anchor_step=14, handoff_age=4)
+    )
+    assert all(q_l25.actions[s][0][0] == "within" and q_l25.origins[s][0][0] == 21 for s in range(22, 26))
+    assert all(q_l25.actions[s][0][0] == "cross" and q_l25.origins[s][0][0] == s for s in range(26, 28))
+    assert q_l25.within_capture_refs_for_call(21 * 2) == (0, 1)
+
+    # Full within via huge handoff_age drops bank_source to "none"
+    q_all_w = mutate_qwen_schedule_from_decision(
+        q_base, dec_reuse, OnlineSelectorConfig(model="qwen", mode="cross", probe_step=7, probe_layers=(0,), reuse_start_cross=15, within_anchor_step=14, handoff_age=50)
+    )
+    assert q_all_w.bank_source == "none"
+    assert q_all_w.cross_calls_needed() == ()
+
+    # H9QL smoke edge case: anc_s == probe_step (1 == 1) must NOT read uncaptured within_bank anchor
+    ql_smoke_base = build_qwen_schedule("Native", 2, steps=4, branches=1)
+    ql_smoke_mut = mutate_qwen_schedule_from_decision(
+        ql_smoke_base,
+        dec_reuse,
+        OnlineSelectorConfig(model="qwen", mode="cross", probe_step=1, probe_layers=(0,), reuse_start_cross=2, within_anchor_step=1, handoff_age=2),
+    )
+    assert all(ql_smoke_mut.actions[s][0][0] == "cross" for s in range(2, 4))
+    assert ql_smoke_mut.within_capture_refs_for_call(1) == ()
+
+    # OmniGen2: normal reuse start=14, anchor=13; late25 start=21, anchor=20
+    o_base = build_omnigen2_schedule("Native", 2, steps=28, branches=2)
+    o_h4 = mutate_omnigen2_schedule_from_decision(
+        o_base, dec_reuse, OnlineSelectorConfig(model="omnigen2", mode="cross", probe_step=7, probe_layers=(0,), reuse_start_cross=14, within_anchor_step=13, handoff_age=4)
+    )
+    assert o_h4.bank_source == "same_asset"
+    assert all(o_h4.actions[s][b][k] == "within" and o_h4.origins[s][b][k] == 13 for s in range(14, 18) for b in (0, 1) for k in (0, 1))
+    assert all(o_h4.actions[s][b][k] == "cross" and o_h4.origins[s][b][k] == s for s in range(18, 28) for b in (0, 1) for k in (0, 1))
+    assert o_h4.within_capture_refs_for_call(13 * 2) == (0, 1)
+
+    o_l25 = mutate_omnigen2_schedule_from_decision(
+        o_base, dec_l25, OnlineSelectorConfig(model="omnigen2", mode="cross", probe_step=7, probe_layers=(0,), reuse_start_cross=14, within_anchor_step=13, handoff_age=4)
+    )
+    assert all(o_l25.actions[s][0][0] == "within" and o_l25.origins[s][0][0] == 20 for s in range(21, 25))
+    assert all(o_l25.actions[s][0][0] == "cross" and o_l25.origins[s][0][0] == s for s in range(25, 28))
+    assert o_l25.within_capture_refs_for_call(20 * 2) == (0, 1)
+
+
+# ---------------------------------------------------------------------------
+# 9. Non-inferiority 3-way oracle gate & strict same-MAC delta
+# ---------------------------------------------------------------------------
+
+
+def test_3way_oracle_non_inferiority_gate_and_same_mac_delta() -> None:
+    from h20_suite.h8_p0_gates import _summarize_3way_oracle
+
+    # Case A: quality regression masked by budget slack => STAY_2WAY_CROSS_FRESH
+    rows_a = [
+        {"case_id": "c0", "ref_actions": ["cross", "fresh"], "lpips": 0.030, "mac_speedup": 1.20, "e2e_speedup": 1.20},
+        {"case_id": "c0", "ref_actions": ["cross", "within"], "lpips": 0.049, "mac_speedup": 1.24, "e2e_speedup": 1.24},
+    ]
+    res_a = _summarize_3way_oracle(rows_a)
+    assert res_a["gate_verdict"] == "STAY_2WAY_CROSS_FRESH"
+    assert res_a["by_budget"]["0.05"]["delta_mac_3way_vs_cf"] == 0.04
+    assert res_a["by_budget"]["0.05"]["delta_lpips_3way_vs_cf"] == 0.019
+    assert "delta_mac_3way_vs_cf_ci" in res_a["by_budget"]["0.05"]
+    assert "delta_lpips_3way_vs_cf_ci" in res_a["by_budget"]["0.05"]
+
+    # Case B: genuine non-inferior speedup => OPEN_3WAY_ROUTER
+    rows_b = [
+        {"case_id": "c0", "ref_actions": ["cross", "fresh"], "lpips": 0.030, "mac_speedup": 1.20, "e2e_speedup": 1.20},
+        {"case_id": "c0", "ref_actions": ["cross", "within"], "lpips": 0.032, "mac_speedup": 1.28, "e2e_speedup": 1.28},
+    ]
+    res_b = _summarize_3way_oracle(rows_b)
+    assert res_b["gate_verdict"] == "OPEN_3WAY_ROUTER"
+
+    # Case C: strict same-MAC quality gain => OPEN_3WAY_ROUTER with negative same_mac_delta_lpips
+    rows_c = [
+        {"case_id": "c0", "ref_actions": ["cross", "fresh"], "lpips": 0.035, "mac_speedup": 1.20, "e2e_speedup": 1.20},
+        {"case_id": "c0", "ref_actions": ["cross", "within"], "lpips": 0.022, "mac_speedup": 1.20, "e2e_speedup": 1.20},
+    ]
+    res_c = _summarize_3way_oracle(rows_c)
+    assert res_c["gate_verdict"] == "OPEN_3WAY_ROUTER"
+    assert res_c["by_budget"]["0.04"]["same_mac_delta_lpips_3way_vs_cf"] < 0.0
+
+    # Case D: masked strict same-MAC win when a slightly faster candidate also fits under budget
+    rows_d = [
+        {"case_id": "c0", "ref_actions": ["cross", "fresh"], "lpips": 0.035, "mac_speedup": 1.20, "e2e_speedup": 1.20},
+        {"case_id": "c0", "ref_actions": ["cross", "within"], "lpips": 0.015, "mac_speedup": 1.20, "e2e_speedup": 1.20},
+        {"case_id": "c0", "ref_actions": ["within", "within"], "lpips": 0.039, "mac_speedup": 1.22, "e2e_speedup": 1.22},
+    ]
+    res_d = _summarize_3way_oracle(rows_d)
+    assert res_d["gate_verdict"] == "OPEN_3WAY_ROUTER"
+    assert res_d["by_budget"]["0.04"]["same_mac_delta_lpips_3way_vs_cf"] == -0.02
+
+    # Case E: empty input does not crash
+    res_empty = _summarize_3way_oracle([])
+    assert res_empty["gate_verdict"] == "STAY_2WAY_CROSS_FRESH"
+
+
+# ---------------------------------------------------------------------------
+# 10. Per-branch aging curve, matched-MAC refresh parity & P0-7 H2D rendering
+# ---------------------------------------------------------------------------
+
+
+def test_per_branch_aging_curve_matched_mac_refresh_and_p0_7_h2d_rendering(tmp_path: Path) -> None:
+    from h20_suite.h8_p0_gates import _compute_aging_crossover_curve, _summarize_aging_crossover
+    from h20_suite.qwen_runtime import PreRopeQwenKVBank, build_aging_handoff_qwen_schedule
+    from scripts.summarize_h20_v2 import summarize_v2_run_directory
+
+    n_steps = 28
+    std_start = 15
+    within_anc = 14
+    mid_ref = 21
+    branches = 2
+    base_vec = torch.ones((1, 4, 4), dtype=torch.float32)
+
+    r0 = PreRopeQwenKVBank(payload_dtype="bf16", keep_on_device=False)
+    r1 = PreRopeQwenKVBank(payload_dtype="bf16", keep_on_device=False)
+    for b in range(branches):
+        r1.entries[(within_anc * branches + b, 0, 0)] = (base_vec.clone(), base_vec.clone())
+        for s in range(std_start, n_steps):
+            age = s - within_anc
+            r1_k = base_vec * (1.0 + 0.1 * age)
+            dc_scale = 0.25 if b == 0 else 0.15
+            r0_k = r1_k + base_vec * dc_scale
+            r1.entries[(s * branches + b, 0, 0)] = (r1_k, r1_k)
+            r0.entries[(s * branches + b, 0, 0)] = (r0_k, r0_k)
+
+    rows, per_ref_co = _compute_aging_crossover_curve(
+        r0, r1, case_id="c0", n_refs=1, probe_layers=(0,), branches=branches,
+        within_anchor_step=within_anc, std_start_step=std_start, n_steps=n_steps,
+        mid_refresh_step=mid_ref, eval_branches=(0, 1),
+    )
+    assert {r["branch"] for r in rows} == {0, 1}
+    assert 0 in per_ref_co
+
+    # Exact fresh-step parity: Within-MidRefresh-MatchedMAC vs Handoff-h4
+    sc_h4 = build_aging_handoff_qwen_schedule(
+        "Handoff-h4", 2, start_step=15, within_anchor_step=14, handoff_age_by_ref=[4, 4], steps=28, branches=2
+    )
+    sc_mm = build_aging_handoff_qwen_schedule(
+        "Within-MidRefresh-MatchedMAC", 2, start_step=14, within_anchor_step=13, handoff_age_by_ref=[28, 28], refresh_steps=(21,), steps=28, branches=2
+    )
+    fresh_h4 = sum(1 for s in range(28) if sc_h4.actions[s][0][0] == "fresh")
+    fresh_mm = sum(1 for s in range(28) if sc_mm.actions[s][0][0] == "fresh")
+    assert fresh_h4 == 15
+    assert fresh_mm == 15
+
+    # OmniGen2-28 & Qwen-Lightning-8 fresh-step parity + _extract_h2d_metrics no double-count
+    from h20_suite.h8_p0_gates import _extract_h2d_metrics
+    from h20_suite.omnigen2_runtime import build_aging_handoff_omnigen2_schedule
+
+    o_h4 = build_aging_handoff_omnigen2_schedule(
+        "Handoff-h4", 2, start_step=14, within_anchor_step=13, handoff_age_by_ref=[4, 4], steps=28, branches=2
+    )
+    o_mm = build_aging_handoff_omnigen2_schedule(
+        "Within-MidRefresh-MatchedMAC", 2, start_step=13, within_anchor_step=12, handoff_age_by_ref=[28, 28], refresh_steps=(21,), steps=28, branches=2
+    )
+    assert sum(1 for s in range(28) if o_h4.actions[s][0][0] == "fresh") == 14
+    assert sum(1 for s in range(28) if o_mm.actions[s][0][0] == "fresh") == 14
+
+    ql_h2 = build_aging_handoff_qwen_schedule(
+        "Handoff-h2", 2, start_step=4, within_anchor_step=3, handoff_age_by_ref=[2, 2], steps=8, branches=1
+    )
+    ql_mm = build_aging_handoff_qwen_schedule(
+        "Within-MidRefresh-MatchedMAC", 2, start_step=3, within_anchor_step=2, handoff_age_by_ref=[8, 8], refresh_steps=(6,), steps=8, branches=1
+    )
+    assert sum(1 for s in range(8) if ql_h2.actions[s][0][0] == "fresh") == 4
+    assert sum(1 for s in range(8) if ql_mm.actions[s][0][0] == "fresh") == 4
+
+    mib, wait_ms = _extract_h2d_metrics(
+        {"h2d_bytes": 10 * 1024 * 1024, "timings": {"h2d_sync_wait_s": 0.003}, "ring_profile": {"wait_event_s": 0.002}}
+    )
+    assert mib == 10.0
+    assert wait_ms == 3.0
+
+    handoff_rows = [
+        {"case_id": "c0", "arm": "Handoff-h0", "lpips": 0.045, "mac_speedup": 1.35, "e2e_speedup": 1.30, "cross_calls_needed": 26, "cross_ram_saving_pct": 0.0, "h2d_mib": 100.0, "h2d_wait_ms": 2.5},
+        {"case_id": "c0", "arm": "Handoff-Cal12", "lpips": 0.032, "mac_speedup": 1.35, "e2e_speedup": 1.31, "cross_calls_needed": 18, "cross_ram_saving_pct": 30.8, "h2d_mib": 68.0, "h2d_wait_ms": 1.6},
+        {"case_id": "c0", "arm": "Online-PerRef-Aging-Cal12", "lpips": 0.030, "mac_speedup": 1.28, "e2e_speedup": 1.25, "cross_calls_needed": 12, "cross_ram_saving_pct": 53.8, "h2d_mib": 44.0, "h2d_wait_ms": 1.1},
+    ]
+    asum = _summarize_aging_crossover(rows, handoff_rows)
+    assert set(asum["by_branch_age"].keys()) == {"b0", "b1"}
+    assert [a["arm"] for a in asum["handoff_by_arm"]] == ["Handoff-h0", "Handoff-Cal12", "Online-PerRef-Aging-Cal12"]
+    assert asum["handoff_by_arm"][1]["mean_h2d_mib"] == 68.0
+
+    shard_dir = tmp_path / "H8Q_p0_mech_oracle"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    (shard_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "gpu_idx": 0,
+                "wall_seconds": 1.0,
+                "cal12_handoff_selection": {"n_cal_cases": 4, "selected_h_cal": 4, "candidates": []},
+                "aging_summary": asum,
+                "oracle_summary": {
+                    "gate_verdict": "STAY_2WAY_CROSS_FRESH",
+                    "by_budget": {
+                        "0.05": {
+                            "n_cases": 1,
+                            "oracle_cross_fresh": {"mean_mac_speedup": 1.2, "mean_lpips": 0.03},
+                            "oracle_3way": {"mean_mac_speedup": 1.2, "mean_lpips": 0.03},
+                            "delta_mac_3way_vs_cf": 0.0,
+                            "delta_lpips_3way_vs_cf": 0.0,
+                            "same_mac_delta_lpips_3way_vs_cf": 0.0,
+                        }
+                    },
+                },
+                "drift_summary": {"mean_delta_c_k": 0.25},
+            }
+        ),
+        encoding="utf-8",
+    )
+    outputs = summarize_v2_run_directory(tmp_path)
+    p0_txt = (outputs.get("p0_gate_report") or (tmp_path / "P0_GATE_REPORT.md")).read_text(encoding="utf-8")
+    assert "Mean H2D(MiB)" in p0_txt
+    assert "H2D Wait(ms)" in p0_txt
+    assert "h_cal=4" in p0_txt
+    assert "b0" in p0_txt and "b1" in p0_txt

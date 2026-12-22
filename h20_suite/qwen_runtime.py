@@ -1089,18 +1089,26 @@ def mutate_qwen_schedule_from_decision(
         [list(base_schedule.origins[s][b]) for b in range(branches)] for s in range(steps)
     ]
 
+    h_age = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
+    has_cross = False
+
     if decision.fallback_mode != "full_fresh":
         if cfg.mode == "cross":
             late25_s = 22 if steps == TOTAL_STEPS else max(int(cfg.probe_step) + 1, (3 * steps) // 4)
             start_s = late25_s if decision.fallback_mode == "late25" else int(cfg.reuse_start_cross)
             stride = max(1, int(getattr(cfg, "anchor_step_stride", 1)))
+            anc_s = max(0, start_s - 1)
+            can_handoff_within = (h_age > 0) and (anc_s > int(cfg.probe_step))
             for s in range(start_s, steps):
-                orig_s = start_s + ((s - start_s) // stride) * stride
+                use_within = can_handoff_within and ((s - anc_s) <= h_age)
+                orig_s = anc_s if use_within else (start_s + ((s - start_s) // stride) * stride)
                 for b in range(branches):
                     for k in decision.reuse_refs:
                         if 0 <= k < n_refs:
-                            actions[s][b][k] = "cross"
+                            actions[s][b][k] = "within" if use_within else "cross"
                             origins[s][b][k] = orig_s
+                            if not use_within:
+                                has_cross = True
         else:
             anc_s = int(cfg.within_anchor_step)
             for s in range(anc_s + 1, steps):
@@ -1110,6 +1118,14 @@ def mutate_qwen_schedule_from_decision(
                             actions[s][b][k] = "within"
                             origins[s][b][k] = anc_s
 
+    bank_source = (
+        "same_asset"
+        if (
+            cfg.mode == "cross"
+            and (has_cross or (h_age == 0 and decision.fallback_mode != "full_fresh" and bool(decision.reuse_refs)))
+        )
+        else "none"
+    )
     return ArmSchedule(
         name=base_schedule.name,
         steps=steps,
@@ -1117,7 +1133,7 @@ def mutate_qwen_schedule_from_decision(
         n_refs=n_refs,
         actions=tuple(tuple(tuple(r) for r in sr) for sr in actions),
         origins=tuple(tuple(tuple(r) for r in sr) for sr in origins),
-        bank_source="none" if cfg.mode == "within" else "same_asset",
+        bank_source=bank_source,
         recompute_layers=base_schedule.recompute_layers,
         retire_steps_by_ref=base_schedule.retire_steps_by_ref,
     )

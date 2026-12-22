@@ -83,6 +83,7 @@ class OnlineSelectorConfig:
     within_anchor_step: int = 1
     structural_guard_policy: Literal["off", "slot_identity", "slot_and_drop", "strict_set"] = "slot_and_drop"
     anchor_step_stride: int = 1
+    handoff_age: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,6 +101,7 @@ class OnlineSelectorConfig:
             "within_anchor_step": int(self.within_anchor_step),
             "structural_guard_policy": self.structural_guard_policy,
             "anchor_step_stride": int(self.anchor_step_stride),
+            "handoff_age": int(self.handoff_age),
         }
 
     @classmethod
@@ -125,6 +127,7 @@ class OnlineSelectorConfig:
             ),
             structural_guard_policy=data.get("structural_guard_policy", "slot_and_drop"),
             anchor_step_stride=max(1, int(data.get("anchor_step_stride", 1))),
+            handoff_age=max(0, int(data.get("handoff_age", 0) or 0)),
         )
 
 

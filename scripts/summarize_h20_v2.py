@@ -1801,6 +1801,25 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                     f"- **Drift Decomposition**: `mean_delta_c_k={ds_d.get('mean_delta_c_k')}`, `mean_delta_t_anchor_k={ds_d.get('mean_delta_t_anchor_k')}`, `mean_delta_t_adj1_k={ds_d.get('mean_delta_t_adj1_k')}`",
                     f"- **3-Way Oracle Gate Verdict**: `{os_d.get('gate_verdict')}`",
                 ]
+                by_bud = os_d.get("by_budget") or {}
+                if isinstance(by_bud, dict) and by_bud:
+                    def _fmt_p0_ci(ci: Any) -> str:
+                        if not isinstance(ci, dict) or ci.get("ci_low") is None or ci.get("ci_high") is None:
+                            return ""
+                        return f" [{float(ci['ci_low']):+.4f}, {float(ci['ci_high']):+.4f}]"
+
+                    for b_key in sorted(by_bud.keys()):
+                        bo = by_bud.get(b_key) or {}
+                        parts = [
+                            f"dMAC={bo.get('delta_mac_3way_vs_cf')}{_fmt_p0_ci(bo.get('delta_mac_3way_vs_cf_ci'))}",
+                            f"dLPIPS={bo.get('delta_lpips_3way_vs_cf')}{_fmt_p0_ci(bo.get('delta_lpips_3way_vs_cf_ci'))}",
+                        ]
+                        if bo.get("same_mac_delta_lpips_3way_vs_cf") is not None:
+                            parts.append(
+                                f"sameMAC_dLPIPS={bo.get('same_mac_delta_lpips_3way_vs_cf')}"
+                                f"{_fmt_p0_ci(bo.get('same_mac_delta_lpips_3way_vs_cf_ci'))}"
+                            )
+                        sec.append(f"  - Budget `LPIPS<={b_key}` (3-way vs CF): " + " | ".join(parts))
                 kv_d = hm.get("kv_sketch_diagnostic") or {}
                 if kv_d.get("top1_accuracy"):
                     sec.append(f"- **Probe Top-1 Acc (K/V/KVmean/KVmax)**: `{kv_d.get('top1_accuracy')}` (`n={kv_d.get('n_cases')}`)")
@@ -1877,6 +1896,23 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                     f"`pct_never_crosses={cs.get('pct_never_crosses')}%`, "
                     f"`median_crossover_age_pos_only={cs.get('median_crossover_age')}`"
                 )
+                by_br = asum.get("by_branch_age") or {}
+                if isinstance(by_br, dict) and len(by_br) > 1:
+                    br_parts: list[str] = []
+                    for br_k in sorted(by_br.keys()):
+                        br_rows = by_br.get(br_k) or []
+                        if not br_rows:
+                            continue
+                        peak_pct = max(float(r.get("pct_cross_beats_within_k") or 0.0) for r in br_rows)
+                        age1 = next((r for r in br_rows if int(r.get("age", -1)) == 1), None)
+                        if age1 is not None:
+                            br_parts.append(
+                                f"{br_k}: age1 dT/dC={_fmt_opt(age1.get('mean_delta_t_k'), '.5f')}/{_fmt_opt(age1.get('mean_delta_c_k'), '.5f')}, peak_cross_win={peak_pct:.1f}%"
+                            )
+                        else:
+                            br_parts.append(f"{br_k}: peak_cross_win={peak_pct:.1f}%")
+                    if br_parts:
+                        sec_p6.append(f"  - Per-branch verification ({lbl_m}): " + " | ".join(br_parts))
                 for br in asum.get("by_age") or []:
                     by_age_rows_md.append(
                         f"| {lbl_m} | {br.get('age')} | {br.get('n')} | "
@@ -1915,7 +1951,14 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
             md.extend(sec_p6)
 
             handoff_rows_md: list[str] = []
+            cal12_sel_lines: list[str] = []
             for _, lbl_m, hm in aging_models:
+                cal_sel = hm.get("cal12_handoff_selection") or {}
+                if isinstance(cal_sel, dict) and cal_sel.get("selected_h_cal") is not None:
+                    cal12_sel_lines.append(
+                        f"- **{lbl_m} Cal12 Handoff Selection**: `h_cal={cal_sel.get('selected_h_cal')}` "
+                        f"(`n_cal={cal_sel.get('n_cal_cases')}`, `candidates={cal_sel.get('candidates')}`)"
+                    )
                 asum = hm["aging_summary"]
                 for hr in asum.get("handoff_by_arm") or []:
                     handoff_rows_md.append(
@@ -1925,16 +1968,20 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                         f"{_fmt_opt(hr.get('mean_mac_speedup'), '.3f', 'x')} | "
                         f"{_fmt_opt(hr.get('mean_e2e_speedup'), '.3f', 'x')} | "
                         f"{_fmt_opt(hr.get('mean_cross_calls_needed'), '.1f')} | "
-                        f"{_fmt_opt(hr.get('mean_cross_ram_saving_pct'), '.1f', '%')} |"
+                        f"{_fmt_opt(hr.get('mean_cross_ram_saving_pct'), '.1f', '%')} | "
+                        f"{_fmt_opt(hr.get('mean_h2d_mib'), '.2f')} | "
+                        f"{_fmt_opt(hr.get('mean_h2d_wait_ms'), '.2f')} |"
                     )
             if handoff_rows_md:
                 sec_p7 = [
                     "## P0-7. Within→Cross Age-Handoff Verification (Matched-MAC + Post-Hoc Oracle & +1-Refresh Control)",
                     "",
-                    "> Note: `Handoff-h*` are fixed matched-MAC handoff policies; `Handoff-KVPred-Oracle` uses future probe KV trajectories (post-hoc diagnostic); `Within-MidRefresh` adds +1 extra refresh step (not matched-MAC).",
+                    "> Note: `Handoff-h*` are fixed matched-MAC handoff policies; `Handoff-Cal12` applies the frozen stratified Cal4 (`K=2,3` from `multiref_cal12`) handoff age on Val12; `Handoff-KVPred-Oracle` uses future probe KV trajectories (post-hoc diagnostic); `Within-MidRefresh-MatchedMAC` matches fresh-step count via an earlier start + mid refresh while `Within-MidRefresh` adds +1 extra refresh step; `Online-PerRef-h0` vs `Online-PerRef-Aging-Cal12` compare live online gating with and without `handoff_age`.",
                     "",
-                    "| Model | Arm | N | Mean LPIPS | <=0.05 | MAC Spd | E2E Spd | Cross Calls | Cross-RAM Saved% |",
-                    "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+                    *cal12_sel_lines,
+                    *(["", ] if cal12_sel_lines else []),
+                    "| Model | Arm | N | Mean LPIPS | <=0.05 | MAC Spd | E2E Spd | Cross Calls | Cross-RAM Saved% | Mean H2D(MiB) | H2D Wait(ms) |",
+                    "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
                     *handoff_rows_md,
                     "",
                 ]
