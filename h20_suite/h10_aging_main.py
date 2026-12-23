@@ -226,6 +226,7 @@ def _decision_from_stats(st: dict[str, Any]) -> OnlineDecision:
         fresh_refs=tuple(int(x) for x in dec.get("fresh_refs", [])),
         fallback_mode=str(dec.get("fallback_mode", "full_fresh")),
         selected_anchor_idx=int(dec.get("selected_anchor_idx", 0)),
+        fallback_reason=str(dec.get("fallback_reason") or "none"),
     )
 
 
@@ -278,6 +279,33 @@ def _annotate_aging_row(
     bank_int8_mib: float,
 ) -> dict[str, Any]:
     h2d_mib, h2d_wait_ms = _extract_h2d_metrics(cand_st)
+    dec = cand_st.get("online_decision") or {}
+    row.setdefault("fallback_reason", str(dec.get("fallback_reason") or "none"))
+    aa = cand_st.get("action_audit")
+    if isinstance(aa, dict):
+        if "action_audit" not in row:
+            row["action_audit"] = dict(aa)
+        for ak in (
+            "n_fresh_steps",
+            "n_within_steps",
+            "n_cross_steps",
+            "n_refresh_steps",
+            "n_noisy_skipped_sites",
+            "n_noisy_skipped_blocks",
+            "n_late_cfg_skipped_steps",
+        ):
+            if ak in aa and ak not in row:
+                row[ak] = aa[ak]
+    for clip_key in (
+        "clip_t_native",
+        "clip_t_cand",
+        "mean_ref_clip_i_native",
+        "mean_ref_clip_i_cand",
+        "min_ref_clip_i_native",
+        "min_ref_clip_i_cand",
+        "clip_sim_to_native",
+    ):
+        row.setdefault(clip_key, None)
     row["model"] = model_key
     row["handoff_age"] = int(h_cal)
     row["native_total_request_s"] = round(float(nat_tot), 4)

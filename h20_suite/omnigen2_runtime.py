@@ -33,6 +33,11 @@ from .fused_int8_rope import (
     triton_int8_dequant_rope_k_and_v_scatter,
 )
 from .metrics import rgb_sha256
+from .noisy_ffn_skip import (
+    LateCFGExtrapolationConfig,
+    LateCFGExtrapolationState,
+    WholeSiteNoisyFFNController,
+)
 from .naive_baselines import (
     DBCacheBranchState,
     DBCacheConfig,
@@ -52,6 +57,7 @@ from .online_selector import (
     apply_structural_guard_to_decision,
     compute_bank_version,
     evaluate_structural_guard,
+    resolve_per_ref_aging_params,
 )
 from .qwen_runtime import ArmSchedule, QwenZeroDriftFrontendCache, install_vit_cache_hook
 from .teacache_baseline import LINEAR_TEACACHE_COEFFS, TeaCacheBranchState, TeaCacheStats, _should_compute_teacache
@@ -394,31 +400,74 @@ def mutate_omnigen2_schedule_from_decision(
     actions = [[list(r) for r in sr] for sr in base_schedule.actions]
     origins = [[list(r) for r in sr] for sr in base_schedule.origins]
 
-    h_age = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
-    has_cross = False
-    late25_s = OMNIGEN2_LATE25_START_STEP if steps == OMNIGEN2_NUM_STEPS else max(1, (3 * steps) // 4)
-    start_step = max(
-        int(cfg.probe_step) + 1,
-        late25_s if decision.fallback_mode == "late25" else int(cfg.reuse_start_cross),
+    refresh_steps = tuple(
+        sorted({int(r) for r in (getattr(cfg, "refresh_steps", ()) or ()) if 0 <= int(r) < steps})
     )
-    anchor_step = min(int(cfg.within_anchor_step), start_step - 1) if start_step > 0 else 0
-    handoff_anc = max(0, start_step - 1)
-    can_handoff_within = (h_age > 0) and (handoff_anc > int(cfg.probe_step))
-    for s in range(start_step, steps):
-        if cfg.mode == "within":
-            act, orig = "within", anchor_step
-        elif can_handoff_within and (s - handoff_anc) <= h_age:
-            act, orig = "within", handoff_anc
-        else:
-            act, orig = "cross", s
-            has_cross = True
-        for b in range(branches):
-            for rk in decision.reuse_refs:
-                if 0 <= int(rk) < n_refs:
-                    actions[s][b][int(rk)] = act
-                    origins[s][b][int(rk)] = orig
+    refresh_set = set(refresh_steps)
+    h_age = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
+    stride = max(1, int(getattr(cfg, "anchor_step_stride", 1)))
+    has_cross = False
+    has_within = False
 
-    bank_source = "same_asset" if (cfg.mode == "cross" and (has_cross or h_age == 0)) else "none"
+    if cfg.mode == "cross":
+        late25_s = OMNIGEN2_LATE25_START_STEP if steps == OMNIGEN2_NUM_STEPS else max(int(cfg.probe_step) + 1, (3 * steps) // 4)
+        start_step_by_ref, handoff_age_by_ref = resolve_per_ref_aging_params(decision, cfg, n_refs)
+        for raw_k in decision.reuse_refs:
+            k = int(raw_k)
+            if not (0 <= k < n_refs):
+                continue
+            if decision.fallback_mode == "late25":
+                start_s_k = max(int(cfg.probe_step) + 1, late25_s)
+            else:
+                start_s_k = max(int(cfg.probe_step) + 1, int(start_step_by_ref.get(k, cfg.reuse_start_cross)))
+            start_s_k = max(0, min(start_s_k, steps))
+            h_k = max(0, int(handoff_age_by_ref.get(k, h_age)))
+            cur_anchor_k = max(0, start_s_k - 1)
+            for s in range(start_s_k, steps):
+                if s in refresh_set:
+                    for b in range(branches):
+                        actions[s][b][k] = "fresh"
+                        origins[s][b][k] = None
+                    cur_anchor_k = s
+                    continue
+                age = s - cur_anchor_k
+                if h_k > 0 and cur_anchor_k >= int(cfg.probe_step) and 1 <= age <= h_k:
+                    has_within = True
+                    for b in range(branches):
+                        actions[s][b][k] = "within"
+                        origins[s][b][k] = cur_anchor_k
+                else:
+                    has_cross = True
+                    orig_s = s if stride == 1 else (start_s_k + ((s - start_s_k) // stride) * stride)
+                    for b in range(branches):
+                        actions[s][b][k] = "cross"
+                        origins[s][b][k] = orig_s
+    else:
+        anc_s = int(cfg.within_anchor_step)
+        cur_anchor = anc_s
+        for s in range(anc_s + 1, steps):
+            if s in refresh_set:
+                for b in range(branches):
+                    for raw_k in decision.reuse_refs:
+                        k = int(raw_k)
+                        if 0 <= k < n_refs:
+                            actions[s][b][k] = "fresh"
+                            origins[s][b][k] = None
+                cur_anchor = s
+                continue
+            has_within = True
+            for b in range(branches):
+                for raw_k in decision.reuse_refs:
+                    k = int(raw_k)
+                    if 0 <= k < n_refs:
+                        actions[s][b][k] = "within"
+                        origins[s][b][k] = cur_anchor
+
+    bank_source = (
+        "same_asset"
+        if (cfg.mode == "cross" and (has_cross or (h_age == 0 and not has_within)))
+        else "none"
+    )
     return ArmSchedule(
         name=f"{base_schedule.name}+{cfg.mode}_{decision.fallback_mode}",
         steps=steps,
@@ -730,6 +779,8 @@ class _OmniGen2RunCtx:
         packed_int8: bool,
         capture_sketch_bank: GpuSketchBank | None = None,
         online_observer: GpuOnlineDriftObserver | None = None,
+        proactive_within_capture_steps: frozenset[int] = frozenset(),
+        noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None,
         resident_gpu_bank: dict[tuple[int, int, int], Any] | None = None,
         ring_buf: BoundedPinnedRingBuffer | None = None,
         slot_pool: LastReaderSlotPool | None = None,
@@ -755,6 +806,13 @@ class _OmniGen2RunCtx:
         self.packed_int8 = bool(packed_int8)
         self.capture_sketch_bank = capture_sketch_bank
         self.online_observer = online_observer
+        self.proactive_within_capture_steps = frozenset(int(s) for s in proactive_within_capture_steps)
+        self.noisy_ffn_ctrl = noisy_ffn_ctrl
+        self.ffn_row_macs_by_layer: dict[int, int] = {}
+        self.cur_sigma: float = 0.0
+        self.actual_within_anchor_captures_set: set[tuple[int, int, int]] = set()
+        self.actual_within_origins_read: set[int] = set()
+        self.actual_cross_origins_read: set[int] = set()
         self.q_heads = int(q_heads)
         self.kv_heads = int(kv_heads)
         self.head_dim = int(head_dim)
@@ -834,6 +892,8 @@ def _omnigen2_joint_block_sca(
     # Capture Pre-RoPE K/V & sketch/drift BEFORE RoPE rotation
     need_cross = ctx.capture_bank is not None and call in ctx.capture_calls
     within_needed = set(ctx.schedule.within_capture_refs_for_call(call))
+    if step in ctx.proactive_within_capture_steps:
+        within_needed.update(kind_id for kind, kind_id, _, _ in ctx.active_spans if kind == "ref")
     need_sketch = (
         ctx.capture_sketch_bank is not None
         and branch == 0
@@ -856,6 +916,7 @@ def _omnigen2_joint_block_sca(
                 ctx.capture_bank.put_from_device(call, layer_idx, ref_id, kk_pre, vv_raw, copy_stream=ctx.capture_stream)
             if ref_id in within_needed:
                 ctx.within_bank.put_from_device(call, layer_idx, ref_id, kk_pre, vv_raw, copy_stream=None)
+                ctx.actual_within_anchor_captures_set.add((int(step), int(branch), int(ref_id)))
             if need_sketch and ctx.capture_sketch_bank is not None:
                 ctx.capture_sketch_bank.put_from_device(layer_idx, ref_id, kk_pre)
             if need_obs and ctx.online_observer is not None:
@@ -912,6 +973,11 @@ def _omnigen2_joint_block_sca(
                 v_buf[:, dst_s:dst_e].copy_(v_act[:, a_s:a_e])
 
             for ref_k, kind, src_call in cached_specs:
+                orig_step = int(src_call) // ctx.schedule.branches
+                if kind == "within":
+                    ctx.actual_within_origins_read.add(orig_step)
+                elif kind == "cross":
+                    ctx.actual_cross_origins_read.add(orig_step)
                 dst_s, _ = ctx.ref_spans[ref_k]
                 pkey = (src_call, layer_idx, ref_k)
                 if ctx.supply_mode == "resident":
@@ -985,6 +1051,11 @@ def _omnigen2_joint_block_sca(
                 v_parts.append(v_act[:, a_s:a_e])
                 continue
             kind, src_call = cached_map[rk]
+            orig_step = int(src_call) // ctx.schedule.branches
+            if kind == "within":
+                ctx.actual_within_origins_read.add(orig_step)
+            elif kind == "cross":
+                ctx.actual_cross_origins_read.add(orig_step)
             r_s, r_e = ctx.ref_spans[rk]
             if kind == "within":
                 k_pre, v_raw = ctx.within_bank.entries[(src_call, layer_idx, rk)]
@@ -1048,12 +1119,80 @@ def _omnigen2_joint_block_sca(
     attn_out = attn.to_out[1](attn.to_out[0](attn_out))
     if block.modulation:
         active_hs = active_hs + gate_msa.unsqueeze(1).tanh() * block.norm2(attn_out)
-        mlp_out = block.feed_forward(block.ffn_norm1(active_hs) * (1 + scale_mlp.unsqueeze(1)))
-        active_hs = active_hs + gate_mlp.unsqueeze(1).tanh() * block.ffn_norm2(mlp_out)
+        ffn_in = block.ffn_norm1(active_hs) * (1 + scale_mlp.unsqueeze(1))
     else:
         active_hs = active_hs + block.norm2(attn_out)
-        mlp_out = block.feed_forward(block.ffn_norm1(active_hs))
-        active_hs = active_hs + block.ffn_norm2(mlp_out)
+        ffn_in = block.ffn_norm1(active_hs)
+
+    nctrl = ctx.noisy_ffn_ctrl
+    sigma_val = float(ctx.cur_sigma)
+    n_text = int(ctx.cap_len)
+    n_noisy = int(ctx.img_len)
+    has_fresh_refs = any(kind == "ref" for kind, _, _, _ in ctx.active_spans)
+
+    if nctrl is not None and not nctrl.profiling and nctrl.should_skip(step, branch, layer_idx):
+        ffn_row_macs = ctx.ffn_row_macs_by_layer.get(layer_idx)
+        if ffn_row_macs is None:
+            ffn_row_macs = sum(
+                int(m.in_features) * int(m.out_features)
+                for m in block.feed_forward.modules()
+                if isinstance(m, torch.nn.Linear)
+            )
+            ctx.ffn_row_macs_by_layer[layer_idx] = ffn_row_macs
+        if nctrl.cfg.mode == "full_seq":
+            pred_tn = nctrl.reconstruct(
+                branch,
+                layer_idx,
+                sigma_val,
+                whole_mlp_bypassed=(not has_fresh_refs),
+                n_rows=(n_text + n_noisy),
+                ffn_row_macs=ffn_row_macs,
+                step_idx=step,
+            )
+            if not has_fresh_refs and int(active_hs.shape[1]) == (n_text + n_noisy):
+                ffn_pre_gate = pred_tn
+            else:
+                pred_txt = pred_tn[:, :n_text]
+                pred_noisy = pred_tn[:, n_text:]
+                fresh_in = ffn_in[:, n_text : int(ffn_in.shape[1]) - n_noisy]
+                if int(fresh_in.shape[1]) > 0:
+                    fresh_ffn = block.ffn_norm2(block.feed_forward(fresh_in))
+                    ffn_pre_gate = torch.cat([pred_txt, fresh_ffn, pred_noisy], dim=1)
+                else:
+                    ffn_pre_gate = torch.cat([pred_txt, pred_noisy], dim=1)
+        else:
+            noisy_ffn = nctrl.reconstruct(
+                branch,
+                layer_idx,
+                sigma_val,
+                whole_mlp_bypassed=False,
+                n_rows=n_noisy,
+                ffn_row_macs=ffn_row_macs,
+                step_idx=step,
+            )
+            prefix_in = ffn_in[:, : int(ffn_in.shape[1]) - n_noisy]
+            if int(prefix_in.shape[1]) > 0:
+                prefix_ffn = block.ffn_norm2(block.feed_forward(prefix_in))
+                ffn_pre_gate = torch.cat([prefix_ffn, noisy_ffn], dim=1)
+            else:
+                ffn_pre_gate = noisy_ffn
+    else:
+        ffn_pre_gate = block.ffn_norm2(block.feed_forward(ffn_in))
+        if nctrl is not None:
+            obs_tensor = (
+                torch.cat([ffn_pre_gate[:, :n_text], ffn_pre_gate[:, -n_noisy:]], dim=1)
+                if nctrl.cfg.mode == "full_seq"
+                else ffn_pre_gate[:, -n_noisy:]
+            )
+            if nctrl.profiling:
+                nctrl.profile_observe(step, branch, layer_idx, sigma_val, obs_tensor)
+            elif nctrl.should_observe(step, branch, layer_idx):
+                nctrl.record_anchor(branch, layer_idx, sigma_val, obs_tensor)
+
+    if block.modulation:
+        active_hs = active_hs + gate_mlp.unsqueeze(1).tanh() * ffn_pre_gate
+    else:
+        active_hs = active_hs + ffn_pre_gate
     return active_hs
 
 
@@ -1088,6 +1227,7 @@ class PerRefOmniGen2SCARuntime:
         self.head_dim = int(bundle.transformer.config.hidden_size) // self.q_heads
         self._active_ctx: _OmniGen2RunCtx | None = None
         self._dbcache_ctrl: dict[str, Any] | None = None
+        self._teacache_ctrl: dict[str, Any] | None = None
 
     @staticmethod
     def _ensure_div16_rgb(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
@@ -1288,6 +1428,67 @@ class PerRefOmniGen2SCARuntime:
             dc_state.cnt += 1
             return cur_x
 
+        def _run_layers_teacache(
+            hidden_states_in: torch.Tensor,
+            layer_fn: Callable[[int, torch.Tensor], torch.Tensor],
+            *,
+            temb: torch.Tensor,
+            branch_key: str,
+            ntail: int,
+            active_sig: Any,
+            force_compute: bool = False,
+            on_skip_fn: Callable[[], None] | None = None,
+        ) -> torch.Tensor:
+            n_layers = len(tr.layers)
+            tc_ctrl = self._teacache_ctrl
+            if tc_ctrl is None:
+                cur_x = hidden_states_in
+                for l_i in range(n_layers):
+                    cur_x = layer_fn(l_i, cur_x)
+                return cur_x
+
+            tc_stats: TeaCacheStats = tc_ctrl["stats"]
+            tc_state = tc_stats.branches.setdefault(branch_key, TeaCacheBranchState())
+            last_sigs = tc_ctrl.setdefault("last_sigs", {})
+            if active_sig is not None:
+                prev_sig = last_sigs.get(branch_key)
+                if prev_sig is not None and active_sig != prev_sig:
+                    tc_state.prev_modulated_input = None
+                    tc_state.prev_residual = None
+                    tc_state.accumulated_rel_l1 = 0.0
+                last_sigs[branch_key] = active_sig
+
+            blk0 = tr.layers[0]
+            mod_inp = blk0.norm1(hidden_states_in, temb)[0] if blk0.modulation else blk0.norm1(hidden_states_in)
+            mod_cmp = mod_inp[:, -int(ntail) :] if (0 < int(ntail) < int(mod_inp.shape[1])) else mod_inp
+            if force_compute:
+                tc_state.prev_residual = None
+                tc_state.accumulated_rel_l1 = 0.0
+            should_compute = _should_compute_teacache(
+                tc_state,
+                mod_cmp,
+                rescale_fn=tc_ctrl["rescale_fn"],
+                rel_l1_thresh=float(tc_ctrl["rel_l1_thresh"]),
+                total_steps=int(tc_ctrl.get("num_steps", OMNIGEN2_NUM_STEPS)),
+            )
+            if (
+                not should_compute
+                and tc_state.prev_residual is not None
+                and tuple(tc_state.prev_residual.shape) == tuple(hidden_states_in.shape)
+            ):
+                if on_skip_fn is not None:
+                    on_skip_fn()
+                cur_x = hidden_states_in + tc_state.prev_residual
+            else:
+                cur_x = hidden_states_in
+                for l_i in range(n_layers):
+                    cur_x = layer_fn(l_i, cur_x)
+                tc_state.prev_residual = (cur_x - hidden_states_in).detach()
+
+            tc_state.prev_modulated_input = mod_cmp.detach()
+            tc_state.cnt += 1
+            return cur_x
+
         def _sca_tr_forward(
             hidden_states: torch.Tensor | list[torch.Tensor],
             timestep: torch.Tensor,
@@ -1300,7 +1501,7 @@ class PerRefOmniGen2SCARuntime:
         ):
             # Branches without reference images (e.g., full_uncond in 3-branch CFG)
             if ref_image_hidden_states is None:
-                if self._dbcache_ctrl is None:
+                if self._dbcache_ctrl is None and self._teacache_ctrl is None:
                     ctx.bypass_sca = True
                     try:
                         return orig_fwd(
@@ -1344,16 +1545,84 @@ class PerRefOmniGen2SCARuntime:
                     mask_u[i_u, :sl_u] = True
                     joint_u[i_u, :esl_u] = txt_u[i_u, :esl_u]
                     joint_u[i_u, esl_u:sl_u] = comb_u[i_u, : sl_u - esl_u]
-                b2_state = self._dbcache_ctrl["stats"].branches.get("b2")
-                b2_step = b2_state.cnt if b2_state is not None else 0
-                joint_u = _run_layers_dbcache(
-                    joint_u,
-                    lambda li, hx: tr.layers[li](hx, mask_u, full_rot_u, temb_u),
-                    branch_key="b2",
-                    ntail=int(l_img_u[0]),
-                    active_sig="no_ref",
-                    force_compute=(b2_step in self._dbcache_ctrl.get("force_steps", frozenset())),
-                )
+                if self._dbcache_ctrl is not None:
+                    b2_state = self._dbcache_ctrl["stats"].branches.get("b2")
+                    b2_step = b2_state.cnt if b2_state is not None else 0
+                    fn_b_u = max(1, min(int(self._dbcache_ctrl["cfg"].fn_blocks), max(1, len(tr.layers) - 1)))
+                    bn_b_u = max(0, min(int(self._dbcache_ctrl["cfg"].bn_blocks), max(0, len(tr.layers) - fn_b_u)))
+                    mn_b_u = max(0, len(tr.layers) - fn_b_u - bn_b_u)
+                    b2_layer_mac = int(
+                        per_ref_omnigen2_call_macs(
+                            tr,
+                            n_text=int(enc_sl_u[0]),
+                            n_noisy=int(l_img_u[0]),
+                            ref_tokens=[],
+                            fresh_refs=[],
+                            retired_refs=(),
+                            has_refs=False,
+                        )["per_joint_layer"]
+                    )
+
+                    def _on_skip_b2() -> None:
+                        self._dbcache_ctrl["omitted_n2_macs"] = int(
+                            self._dbcache_ctrl.get("omitted_n2_macs", 0)
+                        ) + int(mn_b_u * b2_layer_mac)
+
+                    joint_u = _run_layers_dbcache(
+                        joint_u,
+                        lambda li, hx: tr.layers[li](hx, mask_u, full_rot_u, temb_u),
+                        branch_key="b2",
+                        ntail=int(l_img_u[0]),
+                        active_sig="no_ref",
+                        force_compute=(b2_step in self._dbcache_ctrl.get("force_steps", frozenset())),
+                        on_skip_fn=_on_skip_b2,
+                    )
+                else:
+                    assert self._teacache_ctrl is not None
+                    tc_stats_u: TeaCacheStats = self._teacache_ctrl["stats"]
+                    tc_state_u = tc_stats_u.branches.setdefault("b2", TeaCacheBranchState())
+                    b2_step = tc_state_u.cnt
+                    blk0_u = tr.layers[0]
+                    mod_inp_u = blk0_u.norm1(joint_u, temb_u)[0] if blk0_u.modulation else blk0_u.norm1(joint_u)
+                    n_tail_u = int(l_img_u[0])
+                    mod_cmp_u = mod_inp_u[:, -n_tail_u:] if 0 < n_tail_u < int(mod_inp_u.shape[1]) else mod_inp_u
+                    if b2_step in self._teacache_ctrl.get("force_steps", frozenset()):
+                        tc_state_u.prev_residual = None
+                        tc_state_u.accumulated_rel_l1 = 0.0
+                    should_u = _should_compute_teacache(
+                        tc_state_u,
+                        mod_cmp_u,
+                        rescale_fn=self._teacache_ctrl["rescale_fn"],
+                        rel_l1_thresh=float(self._teacache_ctrl["rel_l1_thresh"]),
+                        total_steps=int(self._teacache_ctrl.get("num_steps", OMNIGEN2_NUM_STEPS)),
+                    )
+                    if (
+                        not should_u
+                        and tc_state_u.prev_residual is not None
+                        and tuple(tc_state_u.prev_residual.shape) == tuple(joint_u.shape)
+                    ):
+                        b2_layer_mac = int(
+                            per_ref_omnigen2_call_macs(
+                                tr,
+                                n_text=int(enc_sl_u[0]),
+                                n_noisy=int(l_img_u[0]),
+                                ref_tokens=[],
+                                fresh_refs=[],
+                                retired_refs=(),
+                                has_refs=False,
+                            )["per_joint_layer"]
+                        )
+                        self._teacache_ctrl["omitted_n2_macs"] = int(
+                            self._teacache_ctrl.get("omitted_n2_macs", 0)
+                        ) + int(len(tr.layers) * b2_layer_mac)
+                        joint_u = joint_u + tc_state_u.prev_residual
+                    else:
+                        ori_u = joint_u
+                        for li in range(len(tr.layers)):
+                            joint_u = tr.layers[li](joint_u, mask_u, full_rot_u, temb_u)
+                        tc_state_u.prev_residual = (joint_u - ori_u).detach()
+                    tc_state_u.prev_modulated_input = mod_cmp_u.detach()
+                    tc_state_u.cnt += 1
                 joint_u = tr.norm_out(joint_u, temb_u)
                 p_u = int(tr.config.patch_size)
                 outs_u = [
@@ -1372,19 +1641,22 @@ class PerRefOmniGen2SCARuntime:
 
             ctx.call += 1
             call = ctx.call
+            ctx.cur_sigma = float(timestep.flatten()[0].item())
             step_idx = call // max(1, ctx.schedule.branches)
             br_idx = call % max(1, ctx.schedule.branches)
             is_tensor_in = isinstance(hidden_states, torch.Tensor)
             hs_list = [h for h in hidden_states] if is_tensor_in else list(hidden_states)
             device = hs_list[0].device
 
-            # Exact fast passthrough when no SCA, capture, sketch, observer, or DBCache operation applies.
-            if self._dbcache_ctrl is None:
+            # Exact fast passthrough when no SCA, capture, sketch, observer, N1, or temporal cache applies.
+            if self._dbcache_ctrl is None and self._teacache_ctrl is None:
                 has_cached_or_retired = bool(ctx.schedule.retired_refs_for_call(call)) or any(
                     ctx.schedule.cached_refs_for_call(call, l_i) for l_i in range(len(tr.layers))
                 )
                 want_cross_cap = ctx.capture_bank is not None and call in ctx.capture_calls
-                want_within_cap = bool(ctx.schedule.within_capture_refs_for_call(call))
+                want_within_cap = bool(ctx.schedule.within_capture_refs_for_call(call)) or (
+                    step_idx in ctx.proactive_within_capture_steps
+                )
                 want_sketch_cap = (
                     ctx.capture_sketch_bank is not None
                     and br_idx == 0
@@ -1395,7 +1667,22 @@ class PerRefOmniGen2SCARuntime:
                     and br_idx == 0
                     and step_idx == ctx.online_observer.probe_step
                 )
-                if not (has_cached_or_retired or want_cross_cap or want_within_cap or want_sketch_cap or want_obs_probe):
+                want_noisy_ffn = ctx.noisy_ffn_ctrl is not None and (
+                    ctx.noisy_ffn_ctrl.profiling
+                    or any(
+                        ctx.noisy_ffn_ctrl.should_observe(step_idx, br_idx, l_i)
+                        or ctx.noisy_ffn_ctrl.should_skip(step_idx, br_idx, l_i)
+                        for l_i in range(len(tr.layers))
+                    )
+                )
+                if not (
+                    has_cached_or_retired
+                    or want_cross_cap
+                    or want_within_cap
+                    or want_sketch_cap
+                    or want_obs_probe
+                    or want_noisy_ffn
+                ):
                     if br_idx not in ctx.branch_cap_lens:
                         ctx.branch_cap_lens[br_idx] = int(text_attention_mask[0].sum().item())
                     cap_len_p = ctx.branch_cap_lens[br_idx]
@@ -1606,24 +1893,58 @@ class PerRefOmniGen2SCARuntime:
                     (ctx.capture_bank is not None and call in ctx.capture_calls)
                     or (ctx.online_observer is not None and step_idx == ctx.online_observer.probe_step)
                     or bool(ctx.schedule.within_capture_refs_for_call(call))
+                    or (step_idx in ctx.proactive_within_capture_steps)
                 )
-                force_db = any_cap or (
-                    self._dbcache_ctrl is not None and step_idx in self._dbcache_ctrl.get("force_steps", frozenset())
+                active_sig_cur = (
+                    tuple(sorted(fresh_refiner_ids)),
+                    tuple(sorted(retired)),
+                    tuple((rk, kind) for rk, kind, _ in ctx.schedule.cached_refs_for_call(call, 0)),
                 )
-                cur_hs = _run_layers_dbcache(
-                    active_hs,
-                    lambda l_idx, hx: _omnigen2_joint_block_sca(tr.layers[l_idx], l_idx, hx, temb, ctx, apply_rotary_fn),
-                    branch_key=f"b{br_idx}",
-                    ntail=img_len,
-                    active_sig=(
-                        tuple(sorted(fresh_refiner_ids)),
-                        tuple(sorted(retired)),
-                        tuple((rk, kind) for rk, kind, _ in ctx.schedule.cached_refs_for_call(call, 0)),
-                    ),
-                    force_compute=force_db,
-                    prefetch_layer_fn=_prefetch_layer,
-                    on_skip_fn=_drain_ring,
-                )
+                per_layer_ref_mac = int(ctx.mac_cache[sig]["per_joint_layer"])
+                if self._teacache_ctrl is not None:
+                    force_tc = any_cap or (step_idx in self._teacache_ctrl.get("force_steps", frozenset()))
+
+                    def _on_skip_tc_ref() -> None:
+                        _drain_ring()
+                        self._teacache_ctrl["omitted_n2_macs"] = int(
+                            self._teacache_ctrl.get("omitted_n2_macs", 0)
+                        ) + int(len(tr.layers) * per_layer_ref_mac)
+
+                    cur_hs = _run_layers_teacache(
+                        active_hs,
+                        lambda l_idx, hx: _omnigen2_joint_block_sca(tr.layers[l_idx], l_idx, hx, temb, ctx, apply_rotary_fn),
+                        temb=temb,
+                        branch_key=f"b{br_idx}",
+                        ntail=img_len,
+                        active_sig=active_sig_cur,
+                        force_compute=force_tc,
+                        on_skip_fn=_on_skip_tc_ref,
+                    )
+                else:
+                    force_db = any_cap or (
+                        self._dbcache_ctrl is not None and step_idx in self._dbcache_ctrl.get("force_steps", frozenset())
+                    )
+
+                    def _on_skip_db_ref() -> None:
+                        _drain_ring()
+                        if self._dbcache_ctrl is not None:
+                            fn_b_r = max(1, min(int(self._dbcache_ctrl["cfg"].fn_blocks), max(1, len(tr.layers) - 1)))
+                            bn_b_r = max(0, min(int(self._dbcache_ctrl["cfg"].bn_blocks), max(0, len(tr.layers) - fn_b_r)))
+                            mn_b_r = max(0, len(tr.layers) - fn_b_r - bn_b_r)
+                            self._dbcache_ctrl["omitted_n2_macs"] = int(
+                                self._dbcache_ctrl.get("omitted_n2_macs", 0)
+                            ) + int(mn_b_r * per_layer_ref_mac)
+
+                    cur_hs = _run_layers_dbcache(
+                        active_hs,
+                        lambda l_idx, hx: _omnigen2_joint_block_sca(tr.layers[l_idx], l_idx, hx, temb, ctx, apply_rotary_fn),
+                        branch_key=f"b{br_idx}",
+                        ntail=img_len,
+                        active_sig=active_sig_cur,
+                        force_compute=force_db,
+                        prefetch_layer_fn=_prefetch_layer,
+                        on_skip_fn=_on_skip_db_ref,
+                    )
             finally:
                 ctx.skip_prefetch_layers = frozenset()
                 _drain_ring()
@@ -1671,6 +1992,8 @@ class PerRefOmniGen2SCARuntime:
         capture_sketch_pool_stride: int = 4,
         online_observer: GpuOnlineDriftObserver | None = None,
         online_anchor_banks: list[PreRopeOmniGen2KVBank] | None = None,
+        noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None,
+        late_cfg_cfg: LateCFGExtrapolationConfig | None = None,
         seed: int = 0,
         uninstrumented: bool = False,
     ) -> tuple[Image.Image | None, PreRopeOmniGen2KVBank | None, dict[str, Any]]:
@@ -1745,23 +2068,67 @@ class PerRefOmniGen2SCARuntime:
             else None
         )
         capture_stream = torch.cuda.Stream(device=dev, priority=-1) if (capture_bank is not None and dev.type == "cuda") else None
-        sk_step = capture_sketch_step if capture_sketch_step is not None else (
-            online_observer.probe_step if (online_observer is not None and online_observer.cfg.mode == "within") else None
-        )
+        eff_sk_step = capture_sketch_step
+        eff_sk_layers = tuple(int(x) for x in capture_sketch_layers)
+        eff_sk_stride = int(capture_sketch_pool_stride)
+        if eff_sk_step is None and online_observer is not None:
+            if online_observer.cfg.mode == "within":
+                eff_sk_step = int(online_observer.probe_step)
+                eff_sk_layers = tuple(sorted(online_observer.probe_layers))
+                eff_sk_stride = int(online_observer.cfg.pool_stride)
+            elif online_observer.cfg.mode == "cross" and cap_set:
+                eff_sk_step = int(online_observer.probe_step)
+                eff_sk_layers = tuple(sorted(online_observer.probe_layers))
+                eff_sk_stride = int(online_observer.cfg.pool_stride)
+
         capture_sketch_bank = (
             GpuSketchBank(
-                probe_step=int(sk_step),
-                probe_layers=tuple(int(x) for x in capture_sketch_layers),
-                pool_stride=int(capture_sketch_pool_stride),
+                probe_step=int(eff_sk_step),
+                probe_layers=eff_sk_layers,
+                pool_stride=eff_sk_stride,
                 n_refs=k_refs,
                 ref_sha_by_k={k: str(hashes[k]) for k in range(k_refs)},
                 source_ref_hashes=tuple(str(h) for h in hashes),
             )
-            if (not uninstrumented and sk_step is not None)
+            if (not uninstrumented and eff_sk_step is not None)
             else None
         )
-        if online_observer is not None and online_observer.cfg.mode == "within" and capture_sketch_bank is not None and online_observer.sketch_banks:
-            online_observer.sketch_banks[0] = capture_sketch_bank
+        if online_observer is not None and online_observer.cfg.mode == "within" and capture_sketch_bank is not None:
+            if online_observer.sketch_banks:
+                online_observer.sketch_banks[0] = capture_sketch_bank
+            else:
+                online_observer.sketch_banks.append(capture_sketch_bank)
+
+        proactive_within_steps: frozenset[int] = frozenset()
+        if not uninstrumented and online_observer is not None:
+            ocfg = online_observer.cfg
+            pstep = int(ocfg.probe_step)
+            if ocfg.mode == "within":
+                if int(ocfg.within_anchor_step) == pstep:
+                    proactive_within_steps = frozenset({pstep})
+            else:
+                h_vals = [int(getattr(ocfg, "handoff_age", 0) or 0)]
+                h_tier = getattr(ocfg, "handoff_age_by_tier", None)
+                if h_tier:
+                    h_vals.extend(int(x) for x in h_tier if x is not None)
+                ocfg_refresh = {int(r) for r in (getattr(ocfg, "refresh_steps", ()) or ())}
+                if any(h > 0 for h in h_vals) or ocfg_refresh:
+                    cand_starts = [int(ocfg.reuse_start_cross)]
+                    t_starts = getattr(ocfg, "tiered_start_steps", None)
+                    if t_starts:
+                        cand_starts.extend(int(x) for x in t_starts)
+                    late25_s = (
+                        OMNIGEN2_LATE25_START_STEP
+                        if int(num_inference_steps) == OMNIGEN2_NUM_STEPS
+                        else max(pstep + 1, (3 * int(num_inference_steps)) // 4)
+                    )
+                    cand_starts.append(late25_s)
+                    if any(max(0, st - 1) == pstep or (st <= pstep and pstep in ocfg_refresh) for st in cand_starts):
+                        proactive_within_steps = frozenset({pstep})
+
+        if noisy_ffn_ctrl is not None:
+            noisy_ffn_ctrl.reset_request()
+        late_cfg_state = LateCFGExtrapolationState(late_cfg_cfg) if late_cfg_cfg is not None else None
 
         ref_tok_list = [(int(rl.shape[1]) // p) * (int(rl.shape[2]) // p) for rl in ref_latents]
         max_pos_seq = max(int(pos_embeds.shape[1]), int(neg_embeds.shape[1])) + n_tok_gen + sum(ref_tok_list)
@@ -1810,32 +2177,42 @@ class PerRefOmniGen2SCARuntime:
 
         use_triton_flag = triton_available() and dev.type == "cuda"
         online_decision: OnlineDecision | None = None
+        final_sched = eff_sched
+        actual_within_captures: list[list[int]] = []
+        actual_within_origins_read: list[int] = []
+        actual_cross_origins_read: list[int] = []
 
         t_den0 = time.perf_counter()
         if uninstrumented:
-            for t in timesteps:
-                tv = t.expand(1)
-                pred_text = self.model(
-                    latents, tv, pos_embeds, self.pipe.freqs_cis, pos_mask, ref_image_hidden_states=[ref_latents]
-                )
-                in_cfg = self.cfg_range[0] <= float(t.item()) <= self.cfg_range[1]
-                if in_cfg and self.text_guidance_scale > 1.0:
-                    if ref_latents and self.image_guidance_scale > 1.0:
-                        pred_ref = self.model(
-                            latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=[ref_latents]
-                        )
-                        pred_unc = self.model(
-                            latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
-                        )
-                        pred = pred_unc + self.image_guidance_scale * (pred_ref - pred_unc) + self.text_guidance_scale * (pred_text - pred_ref)
+            try:
+                for t in timesteps:
+                    tv = t.expand(1)
+                    pred_text = self.model(
+                        latents, tv, pos_embeds, self.pipe.freqs_cis, pos_mask, ref_image_hidden_states=[ref_latents]
+                    )
+                    in_cfg = self.cfg_range[0] <= float(t.item()) <= self.cfg_range[1]
+                    if in_cfg and self.text_guidance_scale > 1.0:
+                        if ref_latents and self.image_guidance_scale > 1.0:
+                            pred_ref = self.model(
+                                latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=[ref_latents]
+                            )
+                            pred_unc = self.model(
+                                latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
+                            )
+                            pred = pred_unc + self.image_guidance_scale * (pred_ref - pred_unc) + self.text_guidance_scale * (pred_text - pred_ref)
+                        else:
+                            pred_unc = self.model(
+                                latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
+                            )
+                            pred = pred_unc + self.text_guidance_scale * (pred_text - pred_unc)
                     else:
-                        pred_unc = self.model(
-                            latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
-                        )
-                        pred = pred_unc + self.text_guidance_scale * (pred_text - pred_unc)
-                else:
-                    pred = pred_text
-                latents = self.pipe.scheduler.step(pred, t, latents, return_dict=False)[0]
+                        pred = pred_text
+                    latents = self.pipe.scheduler.step(pred, t, latents, return_dict=False)[0]
+            finally:
+                if noisy_ffn_ctrl is not None:
+                    noisy_ffn_ctrl.clear()
+                if late_cfg_state is not None:
+                    late_cfg_state.clear()
 
             # Exact native MAC reference
             c_m = per_ref_omnigen2_call_macs(
@@ -1863,6 +2240,8 @@ class PerRefOmniGen2SCARuntime:
                 packed_int8=bool(packed_int8),
                 capture_sketch_bank=capture_sketch_bank,
                 online_observer=online_observer,
+                proactive_within_capture_steps=proactive_within_steps,
+                noisy_ffn_ctrl=noisy_ffn_ctrl,
                 resident_gpu_bank=resident_bank,
                 ring_buf=ring_buf,
                 slot_pool=slot_pool,
@@ -1881,27 +2260,115 @@ class PerRefOmniGen2SCARuntime:
                         in_cfg = self.cfg_range[0] <= float(t.item()) <= self.cfg_range[1]
                         if in_cfg and self.text_guidance_scale > 1.0:
                             if ref_latents and self.image_guidance_scale > 1.0:
-                                pred_ref = self.model(
-                                    latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=[ref_latents]
+                                can_late_cfg = (
+                                    late_cfg_state is not None
+                                    and late_cfg_state.should_skip_step(s_i, len(timesteps))
                                 )
-                                pred_unc = self.model(
-                                    latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
+                                skip_b1 = bool(can_late_cfg and late_cfg_state is not None and late_cfg_state.last_neg_vel is not None)
+                                skip_b2 = bool(
+                                    can_late_cfg
+                                    and late_cfg_state is not None
+                                    and late_cfg_state.cfg.omnigen2_skip_mode == "both_uncond"
+                                    and late_cfg_state.last_full_uncond_vel is not None
                                 )
+
+                                if skip_b1:
+                                    assert late_cfg_state is not None
+                                    ctx.call += 1
+                                    b1_call = ctx.call
+                                    neg_n_txt = int(neg_embeds.shape[1])
+                                    nat_b1_sig = (True, neg_n_txt, n_tok_gen, tuple(range(k_refs)), ())
+                                    if nat_b1_sig not in ctx.mac_cache:
+                                        ctx.mac_cache[nat_b1_sig] = per_ref_omnigen2_call_macs(
+                                            self.model,
+                                            n_text=neg_n_txt,
+                                            n_noisy=n_tok_gen,
+                                            ref_tokens=ref_tok_list,
+                                            fresh_refs=list(range(k_refs)),
+                                            has_refs=True,
+                                        )
+                                    nat_b1_macs = int(ctx.mac_cache[nat_b1_sig]["total"])
+                                    retired_b1 = tuple(sorted(ctx.schedule.retired_refs_for_call(b1_call)))
+                                    always_reused_b1 = set(range(k_refs))
+                                    for l_i in range(self.n_layers):
+                                        re_ids_b1 = {rk for rk, _, _ in ctx.schedule.cached_refs_for_call(b1_call, l_i)}
+                                        always_reused_b1 &= re_ids_b1
+                                    fresh_b1 = tuple(
+                                        k for k in range(k_refs) if k not in always_reused_b1 and k not in retired_b1
+                                    )
+                                    meth_b1_sig = (True, neg_n_txt, n_tok_gen, fresh_b1, retired_b1)
+                                    if meth_b1_sig not in ctx.mac_cache:
+                                        ctx.mac_cache[meth_b1_sig] = per_ref_omnigen2_call_macs(
+                                            self.model,
+                                            n_text=neg_n_txt,
+                                            n_noisy=n_tok_gen,
+                                            ref_tokens=ref_tok_list,
+                                            fresh_refs=list(fresh_b1),
+                                            retired_refs=list(retired_b1),
+                                            has_refs=True,
+                                        )
+                                    omitted_b1_macs = int(ctx.mac_cache[meth_b1_sig]["total"])
+                                    ctx.theoretical_native += nat_b1_macs
+                                    ctx.theoretical_method += omitted_b1_macs
+                                    pred_ref = late_cfg_state.extrapolate_neg(
+                                        pred_text,
+                                        step_idx=s_i,
+                                        branch_name="img_uncond",
+                                        omitted_macs=omitted_b1_macs,
+                                    )
+                                else:
+                                    pred_ref = self.model(
+                                        latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=[ref_latents]
+                                    )
+
                                 unc_m = per_ref_omnigen2_call_macs(
                                     self.model, n_text=int(neg_embeds.shape[1]), n_noisy=n_tok_gen, ref_tokens=ref_tok_list, fresh_refs=(), has_refs=False
                                 )
-                                ctx.theoretical_native += int(unc_m["total"])
-                                ctx.theoretical_method += int(unc_m["total"])
+                                unc_macs = int(unc_m["total"])
+                                ctx.theoretical_native += unc_macs
+                                ctx.theoretical_method += unc_macs
+                                if skip_b2:
+                                    assert late_cfg_state is not None
+                                    pred_unc = late_cfg_state.extrapolate_full_uncond(
+                                        pred_text,
+                                        step_idx=s_i,
+                                        branch_name="full_uncond",
+                                        omitted_macs=unc_macs,
+                                    )
+                                else:
+                                    pred_unc = self.model(
+                                        latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
+                                    )
+
+                                if late_cfg_state is not None and not skip_b1 and not skip_b2:
+                                    late_cfg_state.record_velocities(pred_text, neg=pred_ref, full_uncond=pred_unc)
                                 pred = pred_unc + self.image_guidance_scale * (pred_ref - pred_unc) + self.text_guidance_scale * (pred_text - pred_ref)
                             else:
-                                pred_unc = self.model(
-                                    latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
-                                )
                                 unc_m = per_ref_omnigen2_call_macs(
                                     self.model, n_text=int(neg_embeds.shape[1]), n_noisy=n_tok_gen, ref_tokens=ref_tok_list, fresh_refs=(), has_refs=False
                                 )
-                                ctx.theoretical_native += int(unc_m["total"])
-                                ctx.theoretical_method += int(unc_m["total"])
+                                unc_macs = int(unc_m["total"])
+                                ctx.theoretical_native += unc_macs
+                                ctx.theoretical_method += unc_macs
+                                skip_b2 = bool(
+                                    late_cfg_state is not None
+                                    and late_cfg_state.should_skip_step(s_i, len(timesteps))
+                                    and late_cfg_state.last_full_uncond_vel is not None
+                                )
+                                if skip_b2:
+                                    assert late_cfg_state is not None
+                                    pred_unc = late_cfg_state.extrapolate_full_uncond(
+                                        pred_text,
+                                        step_idx=s_i,
+                                        branch_name="full_uncond",
+                                        omitted_macs=unc_macs,
+                                    )
+                                else:
+                                    pred_unc = self.model(
+                                        latents, tv, neg_embeds, self.pipe.freqs_cis, neg_mask, ref_image_hidden_states=None
+                                    )
+                                    if late_cfg_state is not None:
+                                        late_cfg_state.record_velocities(pred_text, full_uncond=pred_unc)
                                 pred = pred_unc + self.text_guidance_scale * (pred_text - pred_unc)
                         else:
                             pred = pred_text
@@ -1971,11 +2438,94 @@ class PerRefOmniGen2SCARuntime:
                 h2d_bytes = (ctx.ring_buf.h2d_bytes if ctx.ring_buf is not None else 0) + ctx.h2d_bytes
                 h2d_wait_s = ctx.h2d_sync_wait_s
                 ring_stats = ctx.ring_buf.profile_stats() if ctx.ring_buf is not None else None
+                final_sched = ctx.schedule
+                actual_within_captures = [list(x) for x in sorted(ctx.actual_within_anchor_captures_set)]
+                actual_within_origins_read = sorted(ctx.actual_within_origins_read)
+                actual_cross_origins_read = sorted(ctx.actual_cross_origins_read)
             finally:
                 ctx.within_bank.clear()
                 ctx.resident_gpu_bank.clear()
+                if noisy_ffn_ctrl is not None:
+                    noisy_ffn_ctrl.clear()
+                if late_cfg_state is not None:
+                    late_cfg_state.clear()
             if capture_bank is not None:
                 capture_bank.group_sizes = [n_tok_gen] + list(ref_tok_list)
+
+        omitted_ffn_macs = int(noisy_ffn_ctrl.omitted_ffn_macs) if noisy_ffn_ctrl is not None else 0
+        omitted_late_cfg_macs = int(late_cfg_state.omitted_macs) if late_cfg_state is not None else 0
+        eff_th_meth = max(0, int(th_meth) - omitted_ffn_macs - omitted_late_cfg_macs)
+
+        refresh_cfg = (
+            {
+                int(r)
+                for r in (getattr(online_observer.cfg, "refresh_steps", ()) or ())
+                if 0 <= int(r) < final_sched.steps
+            }
+            if online_observer is not None
+            else set()
+        )
+        skipped_uncond_steps = set(late_cfg_state.executed_skipped_steps) if late_cfg_state is not None else set()
+        n_fresh_steps = 0
+        n_within_steps = 0
+        n_cross_steps = 0
+        n_refresh_steps = 0
+        n_fresh_calls = 0
+        n_within_calls = 0
+        n_cross_calls = 0
+        reuse_active = online_decision is None or online_decision.fallback_mode != "full_fresh"
+        for s_idx in range(final_sched.steps):
+            retired_s = final_sched.retired_refs_for_call(s_idx * final_sched.branches)
+            step_acts = {
+                final_sched.actions[s_idx][b_idx][k_idx]
+                for b_idx in range(final_sched.branches)
+                for k_idx in range(final_sched.n_refs)
+                if k_idx not in retired_s
+            }
+            s_within = "within" in step_acts
+            s_cross = "cross" in step_acts
+            if s_within:
+                n_within_steps += 1
+            if s_cross:
+                n_cross_steps += 1
+            if not s_within and not s_cross:
+                n_fresh_steps += 1
+            if reuse_active and s_idx in refresh_cfg and not s_within and not s_cross:
+                n_refresh_steps += 1
+            for b_idx in range(final_sched.branches):
+                if b_idx == 1 and s_idx in skipped_uncond_steps:
+                    continue
+                call_acts = {
+                    final_sched.actions[s_idx][b_idx][k_idx]
+                    for k_idx in range(final_sched.n_refs)
+                    if k_idx not in retired_s
+                }
+                c_within = "within" in call_acts
+                c_cross = "cross" in call_acts
+                if c_within:
+                    n_within_calls += 1
+                if c_cross:
+                    n_cross_calls += 1
+                if not c_within and not c_cross:
+                    n_fresh_calls += 1
+
+        action_audit: dict[str, Any] = {
+            "n_fresh_steps": int(n_fresh_steps),
+            "n_within_steps": int(n_within_steps),
+            "n_cross_steps": int(n_cross_steps),
+            "n_refresh_steps": int(n_refresh_steps),
+            "n_fresh_calls": int(n_fresh_calls),
+            "n_within_calls": int(n_within_calls),
+            "n_cross_calls": int(n_cross_calls),
+            "actual_within_anchor_captures": actual_within_captures,
+            "actual_within_origins_read": actual_within_origins_read,
+            "actual_cross_origins_read": actual_cross_origins_read,
+            "noisy_ffn_audit": noisy_ffn_ctrl.audit_dict() if noisy_ffn_ctrl is not None else None,
+            "late_cfg_audit": late_cfg_state.audit_dict() if late_cfg_state is not None else None,
+            "n_noisy_skipped_sites": len(noisy_ffn_ctrl.executed_skip_sites) if noisy_ffn_ctrl is not None else 0,
+            "n_noisy_skipped_blocks": 0,
+            "n_late_cfg_skipped_steps": len(late_cfg_state.executed_skipped_steps) if late_cfg_state is not None else 0,
+        }
 
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
@@ -2017,8 +2567,9 @@ class PerRefOmniGen2SCARuntime:
                 "n_ref_tokens": sum(ref_tok_list),
             },
             "theoretical_native_macs": th_nat,
-            "theoretical_method_macs": th_meth,
-            "theoretical_macs_speedup": float(th_nat) / float(th_meth) if th_meth else 1.0,
+            "theoretical_method_macs": eff_th_meth,
+            "theoretical_macs_speedup": float(th_nat) / float(eff_th_meth) if eff_th_meth else 1.0,
+            "action_audit": action_audit,
             "h2d_bytes": int(h2d_bytes),
             "ring_profile": ring_stats,
             "sketch_bank": capture_sketch_bank,
@@ -2800,6 +3351,78 @@ def run_omnigen2_naive_regione(
     }
 
 
+def _build_omnigen2_online_force_steps(
+    cross_cfg: OnlineSelectorConfig,
+    num_steps: int,
+    *,
+    include_anchor_and_cross_start: bool = True,
+) -> frozenset[int]:
+    n_steps = int(num_steps)
+    pstep = int(cross_cfg.probe_step)
+    force_steps: set[int] = {pstep}
+    late25_s = (
+        OMNIGEN2_LATE25_START_STEP
+        if n_steps == OMNIGEN2_NUM_STEPS
+        else max(1, (3 * n_steps) // 4)
+    )
+    cand_starts = [int(cross_cfg.reuse_start_cross), late25_s]
+    t_starts = getattr(cross_cfg, "tiered_start_steps", None)
+    if t_starts:
+        cand_starts.extend(int(x) for x in t_starts)
+
+    h_ages: list[int] = []
+    base_h = max(0, int(getattr(cross_cfg, "handoff_age", 0) or 0))
+    if base_h > 0:
+        h_ages.append(base_h)
+    h_tier = getattr(cross_cfg, "handoff_age_by_tier", None)
+    if h_tier:
+        h_ages.extend(int(x) for x in h_tier if x is not None and int(x) > 0)
+
+    refresh_steps = {
+        int(r)
+        for r in (getattr(cross_cfg, "refresh_steps", ()) or ())
+        if 0 <= int(r) < n_steps
+    }
+    force_steps.update(refresh_steps)
+
+    if include_anchor_and_cross_start or getattr(cross_cfg, "mode", "cross") == "within":
+        w_anc = int(getattr(cross_cfg, "within_anchor_step", pstep))
+        if 0 <= w_anc < n_steps:
+            force_steps.add(w_anc)
+        if 0 <= w_anc + 1 < n_steps:
+            force_steps.add(w_anc + 1)
+
+    if include_anchor_and_cross_start:
+        for st_s in cand_starts:
+            anc_s = max(0, st_s - 1)
+            if 0 <= anc_s < n_steps:
+                force_steps.add(anc_s)
+            if 0 <= st_s < n_steps:
+                force_steps.add(st_s)
+
+    if h_ages:
+        for st_s in cand_starts:
+            anc_s = max(0, st_s - 1)
+            if anc_s >= pstep:
+                if anc_s < n_steps:
+                    force_steps.add(anc_s)
+                if 0 <= st_s < n_steps:
+                    force_steps.add(st_s)
+                for h_k in h_ages:
+                    handoff_s = anc_s + h_k + 1
+                    if handoff_s < n_steps:
+                        force_steps.add(handoff_s)
+        for r_s in refresh_steps:
+            if r_s + 1 < n_steps:
+                force_steps.add(r_s + 1)
+            for h_k in h_ages:
+                handoff_s = r_s + h_k + 1
+                if handoff_s < n_steps:
+                    force_steps.add(handoff_s)
+
+    return frozenset(s for s in force_steps if 0 <= s < n_steps)
+
+
 def run_omnigen2_online_plus_cachedit(
     rt: PerRefOmniGen2SCARuntime,
     *,
@@ -2836,25 +3459,13 @@ def run_omnigen2_online_plus_cachedit(
         residual_diff_threshold=float(dbcache_cfg.residual_diff_threshold),
     )
     dc_stats = DBCacheStats(model="omnigen2", config=eff_cfg, total_blocks=n_blocks)
-    late25_s = (
-        OMNIGEN2_LATE25_START_STEP
-        if int(num_inference_steps) == OMNIGEN2_NUM_STEPS
-        else max(1, (3 * int(num_inference_steps)) // 4)
+    force_steps = _build_omnigen2_online_force_steps(
+        cross_cfg, int(num_inference_steps), include_anchor_and_cross_start=True
     )
-    h_age = max(0, int(getattr(cross_cfg, "handoff_age", 0) or 0))
-    force_steps = {int(cross_cfg.probe_step), int(cross_cfg.reuse_start_cross), late25_s}
-    if h_age > 0:
-        for st_s in (int(cross_cfg.reuse_start_cross), late25_s):
-            anc_s = max(0, st_s - 1)
-            if anc_s > int(cross_cfg.probe_step):
-                force_steps.add(anc_s)
-                handoff_s = anc_s + h_age + 1
-                if handoff_s < int(num_inference_steps):
-                    force_steps.add(handoff_s)
     db_ctrl = {
         "cfg": eff_cfg,
         "stats": dc_stats,
-        "force_steps": frozenset(force_steps),
+        "force_steps": force_steps,
         "num_steps": int(num_inference_steps),
     }
     rt._dbcache_ctrl = db_ctrl  # type: ignore[attr-defined]
@@ -2879,8 +3490,96 @@ def run_omnigen2_online_plus_cachedit(
 
     dc_sum = dc_stats.summary()
     on_mac = float(stats.get("theoretical_macs_speedup", 1.0))
-    db_mac = float(dc_sum["effective_mac_speedup"])
+    omitted_n2 = int(db_ctrl.get("omitted_n2_macs", 0) or 0)
+    mac_nat = int(stats.get("theoretical_native_macs", 0) or 0)
+    mac_meth_on = int(stats.get("theoretical_method_macs", 0) or 0)
     stats["online_only_macs_speedup"] = on_mac
     stats["cachedit_stats"] = dc_sum
-    stats["theoretical_macs_speedup"] = float(on_mac * db_mac)
+    stats["omitted_n2_macs"] = omitted_n2
+    if mac_nat > 0 and mac_meth_on > 0:
+        eff_mac_meth = max(1, mac_meth_on - omitted_n2)
+        stats["theoretical_method_macs"] = int(eff_mac_meth)
+        stats["theoretical_macs_speedup"] = float(mac_nat) / float(eff_mac_meth)
+    else:
+        db_mac = float(dc_sum["effective_mac_speedup"])
+        stats["theoretical_macs_speedup"] = float(on_mac * db_mac)
+    return img, stats
+
+
+def run_omnigen2_online_plus_teacache(
+    rt: PerRefOmniGen2SCARuntime,
+    *,
+    images: list[Image.Image],
+    image_hashes: list[str],
+    prompt: str,
+    seed: int,
+    cross_bank: PreRopeOmniGen2KVBank,
+    sketch_banks: list[GpuSketchBank],
+    cross_cfg: OnlineSelectorConfig,
+    teacache_thresh: float = 0.2,
+    teacache_coeffs: tuple[float, ...] = LINEAR_TEACACHE_COEFFS,
+    rel_l1_thresh: float | None = None,
+    coefficients: tuple[float, ...] | None = None,
+    frontend_cache: OmniGen2ZeroDriftFrontendCache | None = None,
+    use_c1_cache: bool = True,
+    use_c2_vit_cache: bool = True,
+    packed_int8: bool = True,
+    num_inference_steps: int = OMNIGEN2_NUM_STEPS,
+) -> tuple[Image.Image | None, dict[str, Any]]:
+    """Orthogonal composition: Online-PerRef Pre-RoPE GQA SCA + TeaCache step skipping on OmniGen2."""
+    from .v2_helpers import make_gpu_observer
+
+    dev = rt.pipe.device
+    sched = build_omnigen2_schedule("Native", len(images), steps=int(num_inference_steps))
+    obs = make_gpu_observer(cross_cfg, sketch_banks, len(images), dev)
+
+    eff_thresh = float(teacache_thresh if rel_l1_thresh is None else rel_l1_thresh)
+    eff_coeffs = tuple(float(x) for x in (teacache_coeffs if coefficients is None else coefficients))
+    tc_stats = TeaCacheStats(model="omnigen2", rel_l1_thresh=eff_thresh)
+    force_steps = _build_omnigen2_online_force_steps(
+        cross_cfg, int(num_inference_steps), include_anchor_and_cross_start=True
+    )
+    tc_ctrl = {
+        "rel_l1_thresh": eff_thresh,
+        "rescale_fn": np.poly1d(list(eff_coeffs)),
+        "stats": tc_stats,
+        "force_steps": force_steps,
+        "num_steps": int(num_inference_steps),
+    }
+    rt._teacache_ctrl = tc_ctrl  # type: ignore[attr-defined]
+    try:
+        img, _, stats = rt.generate(
+            images,
+            prompt,
+            image_hashes=image_hashes,
+            schedule=sched,
+            num_inference_steps=int(num_inference_steps),
+            supply_mode="async_h2d_int8",
+            cross_bank=cross_bank,
+            packed_int8=packed_int8,
+            frontend_cache=frontend_cache,
+            use_c1_cache=use_c1_cache,
+            use_c2_vit_cache=use_c2_vit_cache,
+            online_observer=obs,
+            seed=seed,
+        )
+    finally:
+        rt._teacache_ctrl = None  # type: ignore[attr-defined]
+
+    tc_sum = tc_stats.summary()
+    on_mac = float(stats.get("theoretical_macs_speedup", 1.0))
+    omitted_n2 = int(tc_ctrl.get("omitted_n2_macs", 0) or 0)
+    mac_nat = int(stats.get("theoretical_native_macs", 0) or 0)
+    mac_meth_on = int(stats.get("theoretical_method_macs", 0) or 0)
+    stats["online_only_macs_speedup"] = on_mac
+    stats["teacache_stats"] = tc_sum
+    stats["omitted_n2_macs"] = omitted_n2
+    if mac_nat > 0 and mac_meth_on > 0:
+        eff_mac_meth = max(1, mac_meth_on - omitted_n2)
+        stats["theoretical_method_macs"] = int(eff_mac_meth)
+        stats["theoretical_macs_speedup"] = float(mac_nat) / float(eff_mac_meth)
+    else:
+        skip_r = float(tc_sum["skip_rate"])
+        tc_mac = (1.0 / max(1e-6, 1.0 - skip_r)) if skip_r > 0.0 else 1.0
+        stats["theoretical_macs_speedup"] = float(on_mac * tc_mac)
     return img, stats

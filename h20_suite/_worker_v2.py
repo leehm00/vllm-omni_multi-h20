@@ -74,6 +74,23 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H10A_O_a": ("h20_suite.h10_aging_main", {"model": "omnigen2", "f36_slice": [0, 18], "val_slice": [0, 6], "run_r5": True}),
     "H10A_O_b": ("h20_suite.h10_aging_main", {"model": "omnigen2", "f36_slice": [18, 36], "val_slice": [6, 12], "run_r5": False}),
     "H10A_F": ("h20_suite.h10_aging_main", {"model": "flux2", "f36_slice": [0, 36], "val_slice": [0, 12], "run_r5": True}),
+    # v2.8 Expanded Condition & Noisy Scan Suite (H11)
+    "H11_smoke": ("h20_suite.h11_expanded_scan", {"phase": "smoke"}),
+    "H11Q_cal_scan": ("h20_suite.h11_expanded_scan", {"model": "qwen", "phase": "cal_scan"}),
+    "H11O_cal_scan": ("h20_suite.h11_expanded_scan", {"model": "omnigen2", "phase": "cal_scan"}),
+    "H11QL_cal_scan": ("h20_suite.h11_expanded_scan", {"model": "qwen_lightning8", "phase": "cal_scan"}),
+    "H11F_cal_scan": ("h20_suite.h11_expanded_scan", {"model": "flux2", "phase": "cal_scan"}),
+    "H11Q_val_gate": ("h20_suite.h11_expanded_scan", {"model": "qwen", "phase": "val_gate"}),
+    "H11O_val_gate": ("h20_suite.h11_expanded_scan", {"model": "omnigen2", "phase": "val_gate"}),
+    "H11QL_val_gate": ("h20_suite.h11_expanded_scan", {"model": "qwen_lightning8", "phase": "val_gate"}),
+    "H11F_val_gate": ("h20_suite.h11_expanded_scan", {"model": "flux2", "phase": "val_gate"}),
+    "H11Q_f36_a": ("h20_suite.h11_expanded_scan", {"model": "qwen", "phase": "final36", "case_slice": [0, 18], "run_extras": True}),
+    "H11Q_f36_b": ("h20_suite.h11_expanded_scan", {"model": "qwen", "phase": "final36", "case_slice": [18, 36], "run_extras": False}),
+    "H11O_f36_a": ("h20_suite.h11_expanded_scan", {"model": "omnigen2", "phase": "final36", "case_slice": [0, 18], "run_extras": True}),
+    "H11O_f36_b": ("h20_suite.h11_expanded_scan", {"model": "omnigen2", "phase": "final36", "case_slice": [18, 36], "run_extras": False}),
+    "H11QL_f36_a": ("h20_suite.h11_expanded_scan", {"model": "qwen_lightning8", "phase": "final36", "case_slice": [0, 18], "run_extras": True}),
+    "H11QL_f36_b": ("h20_suite.h11_expanded_scan", {"model": "qwen_lightning8", "phase": "final36", "case_slice": [18, 36], "run_extras": False}),
+    "H11F_f36": ("h20_suite.h11_expanded_scan", {"model": "flux2", "phase": "final36", "case_slice": [0, 36], "run_extras": True}),
 }
 
 

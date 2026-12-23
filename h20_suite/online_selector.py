@@ -84,6 +84,10 @@ class OnlineSelectorConfig:
     structural_guard_policy: Literal["off", "slot_identity", "slot_and_drop", "strict_set"] = "slot_and_drop"
     anchor_step_stride: int = 1
     handoff_age: int = 0
+    refresh_steps: tuple[int, ...] = ()
+    handoff_age_by_tier: tuple[int, ...] | None = None
+    tiered_start_steps: tuple[int, int] | None = None
+    tier_low_ratio: float = 0.5
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,10 +106,34 @@ class OnlineSelectorConfig:
             "structural_guard_policy": self.structural_guard_policy,
             "anchor_step_stride": int(self.anchor_step_stride),
             "handoff_age": int(self.handoff_age),
+            "refresh_steps": [int(x) for x in self.refresh_steps],
+            "handoff_age_by_tier": (
+                None if self.handoff_age_by_tier is None else [int(x) for x in self.handoff_age_by_tier]
+            ),
+            "tiered_start_steps": (
+                None
+                if self.tiered_start_steps is None
+                else [int(self.tiered_start_steps[0]), int(self.tiered_start_steps[1])]
+            ),
+            "tier_low_ratio": float(self.tier_low_ratio),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OnlineSelectorConfig:
+        raw_refresh = data.get("refresh_steps")
+        refresh_steps = tuple(int(x) for x in raw_refresh) if raw_refresh is not None else ()
+        raw_hat = data.get("handoff_age_by_tier")
+        handoff_age_by_tier = tuple(int(x) for x in raw_hat) if raw_hat is not None else None
+        raw_tss = data.get("tiered_start_steps")
+        if raw_tss is not None:
+            tss_list = [int(x) for x in raw_tss]
+            if len(tss_list) != 2:
+                raise ValueError(f"tiered_start_steps must have length 2, got {raw_tss!r}")
+            tiered_start_steps: tuple[int, int] | None = (tss_list[0], tss_list[1])
+        else:
+            tiered_start_steps = None
+        raw_tlr = data.get("tier_low_ratio")
+        tier_low_ratio = 0.5 if raw_tlr is None else float(raw_tlr)
         return cls(
             model=data["model"],
             mode=data.get("mode", "cross"),
@@ -128,6 +156,10 @@ class OnlineSelectorConfig:
             structural_guard_policy=data.get("structural_guard_policy", "slot_and_drop"),
             anchor_step_stride=max(1, int(data.get("anchor_step_stride", 1))),
             handoff_age=max(0, int(data.get("handoff_age", 0) or 0)),
+            refresh_steps=refresh_steps,
+            handoff_age_by_tier=handoff_age_by_tier,
+            tiered_start_steps=tiered_start_steps,
+            tier_low_ratio=tier_low_ratio,
         )
 
 
@@ -258,12 +290,14 @@ def apply_structural_guard_to_decision(
     mode: str,
 ) -> OnlineDecision:
     """Enforce deterministic structural guard constraints on a cross-round OnlineDecision."""
+    orig_reason = str(getattr(decision, "fallback_reason", "none") or "none")
     if mode != "cross":
         guard_dict = {
             **guard.to_dict(),
             "stale_ref_reads": 0,
             "final_reuse_refs": list(decision.reuse_refs),
             "final_fallback_mode": decision.fallback_mode,
+            "final_fallback_reason": orig_reason,
         }
         return OnlineDecision(
             per_ref_scores=dict(decision.per_ref_scores),
@@ -278,6 +312,7 @@ def apply_structural_guard_to_decision(
             plan_update_ms=decision.plan_update_ms,
             total_probe_ms=decision.total_probe_ms,
             structural_guard=guard_dict,
+            fallback_reason=orig_reason,
         )
 
     blocked_set = set(guard.blocked_slots)
@@ -296,12 +331,22 @@ def apply_structural_guard_to_decision(
         new_fresh = tuple(sorted(set(decision.fresh_refs) | set(dropped)))
         new_fb = "full_fresh" if not kept else decision.fallback_mode
 
+    if new_fb == "full_fresh" and decision.fallback_mode != "full_fresh":
+        new_reason = "structural_guard_full_fresh"
+    elif new_fb == "late25" and decision.fallback_mode != "late25":
+        new_reason = "structural_guard_late25"
+    elif new_fb != "none" and orig_reason in ("", "none"):
+        new_reason = f"structural_guard_{new_fb}"
+    else:
+        new_reason = orig_reason
+
     stale_reads = sum(1 for k in new_reuse if int(k) in blocked_set)
     guard_dict = {
         **guard.to_dict(),
         "stale_ref_reads": int(stale_reads),
         "final_reuse_refs": list(new_reuse),
         "final_fallback_mode": new_fb,
+        "final_fallback_reason": new_reason,
     }
     return OnlineDecision(
         per_ref_scores=dict(decision.per_ref_scores),
@@ -316,6 +361,7 @@ def apply_structural_guard_to_decision(
         plan_update_ms=decision.plan_update_ms,
         total_probe_ms=decision.total_probe_ms,
         structural_guard=guard_dict,
+        fallback_reason=new_reason,
     )
 
 
@@ -333,6 +379,24 @@ class OnlineDecision:
     plan_update_ms: float = 0.0
     total_probe_ms: float = 0.0
     structural_guard: dict[str, Any] | None = None
+    fallback_reason: str = "none"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "per_ref_scores": {int(k): float(v) for k, v in self.per_ref_scores.items()},
+            "sensitive_ref": int(self.sensitive_ref),
+            "heterogeneity_ratio": float(self.heterogeneity_ratio),
+            "reuse_refs": [int(k) for k in self.reuse_refs],
+            "fresh_refs": [int(k) for k in self.fresh_refs],
+            "fallback_mode": self.fallback_mode,
+            "fallback_reason": str(self.fallback_reason),
+            "selected_anchor_idx": int(self.selected_anchor_idx),
+            "gpu_sketch_ms": float(self.gpu_sketch_ms),
+            "scalar_sync_ms": float(self.scalar_sync_ms),
+            "plan_update_ms": float(self.plan_update_ms),
+            "total_probe_ms": float(self.total_probe_ms),
+            "structural_guard": self.structural_guard,
+        }
 
 
 def decide_per_ref_action(
@@ -351,6 +415,7 @@ def decide_per_ref_action(
             fresh_refs=(),
             fallback_mode="full_fresh",
             selected_anchor_idx=selected_anchor_idx,
+            fallback_reason="missing_bank",
         )
 
     ordered_keys = sorted(scores)
@@ -365,6 +430,7 @@ def decide_per_ref_action(
             fresh_refs=tuple(ordered_keys),
             fallback_mode="full_fresh",
             selected_anchor_idx=selected_anchor_idx,
+            fallback_reason="no_reusable_refs",
         )
 
     vals = [float(scores[k]) for k in reusable_keys]
@@ -386,6 +452,7 @@ def decide_per_ref_action(
                 fresh_refs=tuple(missing_keys),
                 fallback_mode="late25",
                 selected_anchor_idx=selected_anchor_idx,
+                fallback_reason="drift_tau_fallback",
             )
         return OnlineDecision(
             per_ref_scores=dict(scores),
@@ -395,9 +462,11 @@ def decide_per_ref_action(
             fresh_refs=tuple(ordered_keys),
             fallback_mode="full_fresh",
             selected_anchor_idx=selected_anchor_idx,
+            fallback_reason="drift_tau_fallback",
         )
 
     reuse = [k for k in reusable_keys if float(scores[k]) <= cfg.tau_reuse]
+    top1_removed = False
     if (
         len(reusable_keys) >= 2
         and cfg.always_keep_top1_fresh_if_hetero is not None
@@ -407,8 +476,14 @@ def decide_per_ref_action(
         and len(reuse) > 1
     ):
         reuse.remove(sens_ref)
+        top1_removed = True
 
     if len(reuse) < int(cfg.min_reuse_count):
+        fb_reason = (
+            "top1_hetero_guard_min_count"
+            if (top1_removed and (len(reuse) + 1) >= int(cfg.min_reuse_count))
+            else "tau_reuse_min_count"
+        )
         if cfg.model in ("qwen", "omnigen2") and cfg.qwen_fallback_mode == "late25" and cfg.mode == "cross":
             return OnlineDecision(
                 per_ref_scores=dict(scores),
@@ -418,6 +493,7 @@ def decide_per_ref_action(
                 fresh_refs=tuple(missing_keys),
                 fallback_mode="late25",
                 selected_anchor_idx=selected_anchor_idx,
+                fallback_reason=fb_reason,
             )
         return OnlineDecision(
             per_ref_scores=dict(scores),
@@ -427,6 +503,7 @@ def decide_per_ref_action(
             fresh_refs=tuple(ordered_keys),
             fallback_mode="full_fresh",
             selected_anchor_idx=selected_anchor_idx,
+            fallback_reason=fb_reason,
         )
 
     fresh = [k for k in ordered_keys if k not in reuse]
@@ -438,7 +515,120 @@ def decide_per_ref_action(
         fresh_refs=tuple(fresh),
         fallback_mode="none",
         selected_anchor_idx=selected_anchor_idx,
+        fallback_reason="none",
     )
+
+
+def resolve_per_ref_aging_params(
+    decision: OnlineDecision,
+    cfg: OnlineSelectorConfig,
+    n_refs: int,
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Resolve per-reference (start_step_by_ref, handoff_age_by_ref) from drift tiers."""
+    start_step_by_ref: dict[int, int] = {}
+    handoff_age_by_ref: dict[int, int] = {}
+    tau = float(cfg.tau_reuse)
+    low_ratio = float(cfg.tier_low_ratio)
+    tiers = cfg.handoff_age_by_tier
+    base_h = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
+    scores = decision.per_ref_scores or {}
+
+    for raw_k in decision.reuse_refs:
+        k = int(raw_k)
+        if not (0 <= k < int(n_refs)):
+            continue
+        raw_score = scores.get(k, scores.get(str(k)))  # type: ignore[arg-type]
+        score_k: float | None = None if raw_score is None else float(raw_score)
+
+        if cfg.mode == "cross" and cfg.tiered_start_steps is not None:
+            early_s0, base_s0 = int(cfg.tiered_start_steps[0]), int(cfg.tiered_start_steps[1])
+            if score_k is not None and tau > 0.0 and score_k <= low_ratio * tau:
+                start_s = early_s0
+            else:
+                start_s = base_s0
+        elif cfg.mode == "cross":
+            start_s = int(cfg.reuse_start_cross)
+        else:
+            start_s = int(cfg.within_anchor_step) + 1
+
+        if tiers:
+            if len(tiers) == 1:
+                h_k = int(tiers[0])
+            elif score_k is None or tau <= 0.0:
+                h_k = int(tiers[-1])
+            elif len(tiers) == 2:
+                h_k = int(tiers[0]) if score_k <= low_ratio * tau else int(tiers[1])
+            else:
+                if score_k <= 0.4 * tau:
+                    h_k = int(tiers[0])
+                elif score_k <= 0.75 * tau:
+                    h_k = int(tiers[1])
+                else:
+                    h_k = int(tiers[2])
+        else:
+            h_k = base_h
+
+        start_step_by_ref[k] = int(start_s)
+        handoff_age_by_ref[k] = max(0, int(h_k))
+
+    return start_step_by_ref, handoff_age_by_ref
+
+
+def diagnose_fallback_reasons_from_rows(
+    rows: list[dict[str, Any]],
+    cfg: OnlineSelectorConfig,
+) -> dict[str, Any]:
+    """Attribute fallback_reason across evaluation rows using recorded reasons or score replay."""
+    by_reason: dict[str, int] = {}
+    source_counts = {"recorded": 0, "replayed": 0, "unknown": 0}
+    per_row: list[dict[str, Any]] = []
+    fallback_rows = 0
+
+    for idx, row in enumerate(rows):
+        dec_dict = row.get("online_decision") if isinstance(row.get("online_decision"), dict) else {}
+        rec_reason = row.get("fallback_reason")
+        if (rec_reason is None or str(rec_reason).strip() == "") and isinstance(dec_dict, dict):
+            rec_reason = dec_dict.get("fallback_reason")
+
+        if rec_reason is not None and str(rec_reason).strip() != "":
+            reason = str(rec_reason).strip()
+            source = "recorded"
+        else:
+            raw_scores = row.get("per_ref_scores")
+            if not isinstance(raw_scores, dict) and isinstance(dec_dict, dict):
+                raw_scores = dec_dict.get("per_ref_scores")
+            if isinstance(raw_scores, dict):
+                parsed_scores = {int(k): float(v) for k, v in raw_scores.items()}
+                dec = decide_per_ref_action(parsed_scores, cfg)
+                reason = dec.fallback_reason
+                source = "replayed"
+            else:
+                reason = "unknown"
+                source = "unknown"
+
+        source_counts[source] += 1
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        fb_mode = row.get("fallback_mode")
+        if fb_mode in ("late25", "full_fresh") or reason not in ("none", "unknown"):
+            fallback_rows += 1
+        per_row.append(
+            {
+                "index": idx,
+                "eval_id": row.get("eval_id"),
+                "arm": row.get("arm"),
+                "fallback_mode": fb_mode,
+                "fallback_reason": reason,
+                "source": source,
+            }
+        )
+
+    return {
+        "total_rows": len(rows),
+        "fallback_rows": fallback_rows,
+        "by_reason": by_reason,
+        "source_counts": source_counts,
+        "per_row": per_row,
+    }
 
 
 class CleanAnchorEntry:

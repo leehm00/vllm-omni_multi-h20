@@ -20,6 +20,7 @@ from PIL import Image
 
 from .contract import SCARefPlan
 from .env_paths import verify_zero_offload
+from .noisy_ffn_skip import WholeSiteNoisyFFNController
 from .fused_int8_rope import (
     BoundedPinnedRingBuffer,
     LastReaderSlotPool,
@@ -41,6 +42,7 @@ from .online_selector import (
     apply_structural_guard_to_decision,
     compute_bank_version,
     evaluate_structural_guard,
+    resolve_per_ref_aging_params,
 )
 
 SupplyMode = Literal["native", "resident", "sync_h2d_bf16", "async_h2d_bf16", "async_h2d_int8"]
@@ -371,7 +373,8 @@ def estimate_flux2_macs(
     inner = heads * head_dim
     num_dual = len(transformer.transformer_blocks)
     num_single = len(transformer.single_transformer_blocks)
-    mlp_ratio = 3  # SwiGLU/GEGLU approx width multiplier
+    mlp_ratio = float(getattr(transformer.config, "mlp_ratio", 3.0))
+    mlp_hidden_dim = int(round(inner * mlp_ratio))
 
     full_img = n_out + sum(ref_tokens)
     native_total = 0
@@ -382,10 +385,10 @@ def estimate_flux2_macs(
         seq_k = n_txt + kv_img
         if is_dual:
             qkv_proj = 3 * (active_img + n_txt) * inner * inner + (active_img + n_txt) * inner * inner
-            ffn = 2 * (active_img + n_txt) * inner * (mlp_ratio * inner)
+            ffn = (active_img + n_txt) * (inner * (2 * mlp_hidden_dim) + mlp_hidden_dim * inner)
         else:
             qkv_proj = 3 * seq_q * inner * inner + seq_q * inner * inner
-            ffn = 2 * seq_q * inner * (mlp_ratio * inner)
+            ffn = seq_q * (inner * (2 * mlp_hidden_dim) + mlp_hidden_dim * inner)
         attn_m = 2 * seq_q * seq_k * heads * head_dim
         return int(qkv_proj + ffn + attn_m)
 
@@ -440,6 +443,22 @@ class StepExecutionContext:
     measure_per_token_attn: bool = False
     capture_sketch_bank: GpuSketchBank | None = None
     online_observer: GpuOnlineDriftObserver | None = None
+    num_dual: int = 5
+    num_single: int = 20
+    sigma: float = 0.0
+    noisy_skip_mode: str = "whole_block_when_no_active_refs"
+    noisy_skip_blocks: tuple[int, ...] = ()
+    noisy_reuse_steps: tuple[int, ...] = ()
+    record_noisy_delta_step: int | None = None
+    noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None
+    noisy_ffn_cache: dict[int, torch.Tensor] = field(default_factory=dict)
+    within_anchor_step_by_ref: dict[int, int] = field(default_factory=dict)
+    actual_within_anchor_captures_set: set[tuple[int, int, int]] = field(default_factory=set)
+    actual_within_origins_read: set[int] = field(default_factory=set)
+    actual_cross_origins_read: set[int] = field(default_factory=set)
+    executed_ffn_skips: int = 0
+    skipped_block_indices: set[int] = field(default_factory=set)
+    omitted_single_ffn_macs: int = 0
     h2d_bytes: int = 0
     h2d_sync_wait_s: float = 0.0
     drift_records: list[dict[str, Any]] = field(default_factory=list)
@@ -449,7 +468,10 @@ class StepExecutionContext:
 def _resolve_flux2_ref_source(ctx: StepExecutionContext, rk: int, layer_idx: int) -> tuple[str, int]:
     plan = ctx.plans[rk]
     if ctx.step_idx in plan.within_reuse_steps and rk in ctx.within_kv_by_ref:
-        return "within", int(plan.anchor_step) if plan.anchor_step is not None else max(0, ctx.step_idx - 1)
+        anc_w = ctx.within_anchor_step_by_ref.get(rk)
+        if anc_w is None:
+            anc_w = int(plan.anchor_step) if plan.anchor_step is not None else max(0, ctx.step_idx - 1)
+        return "within", int(anc_w)
     if plan.source_round is not None and plan.anchor_step is not None:
         return "cross", int(plan.anchor_step)
     if plan.anchor_step is not None and rk not in ctx.within_kv_by_ref:
@@ -555,6 +577,7 @@ def _assemble_and_attend_flux2(
 
             for rk in reused_refs:
                 _, src_step = _source_step_for(rk)
+                ctx.actual_cross_origins_read.add(int(src_step))
                 pkey = (src_step, layer_idx, rk)
                 if ctx.supply_mode == "resident":
                     dev_payload = ctx.resident_gpu_bank[pkey]
@@ -634,6 +657,10 @@ def _assemble_and_attend_flux2(
 
     for rk in reused_refs:
         src_kind, src_step = _source_step_for(rk)
+        if src_kind == "within":
+            ctx.actual_within_origins_read.add(int(src_step))
+        else:
+            ctx.actual_cross_origins_read.add(int(src_step))
         rot_native = ctx.ref_rotary_native[rk]
         if src_kind == "within":
             k_pre, v_raw = ctx.within_kv_by_ref[rk][layer_idx]
@@ -779,6 +806,7 @@ class SCADualAttnProcessor:
                 )
             if ref_k in ctx.within_capture_refs:
                 ctx.within_kv_by_ref.setdefault(ref_k, {})[self.layer_idx] = (kk.detach().clone(), vv.detach().clone())
+                ctx.actual_within_anchor_captures_set.add((int(ctx.step_idx), 0, int(ref_k)))
             if need_drift and ctx.drift_reference_bank is not None:
                 ref_ent = ctx.drift_reference_bank.entries.get((ctx.step_idx, self.layer_idx, ref_k))
                 if ref_ent is not None:
@@ -853,6 +881,41 @@ class SCASingleAttnProcessor:
             return self.orig_processor(attn, hidden_states, attention_mask, image_rotary_emb)
 
         reused_refs = ctx.reused_refs_by_layer.get(self.layer_idx, [])
+        idx_s = self.layer_idx - int(ctx.num_dual)
+        nctrl = ctx.noisy_ffn_ctrl
+        if nctrl is not None:
+            ctrl_layer_idx = (
+                self.layer_idx
+                if (nctrl._layer_group_map and max(nctrl._layer_group_map.keys()) >= int(ctx.num_single))
+                else idx_s
+            )
+            skip_via_nctrl = (
+                not nctrl.profiling
+                and nctrl.should_skip(ctx.step_idx, 0, ctrl_layer_idx)
+                and (not ctx.noisy_skip_blocks or idx_s in ctx.noisy_skip_blocks)
+            )
+            obs_via_nctrl = bool(nctrl.profiling or nctrl.should_observe(ctx.step_idx, 0, ctrl_layer_idx))
+        else:
+            ctrl_layer_idx = idx_s
+            skip_via_nctrl = False
+            obs_via_nctrl = False
+
+        ffn_only_mode = ctx.noisy_skip_mode == "single_ffn_only"
+        skip_via_ffn_cache = (
+            ffn_only_mode
+            and nctrl is None
+            and (ctx.step_idx in ctx.noisy_reuse_steps)
+            and (idx_s in ctx.noisy_skip_blocks)
+            and (idx_s in ctx.noisy_ffn_cache)
+        )
+        record_via_ffn_cache = (
+            ffn_only_mode
+            and nctrl is None
+            and (ctx.record_noisy_delta_step == ctx.step_idx)
+            and (idx_s in ctx.noisy_skip_blocks)
+        )
+        need_single_ffn_hook = skip_via_nctrl or obs_via_nctrl or skip_via_ffn_cache or record_via_ffn_cache
+
         need_within = bool(ctx.within_capture_refs)
         need_cross = bool(ctx.capture_refs and ctx.capture_bank is not None)
         need_drift = bool(ctx.collect_drift and ctx.drift_reference_bank is not None and self.layer_idx in PROBE_FLUX2_DRIFT_LAYERS)
@@ -876,13 +939,26 @@ class SCASingleAttnProcessor:
             and not need_probe
             and not need_sketch
             and not need_online_obs
+            and not need_single_ffn_hook
         ):
             return self.orig_processor(attn, hidden_states, attention_mask, image_rotary_emb)
 
-        proj = attn.to_qkv_mlp_proj(hidden_states)
-        qkv, mlp_hidden_states = torch.split(
-            proj, [3 * attn.inner_dim, attn.mlp_hidden_dim * attn.mlp_mult_factor], dim=-1
-        )
+        qkv_dim = 3 * int(attn.inner_dim)
+        mlp_in_dim = int(attn.mlp_hidden_dim) * int(attn.mlp_mult_factor)
+        mlp_mid_dim = int(attn.mlp_hidden_dim)
+        skip_mlp_now = skip_via_nctrl or skip_via_ffn_cache
+        if skip_mlp_now:
+            w_proj = attn.to_qkv_mlp_proj.weight
+            b_proj = attn.to_qkv_mlp_proj.bias
+            qkv = F.linear(
+                hidden_states,
+                w_proj[:qkv_dim],
+                b_proj[:qkv_dim] if b_proj is not None else None,
+            )
+            mlp_hidden_states = None
+        else:
+            proj = attn.to_qkv_mlp_proj(hidden_states)
+            qkv, mlp_hidden_states = torch.split(proj, [qkv_dim, mlp_in_dim], dim=-1)
         query, key, value = qkv.chunk(3, dim=-1)
         query = attn.norm_q(query.unflatten(-1, (attn.heads, -1)))
         key = attn.norm_k(key.unflatten(-1, (attn.heads, -1)))
@@ -900,6 +976,7 @@ class SCASingleAttnProcessor:
                 )
             if ref_k in ctx.within_capture_refs:
                 ctx.within_kv_by_ref.setdefault(ref_k, {})[self.layer_idx] = (kk.detach().clone(), vv.detach().clone())
+                ctx.actual_within_anchor_captures_set.add((int(ctx.step_idx), 0, int(ref_k)))
             if need_drift and ctx.drift_reference_bank is not None:
                 ref_ent = ctx.drift_reference_bank.entries.get((ctx.step_idx, self.layer_idx, ref_k))
                 if ref_ent is not None:
@@ -929,9 +1006,100 @@ class SCASingleAttnProcessor:
             parallel_config=self._parallel_config,
         )
         attn_out = attn_out.flatten(2, 3).to(query.dtype)
-        mlp_hidden_states = attn.mlp_act_fn(mlp_hidden_states)
-        out = torch.cat([attn_out, mlp_hidden_states], dim=-1)
-        return attn.to_out(out)
+        if not need_single_ffn_hook:
+            assert mlp_hidden_states is not None
+            mlp_hidden_states = attn.mlp_act_fn(mlp_hidden_states)
+            out = torch.cat([attn_out, mlp_hidden_states], dim=-1)
+            return attn.to_out(out)
+
+        w_proj = attn.to_qkv_mlp_proj.weight
+        b_proj = attn.to_qkv_mlp_proj.bias
+        w_mlp_in = w_proj[qkv_dim:]
+        b_mlp_in = b_proj[qkv_dim:] if b_proj is not None else None
+        w_out = attn.to_out.weight
+        b_out = attn.to_out.bias
+        w_attn_out = w_out[:, : int(attn.inner_dim)]
+        w_mlp_out = w_out[:, int(attn.inner_dim) :]
+
+        attn_branch = F.linear(attn_out, w_attn_out, b_out)
+        n_txt = int(ctx.n_txt)
+        n_out = int(ctx.n_out)
+        ffn_row_macs = int(attn.query_dim) * int(mlp_in_dim) + int(mlp_mid_dim) * int(attn.out_dim)
+        has_active_refs = int(hidden_states.shape[1]) > (n_txt + n_out)
+
+        def _run_mlp_slice(hs_slice: torch.Tensor) -> torch.Tensor:
+            if int(hs_slice.shape[1]) <= 0:
+                return hs_slice.new_empty((int(hs_slice.shape[0]), 0, int(attn.out_dim)), dtype=attn_branch.dtype)
+            act_sl = attn.mlp_act_fn(F.linear(hs_slice, w_mlp_in, b_mlp_in))
+            return F.linear(act_sl, w_mlp_out, None).to(dtype=attn_branch.dtype)
+
+        if skip_via_nctrl:
+            assert nctrl is not None
+            if nctrl.cfg.mode == "full_seq":
+                pred_tn = nctrl.reconstruct(
+                    0,
+                    ctrl_layer_idx,
+                    float(ctx.sigma),
+                    whole_mlp_bypassed=(not has_active_refs),
+                    n_rows=(n_txt + n_out),
+                    ffn_row_macs=ffn_row_macs,
+                    step_idx=ctx.step_idx,
+                ).to(dtype=attn_branch.dtype)
+                if not has_active_refs:
+                    mlp_branch = pred_tn
+                else:
+                    ref_mlp = _run_mlp_slice(hidden_states[:, n_txt + n_out :])
+                    mlp_branch = torch.cat([pred_tn[:, :n_txt], pred_tn[:, n_txt:], ref_mlp], dim=1)
+            else:
+                pred_noisy = nctrl.reconstruct(
+                    0,
+                    ctrl_layer_idx,
+                    float(ctx.sigma),
+                    whole_mlp_bypassed=False,
+                    n_rows=n_out,
+                    ffn_row_macs=ffn_row_macs,
+                    step_idx=ctx.step_idx,
+                ).to(dtype=attn_branch.dtype)
+                txt_mlp = _run_mlp_slice(hidden_states[:, :n_txt])
+                if has_active_refs:
+                    ref_mlp = _run_mlp_slice(hidden_states[:, n_txt + n_out :])
+                    mlp_branch = torch.cat([txt_mlp, pred_noisy, ref_mlp], dim=1)
+                else:
+                    mlp_branch = torch.cat([txt_mlp, pred_noisy], dim=1)
+            ctx.executed_ffn_skips += 1
+            ctx.skipped_block_indices.add(idx_s)
+            return attn_branch + mlp_branch
+
+        if skip_via_ffn_cache:
+            pred_noisy = ctx.noisy_ffn_cache[idx_s].to(device=hidden_states.device, dtype=attn_branch.dtype)
+            txt_mlp = _run_mlp_slice(hidden_states[:, :n_txt])
+            if has_active_refs:
+                ref_mlp = _run_mlp_slice(hidden_states[:, n_txt + n_out :])
+                mlp_branch = torch.cat([txt_mlp, pred_noisy, ref_mlp], dim=1)
+            else:
+                mlp_branch = torch.cat([txt_mlp, pred_noisy], dim=1)
+            ctx.executed_ffn_skips += 1
+            ctx.skipped_block_indices.add(idx_s)
+            ctx.omitted_single_ffn_macs += int(n_out) * int(ffn_row_macs)
+            return attn_branch + mlp_branch
+
+        assert mlp_hidden_states is not None
+        mlp_act = attn.mlp_act_fn(mlp_hidden_states)
+        mlp_branch = F.linear(mlp_act, w_mlp_out, None).to(dtype=attn_branch.dtype)
+        noisy_mlp_branch = mlp_branch[:, n_txt : n_txt + n_out]
+        if obs_via_nctrl and nctrl is not None:
+            obs_tensor = (
+                torch.cat([mlp_branch[:, :n_txt], noisy_mlp_branch], dim=1)
+                if nctrl.cfg.mode == "full_seq"
+                else noisy_mlp_branch
+            )
+            if nctrl.profiling:
+                nctrl.profile_observe(ctx.step_idx, 0, ctrl_layer_idx, float(ctx.sigma), obs_tensor)
+            elif nctrl.should_observe(ctx.step_idx, 0, ctrl_layer_idx):
+                nctrl.record_anchor(0, ctrl_layer_idx, float(ctx.sigma), obs_tensor)
+        if record_via_ffn_cache:
+            ctx.noisy_ffn_cache[idx_s] = noisy_mlp_branch.detach()
+        return attn_branch + mlp_branch
 
 
 def install_sca_processors(
@@ -999,6 +1167,11 @@ def _run_transformer_step(
     noisy_reuse_steps: tuple[int, ...] = (),
     noisy_delta_cache: dict[int, torch.Tensor] | None = None,
     record_noisy_delta_step: int | None = None,
+    noisy_skip_mode: Literal["whole_block_when_no_active_refs", "sliced_noisy_delta", "single_ffn_only"] = "whole_block_when_no_active_refs",
+    noisy_slice_delta_cache: dict[int, torch.Tensor] | None = None,
+    noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None,
+    noisy_ffn_cache: dict[int, torch.Tensor] | None = None,
+    within_anchor_step_by_ref: dict[int, int] | None = None,
     capture_sketch_bank: GpuSketchBank | None = None,
     online_observer: GpuOnlineDriftObserver | None = None,
     dbcache_cfg: Any = None,
@@ -1096,6 +1269,16 @@ def _run_transformer_step(
         measure_per_token_attn=measure_per_token_attn,
         capture_sketch_bank=capture_sketch_bank,
         online_observer=online_observer,
+        num_dual=num_dual,
+        num_single=num_single,
+        sigma=float(timestep.flatten()[0].item()),
+        noisy_skip_mode=str(noisy_skip_mode),
+        noisy_skip_blocks=tuple(int(x) for x in noisy_skip_blocks),
+        noisy_reuse_steps=tuple(int(x) for x in noisy_reuse_steps),
+        record_noisy_delta_step=record_noisy_delta_step,
+        noisy_ffn_ctrl=noisy_ffn_ctrl,
+        noisy_ffn_cache=(noisy_ffn_cache if noisy_ffn_cache is not None else {}),
+        within_anchor_step_by_ref=(within_anchor_step_by_ref if within_anchor_step_by_ref is not None else {}),
     )
     # Kick off async H2D prefetch for layer 0 only when layer 0 actually uses pool+triton
     layer0_refs = reused_refs_by_layer.get(0, [])
@@ -1128,31 +1311,94 @@ def _run_transformer_step(
             torch.cat([text_rotary_emb[1], image_rotary_emb[1]], dim=0),
         )
 
+        executed_block_skips = 0
+        executed_sliced_delta_skips = 0
+        quality_sim_sliced_delta_count = 0
+        active_refs_blocked_skips = 0
+        omitted_single_block_macs = 0
+
+        def _single_block_macs() -> int:
+            heads_m = int(getattr(transformer.config, "num_attention_heads", 24))
+            head_dim_m = int(getattr(transformer.config, "attention_head_dim", 128))
+            inner_m = heads_m * head_dim_m
+            mlp_ratio_m = float(getattr(transformer.config, "mlp_ratio", 3.0))
+            mlp_hidden_m = int(round(inner_m * mlp_ratio_m))
+            seq_q_m = n_txt + n_out
+            seq_k_m = n_txt + n_out + sum(ref_tokens[k] for k in range(num_refs) if k not in retired_refs)
+            return int(
+                4 * seq_q_m * inner_m * inner_m
+                + seq_q_m * (inner_m * (2 * mlp_hidden_m) + mlp_hidden_m * inner_m)
+                + 2 * seq_q_m * seq_k_m * heads_m * head_dim_m
+            )
+
         def _run_single_block(idx_s: int, hs_in: torch.Tensor) -> torch.Tensor:
+            nonlocal executed_block_skips, executed_sliced_delta_skips, quality_sim_sliced_delta_count, active_refs_blocked_skips, omitted_single_block_macs
             blk = transformer.single_transformer_blocks[idx_s]
-            if (
-                can_noisy_skip
-                and noisy_delta_cache is not None
-                and step_idx in noisy_reuse_steps
-                and idx_s in noisy_skip_blocks
-                and idx_s in noisy_delta_cache
-            ):
-                return hs_in + noisy_delta_cache[idx_s]
-            if (
-                can_noisy_skip
-                and noisy_delta_cache is not None
-                and record_noisy_delta_step == step_idx
-                and idx_s in noisy_skip_blocks
-            ):
-                prev_hs = hs_in
-                out_hs = blk(
-                    hidden_states=hs_in,
-                    encoder_hidden_states=None,
-                    temb_mod=single_stream_mod,
-                    image_rotary_emb=concat_rotary_emb,
-                )
-                noisy_delta_cache[idx_s] = (out_hs - prev_hs).detach()
-                return out_hs
+            if noisy_skip_mode == "whole_block_when_no_active_refs":
+                if step_idx in noisy_reuse_steps and idx_s in noisy_skip_blocks:
+                    if can_noisy_skip and noisy_delta_cache is not None and idx_s in noisy_delta_cache:
+                        executed_block_skips += 1
+                        ctx.skipped_block_indices.add(idx_s)
+                        omitted_single_block_macs += _single_block_macs()
+                        return hs_in + noisy_delta_cache[idx_s]
+                    if not can_noisy_skip:
+                        active_refs_blocked_skips += 1
+                if (
+                    can_noisy_skip
+                    and noisy_delta_cache is not None
+                    and record_noisy_delta_step == step_idx
+                    and idx_s in noisy_skip_blocks
+                ):
+                    prev_hs = hs_in
+                    out_hs = blk(
+                        hidden_states=hs_in,
+                        encoder_hidden_states=None,
+                        temb_mod=single_stream_mod,
+                        image_rotary_emb=concat_rotary_emb,
+                    )
+                    noisy_delta_cache[idx_s] = (out_hs - prev_hs).detach()
+                    return out_hs
+            elif noisy_skip_mode == "sliced_noisy_delta":
+                if step_idx in noisy_reuse_steps and idx_s in noisy_skip_blocks:
+                    if (
+                        can_noisy_skip
+                        and noisy_delta_cache is not None
+                        and idx_s in noisy_delta_cache
+                        and tuple(noisy_delta_cache[idx_s].shape) == tuple(hs_in.shape)
+                    ):
+                        executed_block_skips += 1
+                        ctx.skipped_block_indices.add(idx_s)
+                        omitted_single_block_macs += _single_block_macs()
+                        return hs_in + noisy_delta_cache[idx_s]
+                    if noisy_slice_delta_cache is not None and idx_s in noisy_slice_delta_cache:
+                        out_hs = blk(
+                            hidden_states=hs_in,
+                            encoder_hidden_states=None,
+                            temb_mod=single_stream_mod,
+                            image_rotary_emb=concat_rotary_emb,
+                        )
+                        out_hs = out_hs.clone()
+                        out_hs[:, n_txt : n_txt + n_out] = (
+                            hs_in[:, n_txt : n_txt + n_out]
+                            + noisy_slice_delta_cache[idx_s].to(device=hs_in.device, dtype=out_hs.dtype)
+                        )
+                        quality_sim_sliced_delta_count += 1
+                        return out_hs
+                if record_noisy_delta_step == step_idx and idx_s in noisy_skip_blocks:
+                    prev_hs = hs_in
+                    out_hs = blk(
+                        hidden_states=hs_in,
+                        encoder_hidden_states=None,
+                        temb_mod=single_stream_mod,
+                        image_rotary_emb=concat_rotary_emb,
+                    )
+                    if can_noisy_skip and noisy_delta_cache is not None:
+                        noisy_delta_cache[idx_s] = (out_hs - prev_hs).detach()
+                    if noisy_slice_delta_cache is not None:
+                        noisy_slice_delta_cache[idx_s] = (
+                            out_hs[:, n_txt : n_txt + n_out] - prev_hs[:, n_txt : n_txt + n_out]
+                        ).detach()
+                    return out_hs
             return blk(
                 hidden_states=hs_in,
                 encoder_hidden_states=None,
@@ -1309,6 +1555,17 @@ def _run_transformer_step(
             "reused_refs_by_layer": reused_refs_by_layer,
             "active_refs": active_refs,
             "retired_refs": sorted(retired_refs),
+            "actual_within_anchor_captures": ctx.actual_within_anchor_captures_set,
+            "actual_within_origins_read": ctx.actual_within_origins_read,
+            "actual_cross_origins_read": ctx.actual_cross_origins_read,
+            "executed_block_skips": int(executed_block_skips),
+            "executed_sliced_delta_skips": int(executed_sliced_delta_skips),
+            "quality_sim_sliced_delta_count": int(quality_sim_sliced_delta_count),
+            "executed_ffn_skips": int(ctx.executed_ffn_skips),
+            "active_refs_blocked_skips": int(active_refs_blocked_skips),
+            "skipped_block_indices": set(ctx.skipped_block_indices),
+            "omitted_single_block_macs": int(omitted_single_block_macs),
+            "omitted_single_ffn_macs": int(ctx.omitted_single_ffn_macs),
         }
     finally:
         if ring_buf is not None:
@@ -1360,7 +1617,20 @@ def mutate_flux2_plans_from_decision(
     num_inference_steps: int,
 ) -> None:
     """Update remaining-step FLUX.2 plans in place right after the GPU probe step."""
-    if decision.fallback_mode == "full_fresh":
+    if getattr(cfg, "mode", "cross") == "cross":
+        if int(cfg.reuse_start_cross) <= int(cfg.probe_step):
+            raise ValueError(
+                f"Invalid Online FLUX.2 cross config: reuse_start_cross={cfg.reuse_start_cross} "
+                f"must be > probe_step={cfg.probe_step} (cannot mutate past/current probe step)."
+            )
+        t_starts = getattr(cfg, "tiered_start_steps", None)
+        if t_starts is not None and min(int(t_starts[0]), int(t_starts[1])) <= int(cfg.probe_step):
+            raise ValueError(
+                f"Invalid Online FLUX.2 cross config: tiered_start_steps={t_starts} "
+                f"must be > probe_step={cfg.probe_step}."
+            )
+
+    if decision.fallback_mode == "full_fresh" or not decision.reuse_refs:
         for k, p in plans.items():
             plans[k] = SCARefPlan(
                 ref_idx=k,
@@ -1374,42 +1644,17 @@ def mutate_flux2_plans_from_decision(
             )
         return
 
+    n_steps = int(num_inference_steps)
+    refresh_steps = tuple(
+        sorted({int(r) for r in (getattr(cfg, "refresh_steps", ()) or ()) if 0 <= int(r) < n_steps})
+    )
+    refresh_set = set(refresh_steps)
     h_age = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
-    if cfg.mode == "cross":
-        start_s = int(cfg.reuse_start_cross)
-        reuse_steps = tuple(range(start_s, int(num_inference_steps)))
-        anc_within = max(0, start_s - 1)
-        within_steps = tuple(s for s in reuse_steps if h_age > 0 and (s - anc_within) <= h_age)
-        has_cross = any(s not in within_steps for s in reuse_steps)
-        src_round: int | None = 0 if has_cross else None
-        anc_step: int | None = None if has_cross else anc_within
-    else:
-        anc_step = int(cfg.within_anchor_step)
-        reuse_steps = tuple(range(anc_step + 1, int(num_inference_steps)))
-        within_steps = reuse_steps
-        src_round = None
+    start_step_by_ref, handoff_age_by_ref = resolve_per_ref_aging_params(decision, cfg, len(plans))
+    reuse_set = {int(k) for k in decision.reuse_refs}
 
-    reuse_set = set(decision.reuse_refs)
-    within_set = set(within_steps)
     for k, p in plans.items():
-        if k in reuse_set:
-            eff_steps = tuple(s for s in reuse_steps if p.retire_step is None or s < int(p.retire_step))
-            eff_within = tuple(s for s in eff_steps if s in within_set)
-            eff_src = src_round if eff_steps else None
-            eff_anc = anc_step if eff_steps else None
-            plans[k] = SCARefPlan(
-                ref_idx=k,
-                ref_sha256=hashes[k],
-                reuse_steps=eff_steps,
-                within_reuse_steps=eff_within,
-                source_round=eff_src,
-                anchor_step=eff_anc,
-                token_mask=p.token_mask,
-                retire_step=p.retire_step,
-                role=p.role,
-                expected_remaining_uses=p.expected_remaining_uses,
-            )
-        else:
+        if k not in reuse_set:
             plans[k] = SCARefPlan(
                 ref_idx=k,
                 ref_sha256=hashes[k],
@@ -1420,6 +1665,56 @@ def mutate_flux2_plans_from_decision(
                 role=p.role,
                 expected_remaining_uses=p.expected_remaining_uses,
             )
+            continue
+
+        if cfg.mode == "cross":
+            start_s_k = max(int(cfg.probe_step) + 1, int(start_step_by_ref.get(k, cfg.reuse_start_cross)))
+            h_k = max(0, int(handoff_age_by_ref.get(k, h_age)))
+            cur_anchor_k = max(0, start_s_k - 1)
+            eff_reuse_list: list[int] = []
+            eff_within_list: list[int] = []
+            for s in range(start_s_k, n_steps):
+                if p.retire_step is not None and s >= int(p.retire_step):
+                    break
+                if s in refresh_set:
+                    cur_anchor_k = s
+                    continue
+                eff_reuse_list.append(s)
+                age = s - cur_anchor_k
+                if h_k > 0 and cur_anchor_k >= int(cfg.probe_step) and 1 <= age <= h_k:
+                    eff_within_list.append(s)
+            eff_steps = tuple(eff_reuse_list)
+            eff_within = tuple(eff_within_list)
+            has_cross = any(s not in eff_within for s in eff_steps)
+            anc_within = max(0, start_s_k - 1)
+            eff_src: int | None = 0 if (eff_steps and has_cross) else None
+            eff_anc: int | None = None if (eff_steps and has_cross) else (anc_within if eff_steps else None)
+        else:
+            anc_step = int(cfg.within_anchor_step)
+            eff_reuse_list = []
+            for s in range(anc_step + 1, n_steps):
+                if p.retire_step is not None and s >= int(p.retire_step):
+                    break
+                if s in refresh_set:
+                    continue
+                eff_reuse_list.append(s)
+            eff_steps = tuple(eff_reuse_list)
+            eff_within = eff_steps
+            eff_src = None
+            eff_anc = anc_step if eff_steps else None
+
+        plans[k] = SCARefPlan(
+            ref_idx=k,
+            ref_sha256=hashes[k],
+            reuse_steps=eff_steps,
+            within_reuse_steps=eff_within,
+            source_round=eff_src,
+            anchor_step=eff_anc,
+            token_mask=p.token_mask,
+            retire_step=p.retire_step,
+            role=p.role,
+            expected_remaining_uses=p.expected_remaining_uses,
+        )
 
 
 @torch.no_grad()
@@ -1446,6 +1741,9 @@ def run_flux2_request(
     noisy_skip_blocks: tuple[int, ...] = (),
     noisy_reuse_steps: tuple[int, ...] = (),
     record_noisy_delta_step: int | None = None,
+    noisy_skip_mode: Literal["whole_block_when_no_active_refs", "sliced_noisy_delta", "single_ffn_only"] = "whole_block_when_no_active_refs",
+    noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None,
+    assert_noisy_skip_executed: bool = False,
     drift_reference_bank: Flux2PreRopeStepBank | None = None,
     drift_probe_steps: tuple[int, ...] = (),
     measure_noisy_to_ref_attn: bool = False,
@@ -1634,25 +1932,35 @@ def run_flux2_request(
         else None
     )
     capture_stream = torch.cuda.Stream(device=dev, priority=-1) if (cap_set and dev.type == "cuda") else None
+    eff_sk_step = capture_sketch_step
+    eff_sk_layers = tuple(int(l) for l in capture_sketch_layers)
+    eff_sk_stride = int(capture_sketch_pool_stride)
+    if eff_sk_step is None and online_observer is not None:
+        if online_observer.cfg.mode == "within":
+            eff_sk_step = int(online_observer.probe_step)
+            eff_sk_layers = tuple(sorted(online_observer.probe_layers))
+            eff_sk_stride = int(online_observer.cfg.pool_stride)
+        elif online_observer.cfg.mode == "cross" and cap_set:
+            eff_sk_step = int(online_observer.probe_step)
+            eff_sk_layers = tuple(sorted(online_observer.probe_layers))
+            eff_sk_stride = int(online_observer.cfg.pool_stride)
     capture_sketch_bank = (
         GpuSketchBank(
-            probe_step=int(capture_sketch_step),
-            probe_layers=tuple(int(l) for l in capture_sketch_layers),
-            pool_stride=int(capture_sketch_pool_stride),
+            probe_step=int(eff_sk_step),
+            probe_layers=eff_sk_layers,
+            pool_stride=eff_sk_stride,
             n_refs=len(images),
             ref_sha_by_k={k: str(hashes[k]) for k in range(len(images))},
             source_ref_hashes=tuple(str(h) for h in hashes),
         )
-        if capture_sketch_step is not None
+        if (not uninstrumented and eff_sk_step is not None)
         else None
     )
-    if (
-        online_observer is not None
-        and online_observer.cfg.mode == "within"
-        and capture_sketch_bank is not None
-        and online_observer.sketch_banks
-    ):
-        online_observer.sketch_banks[0] = capture_sketch_bank
+    if online_observer is not None and online_observer.cfg.mode == "within" and capture_sketch_bank is not None:
+        if online_observer.sketch_banks:
+            online_observer.sketch_banks[0] = capture_sketch_bank
+        else:
+            online_observer.sketch_banks.append(capture_sketch_bank)
 
     heads = int(pipe.transformer.config.num_attention_heads)
     head_dim = int(pipe.transformer.config.attention_head_dim)
@@ -1702,6 +2010,22 @@ def run_flux2_request(
     else:
         dual_procs, single_procs, orig_dual, orig_single = install_sca_processors(pipe.transformer)
     noisy_delta_cache: dict[int, torch.Tensor] = {}
+    noisy_slice_delta_cache: dict[int, torch.Tensor] = {}
+    noisy_ffn_cache: dict[int, torch.Tensor] = {}
+    within_anchor_step_by_ref: dict[int, int] = {}
+    actual_within_captures_set: set[tuple[int, int, int]] = set()
+    actual_within_origins_read_set: set[int] = set()
+    actual_cross_origins_read_set: set[int] = set()
+    total_block_skips = 0
+    total_sliced_delta_skips = 0
+    total_quality_sim_sliced_delta = 0
+    total_ffn_skips = 0
+    total_active_refs_blocked_skips = 0
+    all_skipped_block_indices: set[int] = set()
+    omitted_block_macs = 0
+    omitted_ffn_macs = 0
+    if noisy_ffn_ctrl is not None:
+        noisy_ffn_ctrl.reset_request()
     step_timings_s: list[float] = []
     h2d_sync_wait_s = 0.0
     h2d_unfused_bytes = 0
@@ -1714,15 +2038,27 @@ def run_flux2_request(
     online_decision: OnlineDecision | None = None
 
     ev_den0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
-    eff_within_capture_step = capture_within_step
-    if (
-        eff_within_capture_step is None
-        and not uninstrumented
-        and online_observer is not None
-        and online_observer.cfg.mode == "cross"
-        and int(getattr(online_observer.cfg, "handoff_age", 0) or 0) > 0
-    ):
-        eff_within_capture_step = max(0, int(online_observer.cfg.reuse_start_cross) - 1)
+    eff_within_capture_steps: set[int] = set()
+    if capture_within_step is not None:
+        eff_within_capture_steps.add(int(capture_within_step))
+    if not uninstrumented and online_observer is not None:
+        ocfg = online_observer.cfg
+        if ocfg.mode == "within":
+            if capture_within_step is None:
+                eff_within_capture_steps.add(int(ocfg.within_anchor_step))
+        else:
+            h_vals = [int(getattr(ocfg, "handoff_age", 0) or 0)]
+            h_tier = getattr(ocfg, "handoff_age_by_tier", None)
+            if h_tier:
+                h_vals.extend(int(x) for x in h_tier if x is not None)
+            if any(h > 0 for h in h_vals) and capture_within_step is None:
+                eff_within_capture_steps.add(max(0, int(ocfg.reuse_start_cross) - 1))
+                t_starts = getattr(ocfg, "tiered_start_steps", None)
+                if t_starts:
+                    for st_t in t_starts:
+                        eff_within_capture_steps.add(max(0, int(st_t) - 1))
+            for r_step in (getattr(ocfg, "refresh_steps", ()) or ()):
+                eff_within_capture_steps.add(int(r_step))
     t_den0 = time.perf_counter()
     if ev_den0 is not None:
         ev_den0.record()
@@ -1755,7 +2091,17 @@ def run_flux2_request(
                     target_refs = set(range(len(images))) if capture_target_refs is None else set(capture_target_refs)
                 else:
                     target_refs = set()
-                within_cap = set(range(len(images))) if (eff_within_capture_step is not None and i == eff_within_capture_step) else set()
+                if i in eff_within_capture_steps:
+                    within_cap = {
+                        k
+                        for k in range(len(images))
+                        if i not in eff_plans[k].reuse_steps
+                        and (eff_plans[k].retire_step is None or i < int(eff_plans[k].retire_step))
+                    }
+                    for k_wc in within_cap:
+                        within_anchor_step_by_ref[k_wc] = i
+                else:
+                    within_cap = set()
                 noise_pred, step_meta = _run_transformer_step(
                     pipe.transformer,
                     noisy_latents=latents,
@@ -1790,6 +2136,11 @@ def run_flux2_request(
                     noisy_reuse_steps=noisy_reuse_steps,
                     noisy_delta_cache=noisy_delta_cache if noisy_skip_blocks else None,
                     record_noisy_delta_step=record_noisy_delta_step,
+                    noisy_skip_mode=noisy_skip_mode,
+                    noisy_slice_delta_cache=noisy_slice_delta_cache if noisy_skip_blocks else None,
+                    noisy_ffn_ctrl=noisy_ffn_ctrl,
+                    noisy_ffn_cache=noisy_ffn_cache,
+                    within_anchor_step_by_ref=within_anchor_step_by_ref,
                     capture_sketch_bank=capture_sketch_bank,
                     online_observer=online_observer,
                     dbcache_cfg=dbcache_cfg,
@@ -1801,6 +2152,17 @@ def run_flux2_request(
                 h2d_unfused_bytes += int(step_meta["h2d_bytes"])
                 drift_records.extend(step_meta["drift_records"])
                 attn_mass_records.extend(step_meta["attn_mass_records"])
+                actual_within_captures_set.update(step_meta["actual_within_anchor_captures"])
+                actual_within_origins_read_set.update(step_meta["actual_within_origins_read"])
+                actual_cross_origins_read_set.update(step_meta["actual_cross_origins_read"])
+                total_block_skips += int(step_meta["executed_block_skips"])
+                total_sliced_delta_skips += int(step_meta["executed_sliced_delta_skips"])
+                total_quality_sim_sliced_delta += int(step_meta["quality_sim_sliced_delta_count"])
+                total_ffn_skips += int(step_meta["executed_ffn_skips"])
+                total_active_refs_blocked_skips += int(step_meta["active_refs_blocked_skips"])
+                all_skipped_block_indices.update(step_meta["skipped_block_indices"])
+                omitted_block_macs += int(step_meta["omitted_single_block_macs"])
+                omitted_ffn_macs += int(step_meta["omitted_single_ffn_macs"])
                 step_active_refs.append(tuple(step_meta["active_refs"]))
                 retired_set = set(step_meta["retired_refs"])
                 step_kv_refs.append(tuple(k for k in range(len(images)) if k not in retired_set))
@@ -1866,6 +2228,8 @@ def run_flux2_request(
     finally:
         if not uninstrumented:
             restore_sca_processors(pipe.transformer, orig_dual, orig_single)
+        if noisy_ffn_ctrl is not None:
+            noisy_ffn_ctrl.clear()
 
     denoise_cuda_s = 0.0
     if ev_den0 is not None:
@@ -1921,6 +2285,95 @@ def run_flux2_request(
         step_kv_refs=step_kv_refs,
         reused_by_step_layer=reused_by_step_layer,
     )
+    omitted_ctrl_ffn_macs = int(noisy_ffn_ctrl.omitted_ffn_macs) if noisy_ffn_ctrl is not None else 0
+    eff_mac_meth = max(
+        1 if mac_nat > 0 else 0,
+        int(mac_meth) - int(omitted_block_macs) - int(omitted_ffn_macs) - omitted_ctrl_ffn_macs,
+    )
+    compute_skip_executed = bool((total_block_skips + total_ffn_skips) > 0)
+    noisy_skip_audit: dict[str, Any] = {
+        "noisy_skip_mode": str(noisy_skip_mode),
+        "requested_skip_blocks": [int(x) for x in noisy_skip_blocks],
+        "requested_reuse_steps": [int(x) for x in noisy_reuse_steps],
+        "record_noisy_delta_step": record_noisy_delta_step,
+        "executed_block_skips": int(total_block_skips),
+        "executed_sliced_delta_skips": int(total_sliced_delta_skips),
+        "quality_sim_sliced_delta_count": int(total_quality_sim_sliced_delta),
+        "executed_ffn_skips": int(total_ffn_skips),
+        "compute_skip_executed": compute_skip_executed,
+        "active_refs_blocked_skips": int(total_active_refs_blocked_skips),
+        "skipped_block_indices": sorted(all_skipped_block_indices),
+        "omitted_block_macs": int(omitted_block_macs),
+        "omitted_ffn_macs": int(omitted_ffn_macs + omitted_ctrl_ffn_macs),
+        "noisy_ffn_audit": noisy_ffn_ctrl.audit_dict() if noisy_ffn_ctrl is not None else None,
+    }
+    if assert_noisy_skip_executed:
+        if (
+            noisy_skip_blocks
+            and noisy_reuse_steps
+            and (total_block_skips + total_ffn_skips + total_quality_sim_sliced_delta) == 0
+        ):
+            raise RuntimeError(
+                f"assert_noisy_skip_executed failed for FLUX.2: noisy_skip_mode={noisy_skip_mode!r}, "
+                f"noisy_skip_blocks={noisy_skip_blocks}, noisy_reuse_steps={noisy_reuse_steps}, "
+                f"audit={noisy_skip_audit}"
+            )
+        if noisy_ffn_ctrl is not None:
+            noisy_ffn_ctrl.assert_executed_if_configured()
+
+    refresh_cfg = (
+        {
+            int(r)
+            for r in (getattr(online_observer.cfg, "refresh_steps", ()) or ())
+            if 0 <= int(r) < int(num_inference_steps)
+        }
+        if online_observer is not None
+        else set()
+    )
+    reuse_active = online_decision is None or online_decision.fallback_mode != "full_fresh"
+    n_fresh_steps = 0
+    n_within_steps = 0
+    n_cross_steps = 0
+    n_refresh_steps = 0
+    for s_idx in range(int(num_inference_steps)):
+        active_step_refs = [
+            k
+            for k in range(len(images))
+            if eff_plans[k].retire_step is None or s_idx < int(eff_plans[k].retire_step)
+        ]
+        s_within = any(s_idx in eff_plans[k].within_reuse_steps for k in active_step_refs)
+        s_cross = any(
+            (s_idx in eff_plans[k].reuse_steps) and (s_idx not in eff_plans[k].within_reuse_steps)
+            for k in active_step_refs
+        )
+        if s_within:
+            n_within_steps += 1
+        if s_cross:
+            n_cross_steps += 1
+        if not s_within and not s_cross:
+            n_fresh_steps += 1
+        if reuse_active and s_idx in refresh_cfg and not s_within and not s_cross:
+            n_refresh_steps += 1
+
+    action_audit: dict[str, Any] = {
+        "n_fresh_steps": int(n_fresh_steps),
+        "n_within_steps": int(n_within_steps),
+        "n_cross_steps": int(n_cross_steps),
+        "n_refresh_steps": int(n_refresh_steps),
+        "n_fresh_calls": int(n_fresh_steps),
+        "n_within_calls": int(n_within_steps),
+        "n_cross_calls": int(n_cross_steps),
+        "actual_within_anchor_captures": [list(x) for x in sorted(actual_within_captures_set)],
+        "actual_within_origins_read": sorted(actual_within_origins_read_set),
+        "actual_cross_origins_read": sorted(actual_cross_origins_read_set),
+        "noisy_ffn_audit": noisy_ffn_ctrl.audit_dict() if noisy_ffn_ctrl is not None else None,
+        "noisy_skip_audit": noisy_skip_audit,
+        "late_cfg_audit": None,
+        "n_noisy_skipped_sites": len(noisy_ffn_ctrl.executed_skip_sites) if noisy_ffn_ctrl is not None else 0,
+        "n_noisy_skipped_blocks": int(total_block_skips),
+        "quality_sim_sliced_delta_count": int(total_quality_sim_sliced_delta),
+        "n_late_cfg_skipped_steps": 0,
+    }
     non_denoise_s = frontend_s + vae_decode_s
     return {
         "image": out_img,
@@ -1951,8 +2404,10 @@ def run_flux2_request(
             "n_out_tokens": image_seq_len,
         },
         "theoretical_native_macs": mac_nat,
-        "theoretical_method_macs": mac_meth,
-        "theoretical_macs_speedup": float(mac_nat) / float(mac_meth) if mac_meth else 1.0,
+        "theoretical_method_macs": eff_mac_meth,
+        "theoretical_macs_speedup": float(mac_nat) / float(eff_mac_meth) if eff_mac_meth else 1.0,
+        "noisy_skip_audit": noisy_skip_audit,
+        "action_audit": action_audit,
         "h2d_bytes": int(h2d_bytes),
         "ring_pinned_bytes": int(ring_bytes),
         "ring_profile": ring_profile,

@@ -64,12 +64,43 @@ V2_7_AGING_MAIN_SHARDS = (
     "H10A_O_b",
     "H10A_F",
 )
+V2_8_EXPANDED_SCAN_SMOKE_SHARDS = ("H11_smoke",)
+V2_8_EXPANDED_SCAN_STAGE1_SHARDS = ("H11Q_cal_scan", "H11O_cal_scan", "H11QL_cal_scan", "H11F_cal_scan")
+V2_8_EXPANDED_SCAN_STAGE2_SHARDS = ("H11Q_val_gate", "H11O_val_gate", "H11QL_val_gate", "H11F_val_gate")
+V2_8_EXPANDED_SCAN_STAGE3_SHARDS = (
+    "H11Q_f36_a",
+    "H11Q_f36_b",
+    "H11O_f36_a",
+    "H11O_f36_b",
+    "H11QL_f36_a",
+    "H11QL_f36_b",
+    "H11F_f36",
+)
+ALL_V2_8_SHARDS = (
+    *V2_8_EXPANDED_SCAN_SMOKE_SHARDS,
+    *V2_8_EXPANDED_SCAN_STAGE1_SHARDS,
+    *V2_8_EXPANDED_SCAN_STAGE2_SHARDS,
+    *V2_8_EXPANDED_SCAN_STAGE3_SHARDS,
+)
 
 SHARD_DEPS: dict[str, tuple[str, ...]] = {
     **{sid: () for sid in V2_5_P0_GATE_SHARDS},
     "H9QL_cal": (),
     **{sid: ("H9QL_cal",) for sid in V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS},
     **{sid: () for sid in V2_7_AGING_MAIN_SHARDS},
+    "H11_smoke": (),
+    **{sid: () for sid in V2_8_EXPANDED_SCAN_STAGE1_SHARDS},
+    "H11Q_val_gate": ("H11Q_cal_scan",),
+    "H11O_val_gate": ("H11O_cal_scan",),
+    "H11QL_val_gate": ("H11QL_cal_scan",),
+    "H11F_val_gate": ("H11F_cal_scan",),
+    "H11Q_f36_a": ("H11Q_val_gate",),
+    "H11Q_f36_b": ("H11Q_val_gate",),
+    "H11O_f36_a": ("H11O_val_gate",),
+    "H11O_f36_b": ("H11O_val_gate",),
+    "H11QL_f36_a": ("H11QL_val_gate",),
+    "H11QL_f36_b": ("H11QL_val_gate",),
+    "H11F_f36": ("H11F_val_gate",),
 }
 SHARD_EST_MINUTES: dict[str, int] = {
     "H8O_p0_val_guard": 35,
@@ -90,6 +121,22 @@ SHARD_EST_MINUTES: dict[str, int] = {
     "H10A_O_a": 20,
     "H10A_O_b": 20,
     "H10A_F": 6,
+    "H11_smoke": 10,
+    "H11Q_cal_scan": 60,
+    "H11O_cal_scan": 45,
+    "H11QL_cal_scan": 20,
+    "H11F_cal_scan": 10,
+    "H11Q_val_gate": 25,
+    "H11O_val_gate": 20,
+    "H11QL_val_gate": 12,
+    "H11F_val_gate": 6,
+    "H11Q_f36_a": 35,
+    "H11Q_f36_b": 35,
+    "H11O_f36_a": 25,
+    "H11O_f36_b": 25,
+    "H11QL_f36_a": 15,
+    "H11QL_f36_b": 15,
+    "H11F_f36": 8,
 }
 SHARD_PREF_GPU: dict[str, str] = {
     "H8O_p0_val_guard": "any_idle",
@@ -104,6 +151,22 @@ SHARD_PREF_GPU: dict[str, str] = {
     "H10A_O_a": "any_idle",
     "H10A_O_b": "any_idle",
     "H10A_F": "any_idle",
+    "H11_smoke": "h20_96gb",
+    "H11Q_cal_scan": "h20_96gb",
+    "H11O_cal_scan": "any_idle",
+    "H11QL_cal_scan": "h20_96gb",
+    "H11F_cal_scan": "any_idle",
+    "H11Q_val_gate": "h20_96gb",
+    "H11O_val_gate": "any_idle",
+    "H11QL_val_gate": "h20_96gb",
+    "H11F_val_gate": "any_idle",
+    "H11Q_f36_a": "h20_96gb",
+    "H11Q_f36_b": "h20_96gb",
+    "H11O_f36_a": "any_idle",
+    "H11O_f36_b": "any_idle",
+    "H11QL_f36_a": "h20_96gb",
+    "H11QL_f36_b": "h20_96gb",
+    "H11F_f36": "any_idle",
 }
 SHARD_MODEL_NEEDS: dict[str, tuple[str, ...]] = {
     "H8O_p0_val_guard": ("omnigen2",),
@@ -118,6 +181,22 @@ SHARD_MODEL_NEEDS: dict[str, tuple[str, ...]] = {
     "H10A_O_a": ("omnigen2",),
     "H10A_O_b": ("omnigen2",),
     "H10A_F": ("flux2",),
+    "H11_smoke": ("qwen", "qwen_lightning_lora", "omnigen2", "flux2"),
+    "H11Q_cal_scan": ("qwen",),
+    "H11O_cal_scan": ("omnigen2",),
+    "H11QL_cal_scan": ("qwen", "qwen_lightning_lora"),
+    "H11F_cal_scan": ("flux2",),
+    "H11Q_val_gate": ("qwen",),
+    "H11O_val_gate": ("omnigen2",),
+    "H11QL_val_gate": ("qwen", "qwen_lightning_lora"),
+    "H11F_val_gate": ("flux2",),
+    "H11Q_f36_a": ("qwen",),
+    "H11Q_f36_b": ("qwen",),
+    "H11O_f36_a": ("omnigen2",),
+    "H11O_f36_b": ("omnigen2",),
+    "H11QL_f36_a": ("qwen", "qwen_lightning_lora"),
+    "H11QL_f36_b": ("qwen", "qwen_lightning_lora"),
+    "H11F_f36": ("flux2",),
 }
 
 STAGE2_LPT_WEIGHT: dict[str, int] = {
@@ -134,27 +213,36 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H8Q_p0_mech_oracle": 78,
     "H10A_Q_a": 76,
     "H10A_Q_b": 76,
+    "H11Q_f36_a": 76,
+    "H11Q_f36_b": 76,
     "H6O_val": 75,
     "H7O_lifecycle": 70,
     "H8O_p0_mech_oracle": 68,
     "H10A_O_a": 66,
     "H10A_O_b": 66,
+    "H11O_f36_a": 66,
+    "H11O_f36_b": 66,
     "H2Q": 65,
     "H8O_p0_val_guard": 62,
     "H6Q_scale_all": 60,
     "H6O_scale": 60,
     "H9QL_f36_a": 60,
     "H9QL_f36_b": 60,
+    "H11Q_val_gate": 60,
     "H8Q_p0_sparse_stride": 58,
     "H1Q": 55,
     "H4BQ_val": 55,
+    "H11O_val_gate": 54,
     "H9QL_mech_oracle": 52,
     "H5Q_probe": 50,
     "H10A_QL_a": 48,
     "H10A_QL_b": 48,
+    "H11QL_f36_a": 48,
+    "H11QL_f36_b": 48,
     "H4DQ": 45,
     "H6O_pub": 45,
     "H9QL_val": 45,
+    "H11QL_val_gate": 42,
     "H9QL_scale": 40,
     "H9QL_pub": 35,
     "H7O_audit": 35,
@@ -162,6 +250,8 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H3FF": 25,
     "H4BF": 25,
     "H10A_F": 22,
+    "H11F_f36": 22,
+    "H11F_val_gate": 20,
     "H6F_ortho": 20,
     "H6F_scale_all": 20,
     "H7F_ablation": 20,
@@ -171,15 +261,46 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
 }
 
 
+def _parse_h11_models_arg(raw: str) -> tuple[str, ...]:
+    from .h11_expanded_scan import parse_h11_models
+
+    return parse_h11_models(raw)
+
+
+def _filter_h11_shards_by_models(shards: list[str], h11_models: tuple[str, ...]) -> list[str]:
+    model_set = set(h11_models)
+    out: list[str] = []
+    for sid in shards:
+        if sid == "H11_smoke":
+            if model_set:
+                out.append(sid)
+        elif sid.startswith("H11Q_"):
+            if "qwen" in model_set:
+                out.append(sid)
+        elif sid.startswith("H11O_"):
+            if "omnigen2" in model_set:
+                out.append(sid)
+        elif sid.startswith("H11QL_"):
+            if "qwen_lightning8" in model_set:
+                out.append(sid)
+        elif sid.startswith("H11F_"):
+            if "flux2" in model_set:
+                out.append(sid)
+        else:
+            out.append(sid)
+    return out
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1 / Plan A) H0-H5 multi-ref multi-round benchmark suite")
+    parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1 / Plan A / H11) multi-ref multi-round benchmark suite")
+    parser.add_argument("--suite", choices=("v2", "expanded_scan"), default="v2")
     parser.add_argument("--mode", choices=("smoke", "formal"), default="formal")
     parser.add_argument("--gpus", default="auto", help="Comma/space-separated GPU indices/UUIDs or 'auto'")
     parser.add_argument("--gpu", default=None, help="Single physical GPU index/UUID override")
     parser.add_argument(
         "--shards",
         nargs="+",
-        default=list(ALL_V2_SHARDS),
+        default=None,
         choices=(
             list(ALL_V2_SHARDS)
             + list(ALL_V2_1_SHARDS)
@@ -189,7 +310,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             + list(V2_5_P0_GATE_SHARDS)
             + list(ALL_V2_6_SHARDS)
             + list(V2_7_AGING_MAIN_SHARDS)
+            + list(ALL_V2_8_SHARDS)
         ),
+    )
+    parser.add_argument("--h11-blocks", type=str, default="A,B,C,D", help="Comma-separated H11 scan blocks (A,B,C,D)")
+    parser.add_argument(
+        "--h11-models",
+        type=str,
+        default="qwen,omnigen2,qwen_lightning8,flux2",
+        help="Comma-separated H11 target models (qwen,omnigen2,qwen_lightning8,flux2)",
     )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
@@ -278,6 +407,8 @@ def _run_stage(
                 "skip_qwen_lightning": bool(args.skip_qwen_lightning),
                 "skip_flux2": bool(args.skip_flux2),
                 "skip_omnigen2": bool(args.skip_omnigen2),
+                "h11_blocks": str(args.h11_blocks),
+                "h11_models": list(_parse_h11_models_arg(args.h11_models)),
             }
             cfg_path.write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
             log_path = logs_dir / f"{sid}.log"
@@ -345,6 +476,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     t_all0 = time.perf_counter()
 
+    h11_models = _parse_h11_models_arg(args.h11_models)
+    if args.shards is None:
+        raw_shards = list(ALL_V2_8_SHARDS) if args.suite == "expanded_scan" else list(ALL_V2_SHARDS)
+    else:
+        raw_shards = list(args.shards)
+    args.shards = _filter_h11_shards_by_models(raw_shards, h11_models)
+
     env_info = discover_environment(
         qwen_override=args.qwen_model,
         qwen_lightning_lora_override=args.qwen_lightning_lora,
@@ -357,7 +495,12 @@ def main(argv: list[str] | None = None) -> int:
         out_override=args.out_dir,
     )
     need_ql = (
-        any(s in ALL_V2_6_SHARDS or s in ("H10A_QL_a", "H10A_QL_b") for s in args.shards)
+        any(
+            s in ALL_V2_6_SHARDS
+            or s in ("H10A_QL_a", "H10A_QL_b", "H11QL_cal_scan", "H11QL_val_gate", "H11QL_f36_a", "H11QL_f36_b")
+            or (s == "H11_smoke" and "qwen_lightning8" in h11_models)
+            for s in args.shards
+        )
         and not bool(getattr(args, "skip_qwen_lightning", False))
     )
     asset_info = verify_v2_assets(
@@ -376,12 +519,20 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = args.out_dir.expanduser().resolve()
     else:
         stamp = utc_now().replace(":", "").replace("-", "").split(".")[0] + "Z"
-        run_dir = default_results_root() / f"h20-v2-{args.mode}-{stamp}-{uuid4().hex[:6]}"
+        prefix = "h20-h11" if args.suite == "expanded_scan" else "h20-v2"
+        run_dir = default_results_root() / f"{prefix}-{args.mode}-{stamp}-{uuid4().hex[:6]}"
 
     req_set = list(dict.fromkeys(args.shards))
+    smoke_all = [s for s in V2_8_EXPANDED_SCAN_SMOKE_SHARDS if s in req_set]
     s1_all = [
         s
-        for s in (*STAGE1_SHARDS, *V2_1_STAGE1_SHARDS, *V2_3_STAGE1_SHARDS, *V2_6_QWEN_LIGHTNING8_STAGE1_SHARDS)
+        for s in (
+            *STAGE1_SHARDS,
+            *V2_1_STAGE1_SHARDS,
+            *V2_3_STAGE1_SHARDS,
+            *V2_6_QWEN_LIGHTNING8_STAGE1_SHARDS,
+            *V2_8_EXPANDED_SCAN_STAGE1_SHARDS,
+        )
         if s in req_set
     ]
     s2_raw = [
@@ -395,10 +546,13 @@ def main(argv: list[str] | None = None) -> int:
             *V2_5_P0_GATE_SHARDS,
             *V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS,
             *V2_7_AGING_MAIN_SHARDS,
+            *V2_8_EXPANDED_SCAN_STAGE2_SHARDS,
         )
         if s in req_set
     ]
     s2_all = [sid for _, sid in sorted(enumerate(s2_raw), key=lambda p: (-STAGE2_LPT_WEIGHT.get(p[1], 10), p[0]))]
+    s3_raw = [s for s in V2_8_EXPANDED_SCAN_STAGE3_SHARDS if s in req_set]
+    s3_all = [sid for _, sid in sorted(enumerate(s3_raw), key=lambda p: (-STAGE2_LPT_WEIGHT.get(p[1], 10), p[0]))]
 
     resume_reasons: dict[str, str] = {}
 
@@ -419,22 +573,30 @@ def main(argv: list[str] | None = None) -> int:
             todo.append(sid)
         return todo, skipped
 
+    smoke_todo, smoke_skip = _filter_resume(smoke_all)
     s1_todo, s1_skip = _filter_resume(s1_all)
     s2_todo, s2_skip = _filter_resume(s2_all)
+    s3_todo, s3_skip = _filter_resume(s3_all)
 
     plan = {
-        "suite": "v2",
+        "suite": args.suite,
         "host": os.uname().nodename,
         "started_at": utc_now(),
         "mode": args.mode,
+        "h11_blocks": args.h11_blocks,
+        "h11_models": list(h11_models),
         "run_dir": str(run_dir),
         "idle_gpus": idle_gpus,
         "gpu_inventory": gpu_inv,
+        "smoke_shards": smoke_all,
         "stage1_shards": s1_all,
         "stage2_shards": s2_all,
+        "stage3_shards": s3_all,
+        "smoke_todo": smoke_todo,
         "stage1_todo": s1_todo,
         "stage2_todo": s2_todo,
-        "skipped_resume": s1_skip + s2_skip,
+        "stage3_todo": s3_todo,
+        "skipped_resume": smoke_skip + s1_skip + s2_skip + s3_skip,
         "resume_details": resume_reasons,
         "skip_qwen": bool(args.skip_qwen),
         "skip_qwen_lightning": bool(args.skip_qwen_lightning),
@@ -458,8 +620,8 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(f"No idle GPUs available (request={gpu_req!r}, inventory={gpu_inv})")
 
     if args.resume is not None:
-        all_skipped = s1_skip + s2_skip
-        all_requeue = {sid: resume_reasons[sid] for sid in (s1_todo + s2_todo) if sid in resume_reasons}
+        all_skipped = smoke_skip + s1_skip + s2_skip + s3_skip
+        all_requeue = {sid: resume_reasons[sid] for sid in (smoke_todo + s1_todo + s2_todo + s3_todo) if sid in resume_reasons}
         print(f"[RESUME] Skipping {len(all_skipped)} completed shard(s): {all_skipped}", flush=True)
         print(f"[RESUME] Re-queuing {len(all_requeue)} shard(s): {all_requeue}", flush=True)
 
@@ -468,37 +630,75 @@ def main(argv: list[str] | None = None) -> int:
     logs_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "RUN_PLAN_V2.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
 
-    if not s1_todo and not s2_todo:
-        print(f"All requested v2 shards already complete in {run_dir}: {s1_skip + s2_skip}")
-        _load_v2_summarizer().summarize_v2_run_directory(run_dir)
+    def _summarize() -> dict[str, Any]:
+        has_non_h11 = any(s not in ALL_V2_8_SHARDS for s in req_set)
+        if args.suite == "expanded_scan" and not has_non_h11:
+            from .h11_expanded_scan import summarize_h11_run_directory
+
+            return summarize_h11_run_directory(run_dir)
+        out_v2 = _load_v2_summarizer().summarize_v2_run_directory(run_dir)
+        if any(s in ALL_V2_8_SHARDS for s in req_set):
+            from .h11_expanded_scan import summarize_h11_run_directory
+
+            summarize_h11_run_directory(run_dir)
+        return out_v2
+
+    if not smoke_todo and not s1_todo and not s2_todo and not s3_todo:
+        print(f"All requested shards already complete in {run_dir}: {smoke_skip + s1_skip + s2_skip + s3_skip}")
+        _summarize()
         return 0
 
     all_status: dict[str, dict[str, Any]] = {}
-    s1_res, s1_fail = _run_stage("Stage1", s1_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=idle_gpus, args=args)
-    all_status.update(s1_res)
-    if s1_fail:
-        print("Stage 1 failed; aborting Stage 2.", file=sys.stderr, flush=True)
-        return 1
+    cur_gpus = idle_gpus
 
-    s2_gpus = idle_gpus
-    if s1_todo and s2_todo:
+    def _refresh_gpus(stage_label: str) -> list[int]:
         deadline = time.monotonic() + 15.0
         refreshed = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, check_lock=True)
         while not refreshed and time.monotonic() < deadline:
             time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
             refreshed = select_idle_gpus(gpu_req, max_used_mib=args.max_used_mib, check_lock=True)
         if not refreshed:
-            raise RuntimeError(f"No idle GPUs remaining before Stage 2 (request={gpu_req!r})")
-        s2_gpus = refreshed
-        print(f"[Stage2] Refreshed idle GPUs: {s2_gpus}", flush=True)
+            raise RuntimeError(f"No idle GPUs remaining before {stage_label} (request={gpu_req!r})")
+        print(f"[{stage_label}] Refreshed idle GPUs: {refreshed}", flush=True)
+        return refreshed
 
-    s2_res, s2_fail = _run_stage("Stage2", s2_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=s2_gpus, args=args)
-    all_status.update(s2_res)
+    if smoke_todo:
+        sm_res, sm_fail = _run_stage("Smoke", smoke_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=cur_gpus, args=args)
+        all_status.update(sm_res)
+        if sm_fail:
+            print("Smoke failed; aborting subsequent stages.", file=sys.stderr, flush=True)
+            return 1
+        if s1_todo or s2_todo or s3_todo:
+            cur_gpus = _refresh_gpus("Stage1")
 
-    sum_out = _load_v2_summarizer().summarize_v2_run_directory(run_dir)
+    if s1_todo:
+        s1_res, s1_fail = _run_stage("Stage1", s1_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=cur_gpus, args=args)
+        all_status.update(s1_res)
+        if s1_fail:
+            print("Stage 1 failed; aborting Stage 2/3.", file=sys.stderr, flush=True)
+            return 1
+        if s2_todo or s3_todo:
+            cur_gpus = _refresh_gpus("Stage2")
+
+    s2_fail = False
+    if s2_todo:
+        s2_res, s2_fail = _run_stage("Stage2", s2_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=cur_gpus, args=args)
+        all_status.update(s2_res)
+        if s2_fail and s3_todo:
+            print("Stage 2 failed; aborting Stage 3.", file=sys.stderr, flush=True)
+            return 1
+        if s3_todo:
+            cur_gpus = _refresh_gpus("Stage3")
+
+    s3_fail = False
+    if s3_todo:
+        s3_res, s3_fail = _run_stage("Stage3", s3_todo, run_dir=run_dir, logs_dir=logs_dir, idle_gpus=cur_gpus, args=args)
+        all_status.update(s3_res)
+
+    sum_out = _summarize()
     total_wall = time.perf_counter() - t_all0
-    print(f"\nCompleted Phase-2 (v2) suite in {total_wall:.1f}s. Summary written to:\n  {sum_out['summary_md']}\n", flush=True)
-    return 1 if s2_fail else 0
+    print(f"\nCompleted {args.suite} suite in {total_wall:.1f}s. Summary written to:\n  {sum_out['summary_md']}\n", flush=True)
+    return 1 if (s2_fail or s3_fail) else 0
 
 
 if __name__ == "__main__":

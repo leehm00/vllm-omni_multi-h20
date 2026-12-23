@@ -954,15 +954,15 @@ def test_online_selector_handoff_age_and_mutators() -> None:
     assert q_all_w.bank_source == "none"
     assert q_all_w.cross_calls_needed() == ()
 
-    # H9QL smoke edge case: anc_s == probe_step (1 == 1) must NOT read uncaptured within_bank anchor
+    # H9QL smoke edge case: anc_s == probe_step (1 == 1) allows within-anchor reuse via proactive capture
     ql_smoke_base = build_qwen_schedule("Native", 2, steps=4, branches=1)
     ql_smoke_mut = mutate_qwen_schedule_from_decision(
         ql_smoke_base,
         dec_reuse,
         OnlineSelectorConfig(model="qwen", mode="cross", probe_step=1, probe_layers=(0,), reuse_start_cross=2, within_anchor_step=1, handoff_age=2),
     )
-    assert all(ql_smoke_mut.actions[s][0][0] == "cross" for s in range(2, 4))
-    assert ql_smoke_mut.within_capture_refs_for_call(1) == ()
+    assert all(ql_smoke_mut.actions[s][0][0] == "within" and ql_smoke_mut.origins[s][0][0] == 1 for s in range(2, 4))
+    assert ql_smoke_mut.within_capture_refs_for_call(1) == (0, 1)
 
     # OmniGen2: normal reuse start=14, anchor=13; late25 start=21, anchor=20
     o_base = build_omnigen2_schedule("Native", 2, steps=28, branches=2)

@@ -594,11 +594,19 @@ def _record_eval_row(
         "arm": arm_lbl,
         "reuse_refs": eff_reuse,
         "fallback_mode": eff_fb,
+        "fallback_reason": str(dec.get("fallback_reason") or "none"),
         "cachedit_skip_rate": dcs.get("skip_rate"),
         "mse": float(qm["mse"]),
         "psnr": round(float(qm["psnr"]), 3),
         "ssim": round(float(qm["ssim"]), 4),
         "lpips": None if qm["lpips"] is None else round(float(qm["lpips"]), 4),
+        "clip_t_native": qm.get("clip_t_native"),
+        "clip_t_cand": qm.get("clip_t_cand"),
+        "mean_ref_clip_i_native": qm.get("mean_ref_clip_i_native"),
+        "mean_ref_clip_i_cand": qm.get("mean_ref_clip_i_cand"),
+        "min_ref_clip_i_native": qm.get("min_ref_clip_i_native"),
+        "min_ref_clip_i_cand": qm.get("min_ref_clip_i_cand"),
+        "clip_sim_to_native": qm.get("clip_sim_to_native"),
         "delta_clip_t": qm["delta_clip_t"],
         "delta_mean_ref_clip_i": qm["delta_mean_ref_clip_i"],
         "delta_min_ref_clip_i": qm["delta_min_ref_clip_i"],
@@ -608,6 +616,20 @@ def _record_eval_row(
         "total_request_s": round(tot_s, 4),
         "e2e_speedup": round(nat_tot / max(1e-6, tot_s), 4),
     }
+    aa = cand_st.get("action_audit")
+    if isinstance(aa, dict):
+        row["action_audit"] = dict(aa)
+        for ak in (
+            "n_fresh_steps",
+            "n_within_steps",
+            "n_cross_steps",
+            "n_refresh_steps",
+            "n_noisy_skipped_sites",
+            "n_noisy_skipped_blocks",
+            "n_late_cfg_skipped_steps",
+        ):
+            if ak in aa:
+                row[ak] = aa[ak]
     if round_idx is not None:
         row["round_idx"] = int(round_idx)
     rows.append(row)

@@ -23,6 +23,7 @@ from PIL import Image
 
 from .metrics import rgb_sha256
 from .qwen_runtime import TOTAL_STEPS
+from .teacache_baseline import LINEAR_TEACACHE_COEFFS, install_qwen_teacache
 
 # ---------------------------------------------------------------------------
 # 1. Vanilla Cache-DiT (DBCache: Fn / Bn / Residual L1 Diff, NO TaylorSeer, NO SCM)
@@ -2356,6 +2357,78 @@ def run_qwen_cachedit(
     return img, stats
 
 
+def _collect_qwen_aging_and_refresh(cross_cfg: Any, num_steps: int) -> tuple[list[int], tuple[int, ...]]:
+    n_steps = int(num_steps)
+    h_ages: list[int] = []
+    h0 = max(0, int(getattr(cross_cfg, "handoff_age", 0) or 0))
+    if h0 > 0:
+        h_ages.append(h0)
+    h_tier = getattr(cross_cfg, "handoff_age_by_tier", None)
+    if h_tier:
+        for h_val in h_tier:
+            if h_val is not None and int(h_val) > 0:
+                h_ages.append(int(h_val))
+    refresh_steps = tuple(
+        sorted({int(r) for r in (getattr(cross_cfg, "refresh_steps", ()) or ()) if 0 <= int(r) < n_steps})
+    )
+    return h_ages, refresh_steps
+
+
+def _build_qwen_online_force_steps(
+    cross_cfg: Any,
+    num_steps: int,
+    *,
+    include_anchor_and_cross_start: bool = False,
+) -> frozenset[int]:
+    n_steps = int(num_steps)
+    pstep = int(cross_cfg.probe_step)
+    force_steps = {pstep}
+    h_ages, refresh_steps = _collect_qwen_aging_and_refresh(cross_cfg, n_steps)
+    force_steps.update(refresh_steps)
+
+    late25_s = 22 if n_steps == TOTAL_STEPS else max(pstep + 1, (3 * n_steps) // 4)
+    cand_starts = [int(cross_cfg.reuse_start_cross), late25_s]
+    t_starts = getattr(cross_cfg, "tiered_start_steps", None)
+    if t_starts:
+        cand_starts.extend(int(x) for x in t_starts)
+
+    if include_anchor_and_cross_start or getattr(cross_cfg, "mode", "cross") == "within":
+        w_anc = int(getattr(cross_cfg, "within_anchor_step", pstep))
+        if 0 <= w_anc < n_steps:
+            force_steps.add(w_anc)
+        if 0 <= w_anc + 1 < n_steps:
+            force_steps.add(w_anc + 1)
+
+    if include_anchor_and_cross_start:
+        for st_s in cand_starts:
+            anc_s = max(0, st_s - 1)
+            if 0 <= anc_s < n_steps:
+                force_steps.add(anc_s)
+            if 0 <= st_s < n_steps:
+                force_steps.add(st_s)
+
+    if h_ages:
+        for st_s in cand_starts:
+            anc_s = max(0, st_s - 1)
+            if anc_s >= pstep:
+                if anc_s < n_steps:
+                    force_steps.add(anc_s)
+                if 0 <= st_s < n_steps:
+                    force_steps.add(st_s)
+                for h_k in h_ages:
+                    handoff_s = anc_s + h_k + 1
+                    if handoff_s < n_steps:
+                        force_steps.add(handoff_s)
+        for r_s in refresh_steps:
+            if r_s + 1 < n_steps:
+                force_steps.add(r_s + 1)
+            for h_k in h_ages:
+                handoff_s = r_s + h_k + 1
+                if handoff_s < n_steps:
+                    force_steps.add(handoff_s)
+    return frozenset(force_steps)
+
+
 def run_qwen_online_plus_cachedit(
     rt: Any,
     *,
@@ -2384,24 +2457,17 @@ def run_qwen_online_plus_cachedit(
     obs = make_gpu_observer(cross_cfg, sketch_banks, len(images), dev)
     cfg_enabled = eff_branches > 1
 
-    h_age = max(0, int(getattr(cross_cfg, "handoff_age", 0) or 0))
-    force_steps = {int(cross_cfg.probe_step)}
-    if h_age > 0:
-        late25_s = 22 if int(num_steps) == TOTAL_STEPS else max(int(cross_cfg.probe_step) + 1, (3 * int(num_steps)) // 4)
-        for st_s in (int(cross_cfg.reuse_start_cross), late25_s):
-            anc_s = max(0, st_s - 1)
-            if anc_s > int(cross_cfg.probe_step):
-                force_steps.add(anc_s)
-                force_steps.add(st_s)
-                handoff_s = anc_s + h_age + 1
-                if handoff_s < int(num_steps):
-                    force_steps.add(handoff_s)
+    h_ages, refresh_steps = _collect_qwen_aging_and_refresh(cross_cfg, int(num_steps))
+    has_kind_transitions = bool(h_ages or refresh_steps)
+    force_steps = _build_qwen_online_force_steps(
+        cross_cfg, int(num_steps), include_anchor_and_cross_start=False
+    )
 
     def _active_sig() -> Any:
         ctx = getattr(rt, "_active_ctx", None)
         if ctx is None:
             return None
-        if h_age > 0:
+        if has_kind_transitions:
             return (
                 ctx.schedule.fresh_refs_for_call(ctx.call),
                 ctx.schedule.retired_refs_for_call(ctx.call),
@@ -2415,17 +2481,32 @@ def run_qwen_online_plus_cachedit(
             return None
         return int(ctx.group_sizes[0])
 
+    omitted_n2_macs = {"val": 0}
+    n_blocks_q = len(rt.model.transformer_blocks) if hasattr(rt.model, "transformer_blocks") else 0
+    mn_blocks_q = max(0, n_blocks_q - int(dbcache_cfg.fn_blocks) - int(dbcache_cfg.bn_blocks))
+
     def _on_skip() -> None:
         ctx = getattr(rt, "_active_ctx", None)
         if ctx is not None and ctx.ring_buf is not None:
             ctx.ring_buf.release_call(ctx.call)
+        if ctx is not None and ctx.group_sizes and mn_blocks_q > 0 and n_blocks_q > 0:
+            from .qwen_runtime import per_ref_qwen_call_macs
+
+            fresh_refs = ctx.schedule.fresh_refs_for_call(ctx.call)
+            retired_set = set(ctx.schedule.retired_refs_for_call(ctx.call))
+            kv_refs = tuple(k for k in range(len(ctx.group_sizes) - 1) if k not in retired_set)
+            n_txt = int(getattr(ctx, "n_text", 0) or 0)
+            cm = per_ref_qwen_call_macs(
+                rt.model, ctx.group_sizes, fresh_refs, n_txt, batch=1, active_kv_refs=kv_refs
+            )
+            omitted_n2_macs["val"] += int(mn_blocks_q * int(cm["per_block_total"]))
 
     with install_qwen_cachedit(
         rt.model,
         cfg_spec=dbcache_cfg,
         num_steps=int(num_steps),
         cfg=cfg_enabled,
-        force_compute_steps=frozenset(force_steps),
+        force_compute_steps=force_steps,
         active_sig_fn=_active_sig,
         noisy_token_count_fn=_noisy_tok,
         on_skip_callback=_on_skip,
@@ -2447,10 +2528,160 @@ def run_qwen_online_plus_cachedit(
 
     dc_sum = dc_stats.summary()
     online_mac_spd = float(stats.get("theoretical_macs_speedup", 1.0))
-    db_mac_spd = float(dc_sum["effective_mac_speedup"])
+    mac_nat = int(stats.get("theoretical_native_macs", 0) or 0)
+    mac_meth_online = int(stats.get("theoretical_method_macs", 0) or 0)
+    omitted_macs_val = int(omitted_n2_macs["val"])
     stats["online_only_macs_speedup"] = online_mac_spd
     stats["cachedit_stats"] = dc_sum
-    stats["theoretical_macs_speedup"] = float(online_mac_spd * db_mac_spd)
+    stats["omitted_n2_macs"] = omitted_macs_val
+    if mac_nat > 0 and mac_meth_online > 0:
+        eff_mac_meth = max(1, mac_meth_online - omitted_macs_val)
+        stats["theoretical_method_macs"] = int(eff_mac_meth)
+        stats["theoretical_macs_speedup"] = float(mac_nat) / float(eff_mac_meth)
+    else:
+        db_mac_spd = float(dc_sum["effective_mac_speedup"])
+        stats["theoretical_macs_speedup"] = float(online_mac_spd * db_mac_spd)
+    return img, stats
+
+
+def run_qwen_online_plus_teacache(
+    rt: Any,
+    *,
+    images: list[Image.Image],
+    image_hashes: list[str],
+    prompt: str,
+    seed: int,
+    cross_bank: Any,
+    sketch_banks: list[Any],
+    cross_cfg: Any,
+    teacache_thresh: float = 0.2,
+    teacache_coeffs: tuple[float, ...] = LINEAR_TEACACHE_COEFFS,
+    rel_l1_thresh: float | None = None,
+    coefficients: tuple[float, ...] | None = None,
+    frontend_cache: Any = None,
+    use_c1_cache: bool = True,
+    use_c2_vit_cache: bool = True,
+    packed_int8: bool = True,
+    num_steps: int = TOTAL_STEPS,
+    branches: int | None = None,
+) -> tuple[Image.Image | None, dict[str, Any]]:
+    """Run orthogonal composition: Online-PerRef (spatial/ref KV reuse) + TeaCache (temporal step skip)."""
+    from .qwen_runtime import build_qwen_schedule
+    from .v2_helpers import make_gpu_observer
+
+    dev = rt.pipe._execution_device
+    eff_branches = (2 if rt.cfg > 1.0 else 1) if branches is None else int(branches)
+    sched = build_qwen_schedule("Native", len(images), steps=int(num_steps), branches=eff_branches)
+    obs = make_gpu_observer(cross_cfg, sketch_banks, len(images), dev)
+    cfg_enabled = eff_branches > 1
+
+    eff_thresh = float(teacache_thresh if rel_l1_thresh is None else rel_l1_thresh)
+    eff_coeffs = tuple(float(x) for x in (teacache_coeffs if coefficients is None else coefficients))
+    force_steps = _build_qwen_online_force_steps(
+        cross_cfg, int(num_steps), include_anchor_and_cross_start=True
+    )
+
+    def _active_sig() -> Any:
+        ctx = getattr(rt, "_active_ctx", None)
+        if ctx is None:
+            return None
+        return (
+            ctx.schedule.fresh_refs_for_call(ctx.call),
+            ctx.schedule.retired_refs_for_call(ctx.call),
+            tuple((rk, kind) for rk, kind, _ in ctx.schedule.cached_refs_for_call(ctx.call, 0)),
+        )
+
+    omitted_n2_macs = {"val": 0}
+    n_blocks_q = len(rt.model.transformer_blocks) if hasattr(rt.model, "transformer_blocks") else 0
+
+    def _on_skip() -> None:
+        ctx = getattr(rt, "_active_ctx", None)
+        if ctx is not None and ctx.ring_buf is not None:
+            ctx.ring_buf.release_call(ctx.call)
+        if ctx is not None and ctx.group_sizes and n_blocks_q > 0:
+            from .qwen_runtime import per_ref_qwen_call_macs
+
+            fresh_refs = ctx.schedule.fresh_refs_for_call(ctx.call)
+            retired_set = set(ctx.schedule.retired_refs_for_call(ctx.call))
+            kv_refs = tuple(k for k in range(len(ctx.group_sizes) - 1) if k not in retired_set)
+            n_txt = int(getattr(ctx, "n_text", 0) or 0)
+            cm = per_ref_qwen_call_macs(
+                rt.model, ctx.group_sizes, fresh_refs, n_txt, batch=1, active_kv_refs=kv_refs
+            )
+            omitted_n2_macs["val"] += int(n_blocks_q * int(cm["per_block_total"]))
+
+    with install_qwen_teacache(
+        rt.model,
+        rel_l1_thresh=eff_thresh,
+        coefficients=eff_coeffs,
+        num_steps=int(num_steps),
+        cfg=cfg_enabled,
+    ) as tc_stats:
+        tc_fwd = rt.model.forward
+        local_calls = {"n": 0}
+        last_sig_by_branch: dict[str, Any] = {}
+
+        def _guarded_teacache_forward(*args: Any, **kwargs: Any):
+            c_idx = local_calls["n"]
+            local_calls["n"] += 1
+            n_br = 2 if cfg_enabled else 1
+            branch = f"b{c_idx % n_br}"
+            ctx = getattr(rt, "_active_ctx", None)
+            step_idx = (ctx.call // n_br) if (ctx is not None and ctx.call >= 0) else (c_idx // n_br)
+            state = tc_stats.branches.get(branch)
+            cur_sig = _active_sig()
+            if state is not None and cur_sig is not None:
+                prev_sig = last_sig_by_branch.get(branch)
+                if prev_sig is not None and cur_sig != prev_sig:
+                    state.prev_modulated_input = None
+                    state.prev_residual = None
+                    state.accumulated_rel_l1 = 0.0
+                last_sig_by_branch[branch] = cur_sig
+            if state is not None and step_idx in force_steps:
+                state.prev_residual = None
+                state.accumulated_rel_l1 = 0.0
+            prev_skipped = state.skipped_calls if state is not None else 0
+            out = tc_fwd(*args, **kwargs)
+            state_after = tc_stats.branches.get(branch)
+            if state_after is not None and state_after.skipped_calls > prev_skipped:
+                _on_skip()
+            return out
+
+        rt.model.forward = _guarded_teacache_forward
+        try:
+            img, _, stats = rt.generate(
+                images,
+                prompt,
+                image_hashes=image_hashes,
+                schedule=sched,
+                supply_mode="async_h2d_int8",
+                cross_bank=cross_bank,
+                packed_int8=packed_int8,
+                frontend_cache=frontend_cache,
+                use_c1_cache=use_c1_cache,
+                use_c2_vit_cache=use_c2_vit_cache,
+                online_observer=obs,
+                seed=seed,
+            )
+        finally:
+            rt.model.forward = tc_fwd
+
+    tc_sum = tc_stats.summary()
+    online_mac_spd = float(stats.get("theoretical_macs_speedup", 1.0))
+    mac_nat = int(stats.get("theoretical_native_macs", 0) or 0)
+    mac_meth_online = int(stats.get("theoretical_method_macs", 0) or 0)
+    omitted_macs_val = int(omitted_n2_macs["val"])
+    stats["online_only_macs_speedup"] = online_mac_spd
+    stats["teacache_stats"] = tc_sum
+    stats["omitted_n2_macs"] = omitted_macs_val
+    if mac_nat > 0 and mac_meth_online > 0:
+        eff_mac_meth = max(1, mac_meth_online - omitted_macs_val)
+        stats["theoretical_method_macs"] = int(eff_mac_meth)
+        stats["theoretical_macs_speedup"] = float(mac_nat) / float(eff_mac_meth)
+    else:
+        skip_r = float(tc_sum["skip_rate"])
+        tc_mac_spd = (1.0 / max(1e-6, 1.0 - skip_r)) if skip_r > 0.0 else 1.0
+        stats["theoretical_macs_speedup"] = float(online_mac_spd * tc_mac_spd)
     return img, stats
 
 

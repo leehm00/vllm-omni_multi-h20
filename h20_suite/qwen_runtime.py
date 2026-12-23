@@ -35,7 +35,13 @@ from .fused_int8_rope import (
     triton_bf16_rope_k_and_v_scatter,
     triton_int8_dequant_rope_k_and_v_scatter,
 )
+from . import online_selector as _online_selector_mod
 from .metrics import rgb_sha256
+from .noisy_ffn_skip import (
+    LateCFGExtrapolationConfig,
+    LateCFGExtrapolationState,
+    WholeSiteNoisyFFNController,
+)
 from .online_selector import (
     GpuOnlineDriftObserver,
     GpuSketchBank,
@@ -1073,6 +1079,22 @@ def build_aging_handoff_qwen_schedule(
     )
 
 
+def _resolve_per_ref_aging_params_compat(
+    decision: OnlineDecision,
+    cfg: OnlineSelectorConfig,
+    n_refs: int,
+) -> tuple[dict[int, int], dict[int, int]]:
+    fn = getattr(_online_selector_mod, "resolve_per_ref_aging_params", None)
+    if callable(fn):
+        return fn(decision, cfg, n_refs)
+    default_start = int(cfg.reuse_start_cross)
+    default_h = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
+    return (
+        {k: default_start for k in range(int(n_refs))},
+        {k: default_h for k in range(int(n_refs))},
+    )
+
+
 def mutate_qwen_schedule_from_decision(
     base_schedule: ArmSchedule,
     decision: OnlineDecision,
@@ -1089,41 +1111,57 @@ def mutate_qwen_schedule_from_decision(
         [list(base_schedule.origins[s][b]) for b in range(branches)] for s in range(steps)
     ]
 
-    h_age = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
+    refresh_steps = tuple(sorted({int(r) for r in (getattr(cfg, "refresh_steps", ()) or ()) if 0 <= int(r) < steps}))
+    refresh_set = set(refresh_steps)
     has_cross = False
 
     if decision.fallback_mode != "full_fresh":
         if cfg.mode == "cross":
             late25_s = 22 if steps == TOTAL_STEPS else max(int(cfg.probe_step) + 1, (3 * steps) // 4)
-            start_s = late25_s if decision.fallback_mode == "late25" else int(cfg.reuse_start_cross)
             stride = max(1, int(getattr(cfg, "anchor_step_stride", 1)))
-            anc_s = max(0, start_s - 1)
-            can_handoff_within = (h_age > 0) and (anc_s > int(cfg.probe_step))
-            for s in range(start_s, steps):
-                use_within = can_handoff_within and ((s - anc_s) <= h_age)
-                orig_s = anc_s if use_within else (start_s + ((s - start_s) // stride) * stride)
-                for b in range(branches):
-                    for k in decision.reuse_refs:
-                        if 0 <= k < n_refs:
-                            actions[s][b][k] = "within" if use_within else "cross"
+            start_step_by_ref, handoff_age_by_ref = _resolve_per_ref_aging_params_compat(decision, cfg, n_refs)
+            for k in decision.reuse_refs:
+                if not (0 <= k < n_refs):
+                    continue
+                start_k = late25_s if decision.fallback_mode == "late25" else int(start_step_by_ref.get(k, cfg.reuse_start_cross))
+                start_k = max(0, min(start_k, steps))
+                h_k = max(0, int(handoff_age_by_ref.get(k, getattr(cfg, "handoff_age", 0) or 0)))
+                cur_anchor_k = max(0, start_k - 1)
+                for s in range(start_k, steps):
+                    if s in refresh_set:
+                        for b in range(branches):
+                            actions[s][b][k] = "fresh"
+                            origins[s][b][k] = None
+                        cur_anchor_k = s
+                        continue
+                    age = s - cur_anchor_k
+                    can_within = (h_k > 0) and (cur_anchor_k >= int(cfg.probe_step)) and (1 <= age <= h_k)
+                    if can_within:
+                        for b in range(branches):
+                            actions[s][b][k] = "within"
+                            origins[s][b][k] = cur_anchor_k
+                    else:
+                        has_cross = True
+                        orig_s = s if stride == 1 else (start_k + ((s - start_k) // stride) * stride)
+                        for b in range(branches):
+                            actions[s][b][k] = "cross"
                             origins[s][b][k] = orig_s
-                            if not use_within:
-                                has_cross = True
         else:
             anc_s = int(cfg.within_anchor_step)
+            cur_anchor = anc_s
             for s in range(anc_s + 1, steps):
+                if s in refresh_set:
+                    cur_anchor = s
+                    continue
                 for b in range(branches):
                     for k in decision.reuse_refs:
                         if 0 <= k < n_refs:
                             actions[s][b][k] = "within"
-                            origins[s][b][k] = anc_s
+                            origins[s][b][k] = cur_anchor
 
     bank_source = (
         "same_asset"
-        if (
-            cfg.mode == "cross"
-            and (has_cross or (h_age == 0 and decision.fallback_mode != "full_fresh" and bool(decision.reuse_refs)))
-        )
+        if (cfg.mode == "cross" and has_cross)
         else "none"
     )
     return ArmSchedule(
@@ -1557,6 +1595,8 @@ class _QwenPreRoPECaptureProcessor:
         fresh_refs = ctx.schedule.fresh_refs_for_call(call, self.layer_idx)
         need_cross = ctx.capture_bank is not None and call in ctx.capture_calls
         within_needed = set(ctx.schedule.within_capture_refs_for_call(call))
+        if step in ctx.proactive_within_capture_steps:
+            within_needed.update(fresh_refs)
         need_drift = (
             ctx.drift_reference_bank is not None
             and branch == 0
@@ -1612,6 +1652,7 @@ class _QwenPreRoPECaptureProcessor:
                 ctx.capture_bank.put_from_device(call, self.layer_idx, ref_k, kk, vv, copy_stream=ctx.capture_stream)
             if ref_k in within_needed:
                 ctx.within_bank.put_from_device(call, self.layer_idx, ref_k, kk, vv, copy_stream=None)
+                ctx.actual_within_anchor_captures_set.add((int(step), int(branch), int(ref_k)))
             if need_drift and ctx.drift_reference_bank is not None:
                 ref_entry = ctx.drift_reference_bank.entries.get((call, self.layer_idx, ref_k))
                 if ref_entry is not None:
@@ -1693,6 +1734,8 @@ class _QwenRunCtx:
         packed_int8: bool = False,
         capture_sketch_bank: GpuSketchBank | None = None,
         online_observer: GpuOnlineDriftObserver | None = None,
+        proactive_within_capture_steps: frozenset[int] = frozenset(),
+        noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None,
     ) -> None:
         self.schedule = schedule
         self.supply_mode = supply_mode
@@ -1718,6 +1761,12 @@ class _QwenRunCtx:
         self.packed_int8 = bool(packed_int8)
         self.capture_sketch_bank = capture_sketch_bank
         self.online_observer = online_observer
+        self.proactive_within_capture_steps = frozenset(int(s) for s in proactive_within_capture_steps)
+        self.noisy_ffn_ctrl = noisy_ffn_ctrl
+        self.ffn_row_macs_by_layer: dict[int, int] = {}
+        self.actual_within_anchor_captures_set: set[tuple[int, int, int]] = set()
+        self.actual_within_origins_read: set[int] = set()
+        self.actual_cross_origins_read: set[int] = set()
 
         self.call = -1
         self.group_sizes: list[int] | None = None
@@ -1824,6 +1873,8 @@ def _per_ref_block_forward_sca(
     )
     need_cross = ctx.capture_bank is not None and call in ctx.capture_calls
     within_needed = set(ctx.schedule.within_capture_refs_for_call(call))
+    if step in ctx.proactive_within_capture_steps:
+        within_needed.update(fresh_refs)
     for k in sorted_fresh:
         sz = int(group_sizes[k + 1])
         kk_pre = image_k[:, pre_cursor : pre_cursor + sz]
@@ -1832,6 +1883,7 @@ def _per_ref_block_forward_sca(
             ctx.capture_bank.put_from_device(call, layer_idx, k, kk_pre, vv_raw, copy_stream=ctx.capture_stream)
         if k in within_needed:
             ctx.within_bank.put_from_device(call, layer_idx, k, kk_pre, vv_raw, copy_stream=None)
+            ctx.actual_within_anchor_captures_set.add((int(step), int(branch), int(k)))
         if need_drift and ctx.drift_reference_bank is not None:
             ref_entry = ctx.drift_reference_bank.entries.get((call, layer_idx, k))
             if ref_entry is not None:
@@ -1920,6 +1972,11 @@ def _per_ref_block_forward_sca(
                 v_buf[:, n_text + sk : n_text + ek].copy_(fv)
 
             for ref_k, kind, src_call in cached_specs:
+                orig_step = int(src_call) // ctx.schedule.branches
+                if kind == "within":
+                    ctx.actual_within_origins_read.add(orig_step)
+                elif kind == "cross":
+                    ctx.actual_cross_origins_read.add(orig_step)
                 sk, ek = offsets[ref_k + 1]
                 if ctx.supply_mode == "resident":
                     rkey = (src_call, layer_idx, ref_k)
@@ -2024,6 +2081,11 @@ def _per_ref_block_forward_sca(
                 rk, rv = fresh_kv[k]
             else:
                 kind, src_call = cached_map[k]
+                orig_step = int(src_call) // ctx.schedule.branches
+                if kind == "within":
+                    ctx.actual_within_origins_read.add(orig_step)
+                elif kind == "cross":
+                    ctx.actual_cross_origins_read.add(orig_step)
                 bank = ctx.cross_bank if kind == "cross" else ctx.within_bank
                 assert bank is not None
                 entry = bank.entries[(src_call, layer_idx, k)]
@@ -2092,7 +2154,48 @@ def _per_ref_block_forward_sca(
     encoder = encoder_hidden_states + text_gate1 * text_out
 
     image_norm2, image_gate2 = block._modulate(block.img_norm2(active), img_mod2, image_index)
-    active = active + image_gate2 * block.img_mlp(image_norm2)
+    nctrl = ctx.noisy_ffn_ctrl
+    sigma_val = float(ctx.sigmas[-1]) if ctx.sigmas else 0.0
+    if nctrl is not None and not nctrl.profiling and nctrl.should_skip(step, branch, layer_idx):
+        ffn_row_macs = ctx.ffn_row_macs_by_layer.get(layer_idx)
+        if ffn_row_macs is None:
+            ffn_row_macs = sum(
+                int(m.in_features) * int(m.out_features)
+                for m in block.img_mlp.modules()
+                if isinstance(m, torch.nn.Linear)
+            )
+            ctx.ffn_row_macs_by_layer[layer_idx] = ffn_row_macs
+        if int(active.shape[1]) == n_out:
+            noisy_ffn = nctrl.reconstruct(
+                branch,
+                layer_idx,
+                sigma_val,
+                whole_mlp_bypassed=True,
+                n_rows=n_out,
+                ffn_row_macs=ffn_row_macs,
+                step_idx=step,
+            )
+            active = active + image_gate2 * noisy_ffn
+        else:
+            noisy_ffn = nctrl.reconstruct(
+                branch,
+                layer_idx,
+                sigma_val,
+                whole_mlp_bypassed=False,
+                n_rows=n_out,
+                ffn_row_macs=ffn_row_macs,
+                step_idx=step,
+            )
+            fresh_ffn = block.img_mlp(image_norm2[:, n_out:])
+            active = active + image_gate2 * torch.cat([noisy_ffn, fresh_ffn], dim=1)
+    else:
+        ffn_out = block.img_mlp(image_norm2)
+        if nctrl is not None:
+            if nctrl.profiling:
+                nctrl.profile_observe(step, branch, layer_idx, sigma_val, ffn_out[:, :n_out])
+            elif nctrl.should_observe(step, branch, layer_idx):
+                nctrl.record_anchor(branch, layer_idx, sigma_val, ffn_out[:, :n_out])
+        active = active + image_gate2 * ffn_out
     text_norm2, text_gate2 = block._modulate(block.txt_norm2(encoder), txt_mod2)
     encoder = encoder + text_gate2 * block.txt_mlp(text_norm2)
 
@@ -2285,9 +2388,17 @@ class PerRefQwenSCARuntime:
                 modulate_index=None,
             ):
                 call = ctx.call
+                step = call // ctx.schedule.branches
+                branch = call % ctx.schedule.branches
                 retired = ctx.schedule.retired_refs_for_call(call)
                 fresh_refs = ctx.schedule.fresh_refs_for_call(call, layer_idx)
-                if not retired and len(fresh_refs) == ctx.schedule.n_refs:
+                nctrl = ctx.noisy_ffn_ctrl
+                need_ffn_hook = nctrl is not None and (
+                    nctrl.profiling
+                    or nctrl.should_observe(step, branch, layer_idx)
+                    or nctrl.should_skip(step, branch, layer_idx)
+                )
+                if not retired and len(fresh_refs) == ctx.schedule.n_refs and not need_ffn_hook:
                     return orig_fn(
                         hidden_states=hidden_states,
                         encoder_hidden_states=encoder_hidden_states,
@@ -2363,6 +2474,8 @@ class PerRefQwenSCARuntime:
         online_observer: GpuOnlineDriftObserver | None = None,
         online_anchor_banks: list[PreRopeQwenKVBank] | None = None,
         uninstrumented: bool = False,
+        noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None,
+        late_cfg_cfg: LateCFGExtrapolationConfig | None = None,
     ) -> tuple[Image.Image | None, PreRopeQwenKVBank | None, dict[str, Any]]:
         """Execute one full zero-offload Qwen request with stage timing, C1+C2-ViT, and C3 Pre-RoPE supply."""
         from diffusers.pipelines.qwenimage import pipeline_qwenimage_edit_plus as qwen_mod
@@ -2580,16 +2693,29 @@ class PerRefQwenSCARuntime:
             else None
         )
         capture_stream = torch.cuda.Stream(device=dev, priority=-1) if (capture_calls and dev.type == "cuda") else None
+        eff_capture_sketch_step = capture_sketch_step
+        eff_capture_sketch_layers = tuple(int(l) for l in capture_sketch_layers)
+        eff_capture_sketch_stride = int(capture_sketch_pool_stride)
+        if eff_capture_sketch_step is None and online_observer is not None:
+            if online_observer.cfg.mode == "within" and not online_observer.sketch_banks:
+                eff_capture_sketch_step = 0
+                eff_capture_sketch_layers = tuple(sorted(online_observer.probe_layers))
+                eff_capture_sketch_stride = int(online_observer.cfg.pool_stride)
+            elif online_observer.cfg.mode == "cross" and capture_calls:
+                eff_capture_sketch_step = int(online_observer.probe_step)
+                eff_capture_sketch_layers = tuple(sorted(online_observer.probe_layers))
+                eff_capture_sketch_stride = int(online_observer.cfg.pool_stride)
+
         capture_sketch_bank = (
             GpuSketchBank(
-                probe_step=int(capture_sketch_step),
-                probe_layers=tuple(int(l) for l in capture_sketch_layers),
-                pool_stride=int(capture_sketch_pool_stride),
+                probe_step=int(eff_capture_sketch_step),
+                probe_layers=eff_capture_sketch_layers,
+                pool_stride=eff_capture_sketch_stride,
                 n_refs=len(images),
                 ref_sha_by_k={k: str(hashes[k]) for k in range(len(images))},
                 source_ref_hashes=tuple(str(h) for h in hashes),
             )
-            if capture_sketch_step is not None
+            if eff_capture_sketch_step is not None
             else None
         )
         if online_observer is not None and online_observer.cfg.mode == "within":
@@ -2600,6 +2726,33 @@ class PerRefQwenSCARuntime:
                     online_observer.sketch_banks.append(capture_sketch_bank)
             elif online_observer.sketch_banks:
                 capture_sketch_bank = online_observer.sketch_banks[0]
+
+        proactive_within_steps: frozenset[int] = frozenset()
+        if online_observer is not None:
+            ocfg = online_observer.cfg
+            pstep = int(ocfg.probe_step)
+            if ocfg.mode == "within":
+                if int(ocfg.within_anchor_step) == pstep:
+                    proactive_within_steps = frozenset({pstep})
+            else:
+                h_vals = [int(getattr(ocfg, "handoff_age", 0) or 0)]
+                h_tier = getattr(ocfg, "handoff_age_by_tier", None)
+                if h_tier:
+                    h_vals.extend(int(x) for x in h_tier if x is not None)
+                if any(h > 0 for h in h_vals):
+                    cand_starts = [int(ocfg.reuse_start_cross)]
+                    t_starts = getattr(ocfg, "tiered_start_steps", None)
+                    if t_starts:
+                        cand_starts.extend(int(x) for x in t_starts)
+                    late25_s = 22 if int(schedule.steps) == TOTAL_STEPS else max(pstep + 1, (3 * int(schedule.steps)) // 4)
+                    cand_starts.append(late25_s)
+                    ocfg_refresh = {int(r) for r in (getattr(ocfg, "refresh_steps", ()) or ())}
+                    if any(max(0, st - 1) == pstep or (st <= pstep and pstep in ocfg_refresh) for st in cand_starts):
+                        proactive_within_steps = frozenset({pstep})
+
+        if noisy_ffn_ctrl is not None:
+            noisy_ffn_ctrl.reset_request()
+        late_cfg_state = LateCFGExtrapolationState(late_cfg_cfg) if late_cfg_cfg is not None else None
 
         resident_gpu_bank: dict[tuple[int, int, int], Any] = {}
         resident_mode = "none"
@@ -2637,6 +2790,8 @@ class PerRefQwenSCARuntime:
             packed_int8=bool(packed_int8),
             capture_sketch_bank=capture_sketch_bank,
             online_observer=online_observer,
+            proactive_within_capture_steps=proactive_within_steps,
+            noisy_ffn_ctrl=noisy_ffn_ctrl,
         )
 
         vel_hook = None
@@ -2671,17 +2826,75 @@ class PerRefQwenSCARuntime:
                         noise_pred = noise_pred[:, : latents.size(1)]
 
                     if do_true_cfg:
-                        with self.model.cache_context("uncond"):
-                            neg_noise_pred = self.model(
-                                hidden_states=latent_model_input,
-                                timestep=timestep / 1000,
-                                guidance=None,
-                                encoder_hidden_states_mask=negative_prompt_embeds_mask,
-                                encoder_hidden_states=negative_prompt_embeds,
-                                img_shapes=img_shapes,
-                                return_dict=False,
-                            )[0]
-                        neg_noise_pred = neg_noise_pred[:, : latents.size(1)]
+                        if (
+                            late_cfg_state is not None
+                            and int(schedule.branches) == 2
+                            and late_cfg_state.should_skip_step(step_i, len(timesteps))
+                            and late_cfg_state.last_pos_vel is not None
+                            and late_cfg_state.last_neg_vel is not None
+                        ):
+                            omitted_uncond_macs = 0
+                            if not uninstrumented and ctx.group_sizes is not None:
+                                ctx.call += 1
+                                uncond_call = ctx.call
+                                sig_val = float(ctx.sigmas[-1]) if ctx.sigmas else float((timestep / 1000).flatten()[0])
+                                ctx.sigmas.append(sig_val)
+                                if ctx.capture_bank is not None:
+                                    ctx.capture_bank.sigmas.append(sig_val)
+                                uncond_n_text = int(negative_prompt_embeds.shape[1])
+                                all_refs = tuple(range(ctx.schedule.n_refs))
+                                kv_refs = ctx.schedule.active_kv_refs_for_call(uncond_call)
+                                key_n = (uncond_n_text, all_refs, all_refs)
+                                if key_n not in ctx.mac_cache:
+                                    ctx.mac_cache[key_n] = per_ref_qwen_call_macs(
+                                        self.model, ctx.group_sizes, all_refs, uncond_n_text
+                                    )
+                                ctx.theoretical_native += int(ctx.mac_cache[key_n]["total"])
+                                if not ctx.schedule.recompute_layers and not ctx.schedule.retire_steps_by_ref:
+                                    fresh_refs = ctx.schedule.fresh_refs_for_call(uncond_call)
+                                    key_m = (uncond_n_text, fresh_refs, kv_refs)
+                                    if key_m not in ctx.mac_cache:
+                                        ctx.mac_cache[key_m] = per_ref_qwen_call_macs(
+                                            self.model, ctx.group_sizes, fresh_refs, uncond_n_text
+                                        )
+                                    omitted_uncond_macs = int(ctx.mac_cache[key_m]["total"])
+                                else:
+                                    for layer_i in range(self.n_layers):
+                                        layer_fresh = ctx.schedule.fresh_refs_for_call(uncond_call, layer_i)
+                                        key_l = (uncond_n_text, layer_fresh, kv_refs)
+                                        if key_l not in ctx.mac_cache:
+                                            ctx.mac_cache[key_l] = per_ref_qwen_call_macs(
+                                                self.model,
+                                                ctx.group_sizes,
+                                                layer_fresh,
+                                                uncond_n_text,
+                                                active_kv_refs=kv_refs,
+                                            )
+                                        info_l = ctx.mac_cache[key_l]
+                                        if layer_i == 0:
+                                            omitted_uncond_macs += int(info_l["root_linear"])
+                                        omitted_uncond_macs += int(info_l["per_block_total"])
+                                ctx.theoretical_method += omitted_uncond_macs
+                            neg_noise_pred = late_cfg_state.extrapolate_neg(
+                                noise_pred,
+                                step_idx=step_i,
+                                branch_name="neg",
+                                omitted_macs=omitted_uncond_macs,
+                            )
+                        else:
+                            with self.model.cache_context("uncond"):
+                                neg_noise_pred = self.model(
+                                    hidden_states=latent_model_input,
+                                    timestep=timestep / 1000,
+                                    guidance=None,
+                                    encoder_hidden_states_mask=negative_prompt_embeds_mask,
+                                    encoder_hidden_states=negative_prompt_embeds,
+                                    img_shapes=img_shapes,
+                                    return_dict=False,
+                                )[0]
+                            neg_noise_pred = neg_noise_pred[:, : latents.size(1)]
+                            if late_cfg_state is not None:
+                                late_cfg_state.record_velocities(noise_pred, neg=neg_noise_pred)
                         comb_pred = neg_noise_pred + self.cfg * (noise_pred - neg_noise_pred)
                         cond_norm = torch.norm(noise_pred, dim=-1, keepdim=True)
                         noise_norm = torch.norm(comb_pred, dim=-1, keepdim=True)
@@ -2716,6 +2929,10 @@ class PerRefQwenSCARuntime:
         finally:
             if vel_hook is not None:
                 vel_hook.remove()
+            if noisy_ffn_ctrl is not None:
+                noisy_ffn_ctrl.clear()
+            if late_cfg_state is not None:
+                late_cfg_state.clear()
 
         denoise_cuda_s = 0.0
         if ev_den0 is not None:
@@ -2760,7 +2977,85 @@ class PerRefQwenSCARuntime:
         else:
             peak_vram_mib = 0.0
 
-        mac_speedup = float(ctx.theoretical_native) / float(ctx.theoretical_method) if ctx.theoretical_method else 1.0
+        omitted_ffn_macs = int(noisy_ffn_ctrl.omitted_ffn_macs) if noisy_ffn_ctrl is not None else 0
+        omitted_late_cfg_macs = int(late_cfg_state.omitted_macs) if late_cfg_state is not None else 0
+        eff_theoretical_method = max(0, int(ctx.theoretical_method) - omitted_ffn_macs - omitted_late_cfg_macs)
+        mac_speedup = float(ctx.theoretical_native) / float(eff_theoretical_method) if eff_theoretical_method else 1.0
+
+        final_sched = ctx.schedule
+        refresh_cfg = (
+            {
+                int(r)
+                for r in (getattr(online_observer.cfg, "refresh_steps", ()) or ())
+                if 0 <= int(r) < final_sched.steps
+            }
+            if online_observer is not None
+            else set()
+        )
+        skipped_uncond_steps = set(late_cfg_state.executed_skipped_steps) if late_cfg_state is not None else set()
+        n_fresh_steps = 0
+        n_within_steps = 0
+        n_cross_steps = 0
+        n_refresh_steps = 0
+        n_fresh_calls = 0
+        n_within_calls = 0
+        n_cross_calls = 0
+        reuse_active = online_decision is None or online_decision.fallback_mode != "full_fresh"
+        for s_idx in range(final_sched.steps):
+            retired_s = final_sched.retired_refs_for_call(s_idx * final_sched.branches)
+            step_acts = {
+                final_sched.actions[s_idx][b_idx][k_idx]
+                for b_idx in range(final_sched.branches)
+                for k_idx in range(final_sched.n_refs)
+                if k_idx not in retired_s
+            }
+            s_within = "within" in step_acts
+            s_cross = "cross" in step_acts
+            if s_within:
+                n_within_steps += 1
+            if s_cross:
+                n_cross_steps += 1
+            if not s_within and not s_cross:
+                n_fresh_steps += 1
+            if reuse_active and s_idx in refresh_cfg and not s_within and not s_cross:
+                n_refresh_steps += 1
+            for b_idx in range(final_sched.branches):
+                if b_idx == 1 and s_idx in skipped_uncond_steps:
+                    continue
+                call_acts = {
+                    final_sched.actions[s_idx][b_idx][k_idx]
+                    for k_idx in range(final_sched.n_refs)
+                    if k_idx not in retired_s
+                }
+                c_within = "within" in call_acts
+                c_cross = "cross" in call_acts
+                if c_within:
+                    n_within_calls += 1
+                if c_cross:
+                    n_cross_calls += 1
+                if not c_within and not c_cross:
+                    n_fresh_calls += 1
+
+        noisy_ffn_audit = noisy_ffn_ctrl.audit_dict() if noisy_ffn_ctrl is not None else None
+        late_cfg_audit = late_cfg_state.audit_dict() if late_cfg_state is not None else None
+        action_audit: dict[str, Any] = {
+            "n_fresh_steps": int(n_fresh_steps),
+            "n_within_steps": int(n_within_steps),
+            "n_cross_steps": int(n_cross_steps),
+            "n_refresh_steps": int(n_refresh_steps),
+            "n_fresh_calls": int(n_fresh_calls),
+            "n_within_calls": int(n_within_calls),
+            "n_cross_calls": int(n_cross_calls),
+            "actual_within_anchor_captures": [list(x) for x in sorted(ctx.actual_within_anchor_captures_set)],
+            "actual_within_origins_read": sorted(ctx.actual_within_origins_read),
+            "actual_cross_origins_read": sorted(ctx.actual_cross_origins_read),
+            "noisy_ffn_audit": noisy_ffn_audit,
+            "late_cfg_audit": late_cfg_audit,
+            "n_noisy_skipped_sites": len(noisy_ffn_ctrl.executed_skip_sites) if noisy_ffn_ctrl is not None else 0,
+            "n_noisy_skipped_blocks": 0,
+            "n_late_cfg_skipped_steps": len(late_cfg_state.executed_skipped_steps) if late_cfg_state is not None else 0,
+        }
+
         stats: dict[str, Any] = {
             "arm": schedule.name,
             "supply_mode": supply_mode,
@@ -2772,8 +3067,9 @@ class PerRefQwenSCARuntime:
             "group_sizes": list(ctx.group_sizes or []),
             "n_text": ctx.n_text,
             "theoretical_native_macs": ctx.theoretical_native,
-            "theoretical_method_macs": ctx.theoretical_method,
+            "theoretical_method_macs": eff_theoretical_method,
             "theoretical_macs_speedup": mac_speedup,
+            "action_audit": action_audit,
             "timings": {
                 "preprocess_s": preprocess_s,
                 "vit_s": sum(w for w, _ in vit_times),

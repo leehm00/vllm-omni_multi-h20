@@ -9,7 +9,7 @@ import math
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -195,6 +195,10 @@ def _aggregate_matrix_arm(
             "lpips_pass_05": "N/A",
             "delta_clip_t": None,
             "delta_clip_i": None,
+            "clip_t": None,
+            "clip_i": None,
+            "min_clip_i": None,
+            "clip_sim": None,
             "mac_speedup": None,
             "e2e_speedup": None,
             "e2e_speedup_ci": {"mean": None, "ci_low": None, "ci_high": None},
@@ -274,6 +278,10 @@ def _aggregate_matrix_arm(
     e2e_by_case: dict[str, list[float]] = {}
     dct: list[float] = []
     dci: list[float] = []
+    abs_ct: list[float] = []
+    abs_ci: list[float] = []
+    abs_min_ci: list[float] = []
+    abs_csim: list[float] = []
     macs: list[float] = []
     sum_nat_tot = 0.0
     sum_arm_tot = 0.0
@@ -300,6 +308,18 @@ def _aggregate_matrix_arm(
         value = _numeric(row, "delta_mean_ref_clip_i", "mean_delta_clip_i")
         if value is not None:
             dci.append(value)
+        value = _numeric(row, "clip_t_cand")
+        if value is not None:
+            abs_ct.append(value)
+        value = _numeric(row, "mean_ref_clip_i_cand")
+        if value is not None:
+            abs_ci.append(value)
+        value = _numeric(row, "min_ref_clip_i_cand")
+        if value is not None:
+            abs_min_ci.append(value)
+        value = _numeric(row, "clip_sim_to_native")
+        if value is not None:
+            abs_csim.append(value)
         value = _numeric(row, "mac_speedup", "theoretical_macs_speedup")
         if value is not None:
             macs.append(value)
@@ -326,6 +346,10 @@ def _aggregate_matrix_arm(
         "lpips_pass_05": f"{pass_count}/{n_lp}" if n_lp else "—",
         "delta_clip_t": (sum(dct) / len(dct)) if dct else None,
         "delta_clip_i": (sum(dci) / len(dci)) if dci else None,
+        "clip_t": (sum(abs_ct) / len(abs_ct)) if abs_ct else None,
+        "clip_i": (sum(abs_ci) / len(abs_ci)) if abs_ci else None,
+        "min_clip_i": (sum(abs_min_ci) / len(abs_min_ci)) if abs_min_ci else None,
+        "clip_sim": (sum(abs_csim) / len(abs_csim)) if abs_csim else None,
         "mac_speedup": (sum(macs) / len(macs)) if macs else None,
         "e2e_speedup": e2e_ci.get("mean"),
         "e2e_speedup_ci": e2e_ci,
@@ -374,21 +398,25 @@ def _render_matrix_md(
     rows: list[dict[str, Any]],
     *,
     extra_cols: tuple[tuple[str, str], ...] = (),
+    include_abs_clip: bool = False,
 ) -> list[str]:
     extra_hdr = [label for label, _ in extra_cols]
     extra_align = [":---" for _ in extra_cols]
-    hdr_cells = ["Model", *extra_hdr, "Method", "Type", "N", "MSE-PSNR", "Fin-PSNR", "LPIPS [95% CI]", "<=0.05", "dCLIP-T", "dCLIP-I", "MAC Spd", "E2E Spd [95% CI]", "FB%"]
-    sep_cells = ["---", *extra_align, "---", "---", "---:", "---:", "---:", "---", "---:", "---:", "---:", "---:", "---", "---:"]
+    abs_hdr = ["CLIP-T", "CLIP-I", "min-CLIP-I", "CLIP-Sim"] if include_abs_clip else []
+    abs_sep = ["---:", "---:", "---:", "---:"] if include_abs_clip else []
+    hdr_cells = ["Model", *extra_hdr, "Method", "Type", "N", "MSE-PSNR", "Fin-PSNR", "LPIPS [95% CI]", "<=0.05", "dCLIP-T", "dCLIP-I", *abs_hdr, "MAC Spd", "E2E Spd [95% CI]", "FB%"]
+    sep_cells = ["---", *extra_align, "---", "---", "---:", "---:", "---:", "---", "---:", "---:", "---:", *abs_sep, "---:", "---", "---:"]
     out = [f"## {title}", "", "| " + " | ".join(hdr_cells) + " |", "|" + "|".join(sep_cells) + "|"]
     for r in rows:
         extra_vals = [str(r.get(k, "—")) for _, k in extra_cols]
         if r.get("na"):
+            na_abs = ["N/A", "N/A", "N/A", "N/A"] if include_abs_clip else []
             cells = [
                 str(r["model"]),
                 *extra_vals,
                 str(r["method"]),
                 str(r["type"]),
-                "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A",
+                "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", *na_abs, "N/A", "N/A", "N/A",
             ]
             out.append("| " + " | ".join(cells) + " |")
             continue
@@ -397,6 +425,16 @@ def _render_matrix_md(
         lp_s = "—" if lp_ci.get("mean") is None else f"{lp_ci['mean']:.4f} [{lp_ci.get('ci_low', lp_ci['mean']):.4f}, {lp_ci.get('ci_high', lp_ci['mean']):.4f}]"
         e_s = "—" if e_ci.get("mean") is None else f"{e_ci['mean']:.3f}x [{e_ci.get('ci_low', e_ci['mean']):.3f}x, {e_ci.get('ci_high', e_ci['mean']):.3f}x]"
         mse_s, fin_s = _fmt_matrix_psnr_cells(r)
+        abs_vals = (
+            [
+                _fmt_matrix_value(r.get("clip_t"), 4),
+                _fmt_matrix_value(r.get("clip_i"), 4),
+                _fmt_matrix_value(r.get("min_clip_i"), 4),
+                _fmt_matrix_value(r.get("clip_sim"), 4),
+            ]
+            if include_abs_clip
+            else []
+        )
         cells = [
             str(r["model"]),
             *extra_vals,
@@ -409,6 +447,7 @@ def _render_matrix_md(
             str(r.get("lpips_pass_05", "—")),
             _fmt_matrix_value(r.get("delta_clip_t"), 4),
             _fmt_matrix_value(r.get("delta_clip_i"), 4),
+            *abs_vals,
             _fmt_matrix_value(r.get("mac_speedup"), 3, "x"),
             e_s,
             _fmt_matrix_value(r.get("fallback_pct"), 1, "%"),
@@ -430,28 +469,31 @@ def _render_matrix_tex(
     rows: list[dict[str, Any]],
     *,
     extra_cols: tuple[tuple[str, str], ...] = (),
+    include_abs_clip: bool = False,
 ) -> list[str]:
-    col_spec = "l" * (3 + len(extra_cols)) + "r" * 10
+    col_spec = "l" * (3 + len(extra_cols)) + "r" * (14 if include_abs_clip else 10)
     extra_hdr = " & ".join(_tex_escape(label) for label, _ in extra_cols)
     mid_hdr = f" {extra_hdr} &" if extra_hdr else ""
+    abs_tex_hdr = " CLIP-T & CLIP-I & min-CLIP-I & CLIP-Sim &" if include_abs_clip else ""
     out = [
         r"\begin{table*}[t]",
         r"\centering",
         f"\\caption{{{_tex_escape(title)}}}",
         f"\\begin{{tabular}}{{{col_spec}}}",
         r"\toprule",
-        f"Model &{mid_hdr} Method & Type & N & MSE-PSNR & Fin-PSNR & LPIPS [95\\% CI] & $\\le$0.05 & dCLIP-T & dCLIP-I & MAC Spd & E2E Spd [95\\% CI] & FB\\% \\\\",
+        f"Model &{mid_hdr} Method & Type & N & MSE-PSNR & Fin-PSNR & LPIPS [95\\% CI] & $\\le$0.05 & dCLIP-T & dCLIP-I &{abs_tex_hdr} MAC Spd & E2E Spd [95\\% CI] & FB\\% \\\\",
         r"\midrule",
     ]
     for r in rows:
         extra_vals = [r.get(k, "--") for _, k in extra_cols]
         if r.get("na"):
+            na_abs = ["N/A", "N/A", "N/A", "N/A"] if include_abs_clip else []
             cells = [
                 r["model"],
                 *extra_vals,
                 r["method"],
                 r["type"],
-                "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A",
+                "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", *na_abs, "N/A", "N/A", "N/A",
             ]
             out.append(" & ".join(_tex_escape(v) for v in cells) + r" \\")
             continue
@@ -460,6 +502,16 @@ def _render_matrix_tex(
         lp_s = "--" if lp_ci.get("mean") is None else f"{lp_ci['mean']:.4f} [{lp_ci.get('ci_low', lp_ci['mean']):.4f}, {lp_ci.get('ci_high', lp_ci['mean']):.4f}]"
         e_s = "--" if e_ci.get("mean") is None else f"{e_ci['mean']:.3f}x [{e_ci.get('ci_low', e_ci['mean']):.3f}x, {e_ci.get('ci_high', e_ci['mean']):.3f}x]"
         mse_s, fin_s = _fmt_matrix_psnr_cells(r)
+        abs_vals = (
+            [
+                _fmt_matrix_value(r.get("clip_t"), 4),
+                _fmt_matrix_value(r.get("clip_i"), 4),
+                _fmt_matrix_value(r.get("min_clip_i"), 4),
+                _fmt_matrix_value(r.get("clip_sim"), 4),
+            ]
+            if include_abs_clip
+            else []
+        )
         cells = [
             r["model"],
             *extra_vals,
@@ -472,6 +524,7 @@ def _render_matrix_tex(
             r.get("lpips_pass_05", "--"),
             _fmt_matrix_value(r.get("delta_clip_t"), 4),
             _fmt_matrix_value(r.get("delta_clip_i"), 4),
+            *abs_vals,
             _fmt_matrix_value(r.get("mac_speedup"), 3, "x"),
             e_s,
             _fmt_matrix_value(r.get("fallback_pct"), 1, "%"),
@@ -483,7 +536,7 @@ def _render_matrix_tex(
 
 def _write_main_matrix(
     run_dir: Path, shards: dict[str, dict[str, Any]]
-) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     q_final = _aligned_final_rows(
         _merge_dedup_rows(
             [
@@ -737,6 +790,7 @@ def _write_main_matrix(
             "aligned_points": final_aligned_pts,
             "aligned_points_by_model": final_pts_by_model,
             "extra_cols": [],
+            "include_abs_clip": True,
         },
         {
             "title": "Table 2. OmniContext-Val12, 24-pt",
@@ -744,21 +798,25 @@ def _write_main_matrix(
             "aligned_points": val_aligned_pts,
             "aligned_points_by_model": val_pts_by_model,
             "extra_cols": [],
+            "include_abs_clip": True,
         },
         {
             "title": "Table 3. Public Multi-Turn Datasets: MagicBrush & ImgEdit-Bench",
             "rows": table3,
             "extra_cols": [("Dataset", "dataset"), ("Protocol", "protocol")],
+            "include_abs_clip": True,
         },
         {
             "title": "Table 4. R=5 Multi-Round Session Amortization",
             "rows": table4,
             "extra_cols": [],
+            "include_abs_clip": False,
         },
         {
             "title": "Table 5. K=1..4 x {512^2, 1024^2} Dense Scaling Matrix",
             "rows": table5,
             "extra_cols": [("Res", "resolution"), ("K", "k_refs")],
+            "include_abs_clip": False,
         },
     ]
     md_lines = [
@@ -770,7 +828,8 @@ def _write_main_matrix(
     tex_lines: list[str] = []
     for table in tables:
         ex_cols = tuple((a, b) for a, b in table.get("extra_cols", []))
-        md_lines.extend(_render_matrix_md(table["title"], table["rows"], extra_cols=ex_cols))
+        abs_clip_flag = bool(table.get("include_abs_clip", False))
+        md_lines.extend(_render_matrix_md(table["title"], table["rows"], extra_cols=ex_cols, include_abs_clip=abs_clip_flag))
         if table["title"].startswith(("Table 1.", "Table 5.")):
             md_lines.extend(
                 [
@@ -778,7 +837,7 @@ def _write_main_matrix(
                     "",
                 ]
             )
-        tex_lines.extend(_render_matrix_tex(table["title"], table["rows"], extra_cols=ex_cols))
+        tex_lines.extend(_render_matrix_tex(table["title"], table["rows"], extra_cols=ex_cols, include_abs_clip=abs_clip_flag))
     matrix = {
         "run_dir": str(run_dir),
         "arms": list(MAIN_TABLE_ARMS),
@@ -788,7 +847,7 @@ def _write_main_matrix(
     (run_dir / "MAIN_TABLE_MATRIX.md").write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8")
     (run_dir / "MAIN_TABLE_MATRIX.tex").write_text("\n".join(tex_lines).rstrip() + "\n", encoding="utf-8")
     (run_dir / "MAIN_TABLE_MATRIX.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
-    return matrix, final_by_model, scale_rows
+    return matrix, final_by_model, scale_rows, val_by_model
 
 
 def _binomial_sign_test_p(wins: int, losses: int) -> float | None:
@@ -904,6 +963,7 @@ def _write_supplementary_tables(
 
     # Table S2: Final36 Paired Statistical Significance (cluster-bootstrap 95% CI + exact sign test)
     s2_rows: list[list[Any]] = []
+    s2_alignment_mismatches: list[dict[str, Any]] = []
     cmp_baselines = (
         "Cross-WholeBundle",
         "TeaCache-Safe",
@@ -951,6 +1011,19 @@ def _write_supplementary_tables(
                     rb = by_pt_arm.get((pt, base))
                     if ro is None or rb is None:
                         continue
+                    ro_align = (str(ro.get("case_id", "")), _infer_round_idx(ro), ro.get("seed"))
+                    rb_align = (str(rb.get("case_id", "")), _infer_round_idx(rb), rb.get("seed"))
+                    if ro_align != rb_align:
+                        s2_alignment_mismatches.append(
+                            {
+                                "model": model,
+                                "comparison": f"{ours} vs {base}",
+                                "eval_id": str(pt),
+                                "ours_key": [ro_align[0], ro_align[1], ro_align[2]],
+                                "base_key": [rb_align[0], rb_align[1], rb_align[2]],
+                            }
+                        )
+                        continue
                     cid = str(ro.get("case_id", pt))
                     lo, lb = _numeric(ro, "lpips"), _numeric(rb, "lpips")
                     if lo is not None and lb is not None:
@@ -996,6 +1069,15 @@ def _write_supplementary_tables(
         s2_rows,
         col_spec="llrlrrlrr",
     )
+    tables_json["S2_paired_significance"]["alignment_mismatch_count"] = len(s2_alignment_mismatches)
+    tables_json["S2_paired_significance"]["alignment_mismatches"] = s2_alignment_mismatches
+    if s2_alignment_mismatches:
+        md.extend(
+            [
+                f"> **WARNING**: Refused to pair `{len(s2_alignment_mismatches)}` misaligned row(s) in Table S2 where `(case_id, round_idx, seed)` differed on the same `eval_id`.",
+                "",
+            ]
+        )
 
     # Table S3: 3-Model System Audit (H0 + H7O_audit)
     s3_rows: list[list[Any]] = []
@@ -1251,6 +1333,16 @@ def _write_supplementary_tables(
         s10_rows: list[list[Any]] = []
         for model in MAIN_TABLE_MODELS:
             m_rows = final_by_model.get(model, [])
+            nat_tot_by_pt: dict[tuple[str, Any], float] = {}
+            nat_tot_by_eval: dict[Any, float] = {}
+            for r in m_rows:
+                if _normalise_arm(r.get("arm")) == "Native":
+                    nt = _numeric(r, "total_request_s")
+                    if nt is not None and nt > 0.0:
+                        pt_k = r.get("eval_id") or _infer_round_idx(r)
+                        nat_tot_by_pt[(str(r.get("case_id", "")), pt_k)] = nt
+                        if r.get("eval_id") is not None:
+                            nat_tot_by_eval[r.get("eval_id")] = nt
             for arm in ("Online-PerRef-Aging", "Combined-Online-Aging+CacheDiT"):
                 if (model, arm) in STRUCTURALLY_NA_MODEL_ARMS:
                     continue
@@ -1263,6 +1355,21 @@ def _write_supplementary_tables(
                 waits = [float(x["h2d_wait_ms"]) for x in sub if _numeric(x, "h2d_wait_ms") is not None]
                 savs = [float(x["cross_ram_saving_pct"]) for x in sub if _numeric(x, "cross_ram_saving_pct") is not None]
                 banks = [float(x["bank_int8_mib"]) for x in sub if _numeric(x, "bank_int8_mib") is not None]
+                sum_nat_tot = 0.0
+                sum_arm_tot = 0.0
+                for x in sub:
+                    arm_tot = _numeric(x, "total_request_s")
+                    if arm_tot is not None and arm_tot > 0.0:
+                        pt_k = x.get("eval_id") or _infer_round_idx(x)
+                        nat_val = nat_tot_by_pt.get((str(x.get("case_id", "")), pt_k))
+                        if nat_val is None and x.get("eval_id") is not None:
+                            nat_val = nat_tot_by_eval.get(x.get("eval_id"))
+                        if nat_val is None:
+                            nat_val = _numeric(x, "native_total_request_s")
+                        if nat_val is not None and nat_val > 0.0:
+                            sum_nat_tot += nat_val
+                            sum_arm_tot += arm_tot
+                ros_s = f"{(sum_nat_tot / sum_arm_tot):.3f}x" if sum_arm_tot > 0.0 else "—"
                 hs = sorted({int(_coerce_round(x.get("handoff_age"))) for x in sub if _coerce_round(x.get("handoff_age")) is not None})
                 h_s = ",".join(str(v) for v in hs) if hs else "—"
                 pass05 = f"{sum(1 for v in lps if v <= 0.05)}/{len(lps)}" if lps else "—"
@@ -1275,6 +1382,7 @@ def _write_supplementary_tables(
                         f"{(sum(lps) / len(lps)):.4f}" if lps else "—",
                         pass05,
                         f"{(sum(spds) / len(spds)):.3f}x" if spds else "—",
+                        ros_s,
                         f"{(sum(h2ds) / len(h2ds)):.2f}" if h2ds else "—",
                         f"{(sum(waits) / len(waits)):.2f}" if waits else "—",
                         f"{(sum(savs) / len(savs)):.1f}%" if savs else "—",
@@ -1285,9 +1393,9 @@ def _write_supplementary_tables(
             _emit_table(
                 "S10_aging_system_savings",
                 "Table S10. Final36 Online-PerRef-Aging System Savings (H10A)",
-                ["Model", "Method", "h_cal", "N", "Mean LPIPS", "<=0.05", "E2E Spd", "Mean H2D(MiB)", "H2D Wait(ms)", "Cross-RAM Saved%", "Bank INT8(MiB)"],
+                ["Model", "Method", "h_cal", "N", "Mean LPIPS", "<=0.05", "Mean E2E Spd", "Ratio-of-Sums E2E Spd", "Mean H2D(MiB)", "H2D Wait(ms)", "Cross-RAM Saved%", "Bank INT8(MiB)"],
                 s10_rows,
-                col_spec="llrrrrrrrrr",
+                col_spec="llrrrrrrrrrr",
             )
 
     # Qualitative Visual Grids Index
@@ -1302,7 +1410,12 @@ def _write_supplementary_tables(
         tables_json["visual_grids"] = {"title": "Qualitative Visual Grids", "rows": grid_rows}
         md.extend(_render_simple_md_table("Appendix. Qualitative Visual Comparison Grids", ["Model", "Case", "Panels", "Grid Path"], grid_rows))
 
-    supp = {"run_dir": str(run_dir), "tables": tables_json}
+    supp = {
+        "run_dir": str(run_dir),
+        "tables": tables_json,
+        "s2_alignment_mismatch_count": len(s2_alignment_mismatches),
+        "s2_alignment_mismatches": s2_alignment_mismatches,
+    }
     (run_dir / "SUPPLEMENTARY_TABLES.md").write_text("\n".join(md).rstrip() + "\n", encoding="utf-8")
     (run_dir / "SUPPLEMENTARY_TABLES.tex").write_text("\n".join(tex).rstrip() + "\n", encoding="utf-8")
     (run_dir / "SUPPLEMENTARY_TABLES.json").write_text(json.dumps(supp, indent=2) + "\n", encoding="utf-8")
@@ -1413,14 +1526,556 @@ def _render_final36_table(title: str, obj: dict[str, Any]) -> list[str]:
     return out
 
 
-def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
+def _normalise_model_name(model: Any) -> str:
+    m = str(model or "").strip()
+    return {
+        "qwen-2509": "Qwen-Image-Edit-2509",
+        "qwen": "Qwen-Image-Edit-2509",
+        "qwen-lightning8": "Qwen-Image-Edit-2509-Lightning-8Step",
+        "qwen_lightning8": "Qwen-Image-Edit-2509-Lightning-8Step",
+        "flux2-klein-4b": "FLUX.2-klein-4B",
+        "flux2": "FLUX.2-klein-4B",
+        "omnigen2": "OmniGen2",
+    }.get(m.lower(), m)
+
+
+def _is_h11_shard(sid: str) -> bool:
+    return sid.startswith(("H11_", "H11Q_", "H11O_", "H11QL_", "H11F_"))
+
+
+def _discover_and_load_shards(
+    run_dir: Path,
+    extra_run_dirs: Sequence[Path | str] = (),
+) -> tuple[dict[str, dict[str, Any]], list[Path], dict[str, str]]:
+    """Load shard result.json files read-only; primary run_dir always takes precedence."""
+    resolved_extras: list[Path] = []
+    seen_dirs: set[Path] = {run_dir}
+    for raw_item in extra_run_dirs:
+        for part in str(raw_item).split(","):
+            part_s = part.strip()
+            if not part_s:
+                continue
+            cand = Path(part_s).expanduser().resolve()
+            if cand not in seen_dirs:
+                seen_dirs.add(cand)
+                resolved_extras.append(cand)
+
+    search_dirs = [run_dir, *resolved_extras]
+    known_sids: list[str] = [
+        *ALL_V2_SHARDS,
+        *ALL_V2_1_SHARDS,
+        *V2_2_PROBE_SHARDS,
+        *ALL_V2_3_SHARDS,
+        *V2_4_SUPP_SHARDS,
+        *V2_5_P0_GATE_SHARDS,
+        *ALL_V2_6_SHARDS,
+        *V2_7_AGING_MAIN_SHARDS,
+    ]
+    h11_sids_set: set[str] = set()
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for sub in d.iterdir():
+                if sub.is_dir() and _is_h11_shard(sub.name) and (sub / "result.json").is_file():
+                    h11_sids_set.add(sub.name)
+        except OSError:
+            continue
+
+    all_sids = [*known_sids, *sorted(h11_sids_set)]
+    shards: dict[str, dict[str, Any]] = {}
+    provenance: dict[str, str] = {}
+    for sid in all_sids:
+        for d in search_dirs:
+            res_path = d / sid / "result.json"
+            obj = _read_json(res_path)
+            if obj is not None:
+                shards[sid] = obj
+                provenance[sid] = str(res_path)
+                break
+    return shards, resolved_extras, provenance
+
+
+def _mean_opt(values: list[float | None]) -> float | None:
+    clean = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    return (sum(clean) / len(clean)) if clean else None
+
+
+def _extract_bytes(row: dict[str, Any], bytes_key: str, mib_key: str) -> float | None:
+    b_val = _numeric(row, bytes_key)
+    if b_val is not None:
+        return b_val
+    mib_val = _numeric(row, mib_key)
+    if mib_val is not None:
+        return float(mib_val) * 1024.0 * 1024.0
+    return None
+
+
+def _audit_val(row: dict[str, Any], key: str) -> float | None:
+    v = _numeric(row, key)
+    if v is not None:
+        return v
+    aa = row.get("action_audit")
+    if isinstance(aa, dict):
+        return _numeric(aa, key)
+    return None
+
+
+def _psnr_from_rows(items: list[dict[str, Any]]) -> tuple[float | None, float | None]:
+    psnr_values: list[float] = []
+    mse_values: list[float] = []
+    exact_flags: list[bool] = []
+    for r in items:
+        ex_r = r.get("exact_match")
+        mse_r = _numeric(r, "mse")
+        ps_r = _numeric(r, "psnr", "mse_psnr", "finite_psnr")
+        if ex_r is True or (ps_r is not None and ps_r >= 998.0):
+            psnr_values.append(999.0)
+            mse_values.append(0.0 if mse_r is None else mse_r)
+            exact_flags.append(True)
+        elif ps_r is not None or mse_r is not None:
+            if mse_r is None and ps_r is not None:
+                mse_r = 10.0 ** (-ps_r / 10.0)
+            if ps_r is None and mse_r is not None:
+                ps_r = 999.0 if mse_r <= 0.0 else float(10.0 * math.log10(1.0 / mse_r))
+            psnr_values.append(float(ps_r))  # type: ignore[arg-type]
+            mse_values.append(float(mse_r))  # type: ignore[arg-type]
+            exact_flags.append(bool(ex_r) if ex_r is not None else (mse_r <= 0.0))  # type: ignore[operator]
+    if not psnr_values:
+        return None, None
+    p_info = summarize_psnr_mse(
+        psnr_values,
+        mse_values=mse_values if len(mse_values) == len(psnr_values) else None,
+        exact_flags=exact_flags if len(exact_flags) == len(psnr_values) else None,
+    )
+    return p_info.get("mse_psnr"), p_info.get("finite_psnr")
+
+
+def _sub_group_breakdown(items: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for r in items:
+        gv = r.get(key)
+        if gv is None or str(gv) == "":
+            continue
+        grouped.setdefault(str(gv), []).append(r)
+    out: dict[str, dict[str, Any]] = {}
+    for gv in sorted(grouped):
+        sub = grouped[gv]
+        mse_p, fin_p = _psnr_from_rows(sub)
+        out[gv] = {
+            "n": len(sub),
+            "mean_lpips": _mean_opt([_numeric(r, "lpips", "mean_lpips") for r in sub]),
+            "psnr": mse_p,
+            "finite_psnr": fin_p,
+            "mean_mac_speedup": _mean_opt([_numeric(r, "mac_speedup", "theoretical_macs_speedup") for r in sub]),
+            "mean_e2e_speedup": _mean_opt([_numeric(r, "e2e_speedup", "amortized_speedup", "speedup") for r in sub]),
+        }
+    return out
+
+
+def _fallback_reason_breakdown(items: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for r in items:
+        reason = r.get("fallback_reason")
+        if reason is None or str(reason).strip() == "":
+            dec = r.get("online_decision")
+            if isinstance(dec, dict):
+                reason = dec.get("fallback_reason")
+        key = str(reason).strip() if (reason is not None and str(reason).strip() != "") else "unknown"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _aggregate_h11_cal12_arm(model: str, block: str, arm: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    mse_p, fin_p = _psnr_from_rows(items)
+    return {
+        "model": model,
+        "block": block,
+        "arm": arm,
+        "n": len(items),
+        "n_fresh_steps": _mean_opt([_audit_val(r, "n_fresh_steps") for r in items]),
+        "n_within_steps": _mean_opt([_audit_val(r, "n_within_steps") for r in items]),
+        "n_cross_steps": _mean_opt([_audit_val(r, "n_cross_steps") for r in items]),
+        "n_refresh_steps": _mean_opt([_audit_val(r, "n_refresh_steps") for r in items]),
+        "n_noisy_skipped_sites": _mean_opt([_audit_val(r, "n_noisy_skipped_sites") for r in items]),
+        "n_noisy_skipped_blocks": _mean_opt([_audit_val(r, "n_noisy_skipped_blocks") for r in items]),
+        "n_late_cfg_skipped_steps": _mean_opt([_audit_val(r, "n_late_cfg_skipped_steps") for r in items]),
+        "h2d_bytes": _mean_opt([_extract_bytes(r, "h2d_bytes", "h2d_mib") for r in items]),
+        "bank_ram_bytes": _mean_opt([_extract_bytes(r, "bank_ram_bytes", "bank_int8_mib") for r in items]),
+        "lpips": _mean_opt([_numeric(r, "lpips", "mean_lpips") for r in items]),
+        "psnr": mse_p,
+        "finite_psnr": fin_p,
+        "clip_t_cand": _mean_opt([_numeric(r, "clip_t_cand") for r in items]),
+        "mean_ref_clip_i_cand": _mean_opt([_numeric(r, "mean_ref_clip_i_cand") for r in items]),
+        "min_ref_clip_i_cand": _mean_opt([_numeric(r, "min_ref_clip_i_cand") for r in items]),
+        "clip_sim_to_native": _mean_opt([_numeric(r, "clip_sim_to_native") for r in items]),
+        "delta_clip_t": _mean_opt([_numeric(r, "delta_clip_t", "mean_delta_clip_t") for r in items]),
+        "delta_mean_ref_clip_i": _mean_opt([_numeric(r, "delta_mean_ref_clip_i", "mean_delta_clip_i") for r in items]),
+        "delta_min_ref_clip_i": _mean_opt([_numeric(r, "delta_min_ref_clip_i") for r in items]),
+        "mac_speedup": _mean_opt([_numeric(r, "mac_speedup", "theoretical_macs_speedup") for r in items]),
+        "e2e_speedup": _mean_opt([_numeric(r, "e2e_speedup", "amortized_speedup", "speedup") for r in items]),
+        "category_breakdown": _sub_group_breakdown(items, "category"),
+        "k_refs_breakdown": _sub_group_breakdown(items, "k_refs"),
+        "fallback_reason_breakdown": _fallback_reason_breakdown(items),
+    }
+
+
+def _apply_honest_naming(arm: str, target_tier: str | None, mean_lpips: float | None) -> tuple[str | None, str | None]:
+    tier = target_tier
+    if tier is None:
+        low = arm.lower()
+        if "safe" in low:
+            tier = "Safe"
+        elif "fast" in low:
+            tier = "Fast"
+    if tier == "Safe" and mean_lpips is not None and mean_lpips > 0.040:
+        return tier, ("Fast" if mean_lpips <= 0.050 else "Aggressive-OverCap")
+    if tier == "Fast" and mean_lpips is not None and mean_lpips > 0.050:
+        return tier, "Aggressive-OverCap"
+    return tier, None
+
+
+def _summarize_h11_operating_points(
+    split_rows: list[dict[str, Any]],
+    ref_rows_by_model: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in split_rows:
+        m = _normalise_model_name(r.get("model") or "")
+        arm = _normalise_arm(r.get("arm"))
+        grouped.setdefault((m, arm), []).append(r)
+
+    out: list[dict[str, Any]] = []
+    for (m, arm), items in sorted(grouped.items()):
+        lp_by_case: dict[str, list[float]] = {}
+        e2e_by_case: dict[str, list[float]] = {}
+        lps: list[float] = []
+        for idx, r in enumerate(items):
+            cid = str(r.get("case_id", r.get("eval_id", idx)))
+            lp = _numeric(r, "lpips", "mean_lpips")
+            if lp is not None:
+                lps.append(lp)
+                lp_by_case.setdefault(cid, []).append(lp)
+            spd = _numeric(r, "e2e_speedup", "amortized_speedup", "speedup")
+            if spd is not None:
+                e2e_by_case.setdefault(cid, []).append(spd)
+
+        lp_ci = cluster_bootstrap_ci(lp_by_case)
+        e2e_ci = cluster_bootstrap_ci(e2e_by_case)
+        mean_lpips = lp_ci.get("mean")
+        mean_e2e = e2e_ci.get("mean")
+        mse_p, fin_p = _psnr_from_rows(items)
+        pass_04 = sum(1 for v in lps if v <= 0.04)
+        pass_05 = sum(1 for v in lps if v <= 0.05)
+        pass_rate_04 = (pass_04 / len(lps)) if lps else None
+        pass_rate_05 = (pass_05 / len(lps)) if lps else None
+        worst_case_lpips = max(lps) if lps else None
+
+        cat_bd = _sub_group_breakdown(items, "category")
+        cat_with_lp = [(c, info["mean_lpips"]) for c, info in cat_bd.items() if info.get("mean_lpips") is not None]
+        worst_category = max(cat_with_lp, key=lambda kv: (float(kv[1]), kv[0]))[0] if cat_with_lp else None
+
+        explicit_tier = next((str(r["target_tier"]) for r in items if r.get("target_tier")), None)
+        if explicit_tier is None:
+            tgt_lbl = next((str(r["target_label"]) for r in items if r.get("target_label")), None)
+            if tgt_lbl:
+                if "safe" in tgt_lbl.lower():
+                    explicit_tier = "Safe"
+                elif "fast" in tgt_lbl.lower():
+                    explicit_tier = "Fast"
+        target_tier, downgraded_label = _apply_honest_naming(
+            arm,
+            explicit_tier,
+            float(mean_lpips) if mean_lpips is not None else None,
+        )
+
+        # Pair vs Online-PerRef-Aging or Aging-Base50 across split_rows + main/val reference rows
+        pool_rows = [
+            *items,
+            *[r for r in split_rows if _normalise_model_name(r.get("model") or "") == m],
+            *ref_rows_by_model.get(m, []),
+        ]
+        by_pt_arm: dict[tuple[Any, str], dict[str, Any]] = {}
+        for pr in pool_rows:
+            pt = pr.get("eval_id")
+            if pt is None:
+                pt = (pr.get("case_id"), _infer_round_idx(pr))
+            by_pt_arm[(pt, _normalise_arm(pr.get("arm")))] = pr
+
+        paired_dlpip_vs_aging: dict[str, Any] | None = None
+        paired_de2e_vs_aging: dict[str, Any] | None = None
+        for base_arm in ("Online-PerRef-Aging", "Aging-Base50"):
+            dlp_c: dict[str, list[float]] = {}
+            dsp_c: dict[str, list[float]] = {}
+            for r in items:
+                pt = r.get("eval_id")
+                if pt is None:
+                    pt = (r.get("case_id"), _infer_round_idx(r))
+                rb = by_pt_arm.get((pt, base_arm))
+                if rb is None:
+                    continue
+                r_align = (str(r.get("case_id", "")), _infer_round_idx(r), r.get("seed"))
+                rb_align = (str(rb.get("case_id", "")), _infer_round_idx(rb), rb.get("seed"))
+                if r_align != rb_align:
+                    continue
+                cid = str(r.get("case_id", pt))
+                lo, lb = _numeric(r, "lpips", "mean_lpips"), _numeric(rb, "lpips", "mean_lpips")
+                if lo is not None and lb is not None:
+                    dlp_c.setdefault(cid, []).append(lo - lb)
+                so, sb = _numeric(r, "e2e_speedup", "amortized_speedup"), _numeric(rb, "e2e_speedup", "amortized_speedup")
+                if so is not None and sb is not None:
+                    dsp_c.setdefault(cid, []).append(so - sb)
+            if dlp_c or dsp_c:
+                paired_dlpip_vs_aging = {
+                    "baseline_arm": base_arm,
+                    "n": sum(len(v) for v in dlp_c.values()),
+                    "ci": cluster_bootstrap_ci(dlp_c),
+                }
+                paired_de2e_vs_aging = {
+                    "baseline_arm": base_arm,
+                    "n": sum(len(v) for v in dsp_c.values()),
+                    "ci": cluster_bootstrap_ci(dsp_c),
+                }
+                break
+
+        if paired_de2e_vs_aging is not None and (paired_de2e_vs_aging["ci"] or {}).get("mean") is not None:
+            e2e_positive_delta = bool(float(paired_de2e_vs_aging["ci"]["mean"]) > 0.0)
+        else:
+            e2e_positive_delta = bool(mean_e2e is not None and float(mean_e2e) > 1.0)
+
+        out.append(
+            {
+                "model": m,
+                "arm": arm,
+                "target_tier": target_tier,
+                "downgraded_label": downgraded_label,
+                "honest_label": downgraded_label if downgraded_label is not None else (target_tier or arm),
+                "n": len(items),
+                "lpips": mean_lpips,
+                "lpips_ci": lp_ci,
+                "psnr": mse_p,
+                "finite_psnr": fin_p,
+                "lpips_pass_04": f"{pass_04}/{len(lps)}" if lps else "—",
+                "pass_rate_04": pass_rate_04,
+                "lpips_pass_05": f"{pass_05}/{len(lps)}" if lps else "—",
+                "pass_rate_05": pass_rate_05,
+                "worst_case_lpips": worst_case_lpips,
+                "worst_category": worst_category,
+                "paired_dlpip_vs_aging": paired_dlpip_vs_aging,
+                "paired_de2e_vs_aging": paired_de2e_vs_aging,
+                "mac_speedup": _mean_opt([_numeric(r, "mac_speedup", "theoretical_macs_speedup") for r in items]),
+                "e2e_speedup": mean_e2e,
+                "e2e_speedup_ci": e2e_ci,
+                "e2e_positive_delta": e2e_positive_delta,
+                "clip_t_cand": _mean_opt([_numeric(r, "clip_t_cand") for r in items]),
+                "mean_ref_clip_i_cand": _mean_opt([_numeric(r, "mean_ref_clip_i_cand") for r in items]),
+                "min_ref_clip_i_cand": _mean_opt([_numeric(r, "min_ref_clip_i_cand") for r in items]),
+                "clip_sim_to_native": _mean_opt([_numeric(r, "clip_sim_to_native") for r in items]),
+                "delta_clip_t": _mean_opt([_numeric(r, "delta_clip_t", "mean_delta_clip_t") for r in items]),
+                "delta_mean_ref_clip_i": _mean_opt([_numeric(r, "delta_mean_ref_clip_i", "mean_delta_clip_i") for r in items]),
+                "fallback_reason_breakdown": _fallback_reason_breakdown(items),
+                "n_fresh_steps": _mean_opt([_audit_val(r, "n_fresh_steps") for r in items]),
+                "n_within_steps": _mean_opt([_audit_val(r, "n_within_steps") for r in items]),
+                "n_cross_steps": _mean_opt([_audit_val(r, "n_cross_steps") for r in items]),
+                "n_refresh_steps": _mean_opt([_audit_val(r, "n_refresh_steps") for r in items]),
+                "n_noisy_skipped_sites": _mean_opt([_audit_val(r, "n_noisy_skipped_sites") for r in items]),
+                "n_noisy_skipped_blocks": _mean_opt([_audit_val(r, "n_noisy_skipped_blocks") for r in items]),
+                "n_late_cfg_skipped_steps": _mean_opt([_audit_val(r, "n_late_cfg_skipped_steps") for r in items]),
+            }
+        )
+    return out
+
+
+def _build_and_write_h11_expanded_scan(
+    run_dir: Path,
+    shards: dict[str, dict[str, Any]],
+    final_by_model: dict[str, list[dict[str, Any]]],
+    val_by_model: dict[str, list[dict[str, Any]]],
+    provenance: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], Path, Path] | None:
+    h11_shards = {
+        sid: obj
+        for sid, obj in sorted(shards.items())
+        if _is_h11_shard(sid) and isinstance(obj, dict) and obj.get("status") in (None, "ok")
+    }
+    if not h11_shards:
+        return None
+
+    cal12_raw_rows: list[dict[str, Any]] = []
+    cal12_preagg_arms: list[dict[str, Any]] = []
+    val12_rows: list[dict[str, Any]] = []
+    final36_rows: list[dict[str, Any]] = []
+    frozen_candidates: list[dict[str, Any]] = []
+
+    for sid, obj in h11_shards.items():
+        shard_model = _normalise_model_name(obj.get("model") or "")
+
+        def _tag(r: dict[str, Any]) -> dict[str, Any]:
+            return {**r, "model": _normalise_model_name(r.get("model") or shard_model), "shard": sid}
+
+        cal_items: list[Any] | None = None
+        if isinstance(obj.get("cal12_all_arms"), list) and obj["cal12_all_arms"]:
+            cal_items = obj["cal12_all_arms"]
+        else:
+            cal_json_raw = obj.get("cal12_all_arms_json")
+            if isinstance(cal_json_raw, str) and cal_json_raw.strip():
+                cal_json_path = Path(cal_json_raw)
+                if not cal_json_path.is_file() and provenance and sid in provenance:
+                    local_alt = Path(provenance[sid]).parent / cal_json_path.name
+                    if local_alt.is_file():
+                        cal_json_path = local_alt
+                if cal_json_path.is_file():
+                    try:
+                        loaded_cal = json.loads(cal_json_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_cal, list):
+                            cal_items = loaded_cal
+                    except Exception:
+                        cal_items = None
+            if cal_items is None and isinstance(obj.get("arm_summaries"), list):
+                cal_items = obj["arm_summaries"]
+
+        if cal_items is not None:
+            for it in cal_items:
+                if not isinstance(it, dict):
+                    continue
+                tagged = _tag(it)
+                if ("eval_id" in tagged or "case_id" in tagged) and "n" not in tagged:
+                    cal12_raw_rows.append(tagged)
+                else:
+                    if "lpips" not in tagged and tagged.get("mean_lpips") is not None:
+                        tagged["lpips"] = tagged["mean_lpips"]
+                    if "e2e_speedup" not in tagged and tagged.get("mean_e2e_speedup") is not None:
+                        tagged["e2e_speedup"] = tagged["mean_e2e_speedup"]
+                    if "mac_speedup" not in tagged and tagged.get("mean_mac_speedup") is not None:
+                        tagged["mac_speedup"] = tagged["mean_mac_speedup"]
+                    cal12_preagg_arms.append(tagged)
+        if isinstance(obj.get("cal12"), dict) and isinstance(obj["cal12"].get("rows"), list):
+            cal12_raw_rows.extend(_tag(r) for r in obj["cal12"]["rows"] if isinstance(r, dict))
+        if isinstance(obj.get("cal12_rows"), list):
+            cal12_raw_rows.extend(_tag(r) for r in obj["cal12_rows"] if isinstance(r, dict))
+        if isinstance(obj.get("val12"), dict) and isinstance(obj["val12"].get("rows"), list):
+            val12_rows.extend(_tag(r) for r in obj["val12"]["rows"] if isinstance(r, dict))
+        if isinstance(obj.get("val12_rows"), list):
+            val12_rows.extend(_tag(r) for r in obj["val12_rows"] if isinstance(r, dict))
+        if isinstance(obj.get("frozen_candidates"), list):
+            for fc in obj["frozen_candidates"]:
+                if isinstance(fc, dict):
+                    frozen_candidates.append(_tag(fc))
+        if isinstance(obj.get("final36"), dict) and isinstance(obj["final36"].get("rows"), list):
+            final36_rows.extend(_tag(r) for r in obj["final36"]["rows"] if isinstance(r, dict))
+        if isinstance(obj.get("final36_rows"), list):
+            final36_rows.extend(_tag(r) for r in obj["final36_rows"] if isinstance(r, dict))
+        if isinstance(obj.get("rows"), list) and obj["rows"]:
+            split_hint = str(obj.get("split") or "").lower()
+            sid_low = sid.lower()
+            if split_hint == "cal12" or "cal" in sid_low:
+                cal12_raw_rows.extend(_tag(r) for r in obj["rows"] if isinstance(r, dict))
+            elif split_hint == "val12" or "val" in sid_low:
+                val12_rows.extend(_tag(r) for r in obj["rows"] if isinstance(r, dict))
+            else:
+                final36_rows.extend(_tag(r) for r in obj["rows"] if isinstance(r, dict))
+
+    cal12_grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for r in cal12_raw_rows:
+        m = _normalise_model_name(r.get("model") or "")
+        blk = str(r.get("block") or "")
+        arm = _normalise_arm(r.get("arm"))
+        cal12_grouped.setdefault((m, blk, arm), []).append(r)
+
+    cal12_all_arms: list[dict[str, Any]] = list(cal12_preagg_arms)
+    for (m, blk, arm), items in sorted(cal12_grouped.items()):
+        cal12_all_arms.append(_aggregate_h11_cal12_arm(m, blk, arm, items))
+
+    val12_ops = _summarize_h11_operating_points(val12_rows, val_by_model)
+    final36_ops = _summarize_h11_operating_points(final36_rows, final_by_model)
+
+    expanded_summary = {
+        "run_dir": str(run_dir),
+        "h11_shards": sorted(h11_shards.keys()),
+        "cal12_all_arms": cal12_all_arms,
+        "cal12_raw_rows": cal12_raw_rows,
+        "frozen_candidates": frozen_candidates,
+        "val12_operating_points": val12_ops,
+        "final36_operating_points": final36_ops,
+    }
+
+    md_lines: list[str] = [
+        "# H11 Expanded-Scan Report",
+        "",
+        f"- **Run Dir**: `{run_dir}`",
+        f"- **H11 Shards**: `{', '.join(sorted(h11_shards.keys()))}`",
+        f"- **Retained Cal12 Arms**: `{len(cal12_all_arms)}` (100% retained across Blocks A–D)",
+        "",
+    ]
+
+    if cal12_all_arms:
+        md_lines.extend(
+            [
+                "## Cal12 All Arms (Blocks A–D)",
+                "",
+                "| Model | Block | Arm | N | Fresh/Within/Cross/Refresh | Skipped (Sites/Blocks/LateCFG) | H2D (B) | Bank RAM (B) | PSNR | LPIPS | CLIP-T | CLIP-I | MAC Spd | E2E Spd |",
+                "|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for a in cal12_all_arms:
+            steps_s = "/".join(
+                "—" if a.get(k) is None else f"{float(a[k]):.1f}"
+                for k in ("n_fresh_steps", "n_within_steps", "n_cross_steps", "n_refresh_steps")
+            )
+            skip_s = "/".join(
+                "—" if a.get(k) is None else f"{float(a[k]):.1f}"
+                for k in ("n_noisy_skipped_sites", "n_noisy_skipped_blocks", "n_late_cfg_skipped_steps")
+            )
+            md_lines.append(
+                f"| {a.get('model')} | {a.get('block', '')} | {a.get('arm')} | {a.get('n', '—')} | {steps_s} | {skip_s} | "
+                f"{_fmt_matrix_value(a.get('h2d_bytes'), 0)} | {_fmt_matrix_value(a.get('bank_ram_bytes'), 0)} | "
+                f"{_fmt_matrix_value(a.get('psnr'), 2)} | {_fmt_matrix_value(a.get('lpips'), 4)} | "
+                f"{_fmt_matrix_value(a.get('clip_t_cand'), 4)} | {_fmt_matrix_value(a.get('mean_ref_clip_i_cand'), 4)} | "
+                f"{_fmt_matrix_value(a.get('mac_speedup'), 3, 'x')} | {_fmt_matrix_value(a.get('e2e_speedup'), 3, 'x')} |"
+            )
+        md_lines.append("")
+
+    for split_title, ops in (("Val12 Operating Points", val12_ops), ("Final36 Operating Points", final36_ops)):
+        if not ops:
+            continue
+        md_lines.extend(
+            [
+                f"## {split_title} (Honest Naming: Safe <= 0.040, Fast <= 0.050)",
+                "",
+                "| Model | Arm | Target | Downgraded | N | LPIPS [95% CI] | <=0.04 | <=0.05 | Worst LPIPS (Cat) | Paired dLPIPS vs Aging [95% CI] | E2E Spd | E2E+ |",
+                "|---|---|---|---|---:|---|---:|---:|---|---|---:|---|",
+            ]
+        )
+        for op in ops:
+            p_dl = op.get("paired_dlpip_vs_aging") or {}
+            p_ci_s = f"{p_dl.get('baseline_arm')}: {_fmt_ci(p_dl.get('ci'), digits=4)}" if p_dl else "—"
+            worst_s = (
+                f"{float(op['worst_case_lpips']):.4f} ({op.get('worst_category') or '—'})"
+                if op.get("worst_case_lpips") is not None
+                else "—"
+            )
+            md_lines.append(
+                f"| {op['model']} | {op['arm']} | {op.get('target_tier') or '—'} | {op.get('downgraded_label') or '—'} | "
+                f"{op['n']} | {_fmt_ci(op.get('lpips_ci'), digits=4)} | {op.get('lpips_pass_04', '—')} | "
+                f"{op.get('lpips_pass_05', '—')} | {worst_s} | {p_ci_s} | "
+                f"{_fmt_matrix_value(op.get('e2e_speedup'), 3, 'x')} | {op.get('e2e_positive_delta')} |"
+            )
+        md_lines.append("")
+
+    json_p = run_dir / "expanded_scan_summary.json"
+    md_p = run_dir / "expanded_scan_report.md"
+    json_p.write_text(json.dumps(expanded_summary, indent=2) + "\n", encoding="utf-8")
+    md_p.write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8")
+    return expanded_summary, md_p, json_p
+
+
+def summarize_v2_run_directory(
+    run_dir: Path,
+    extra_run_dirs: Sequence[Path | str] = (),
+) -> dict[str, Path]:
     run_dir = Path(run_dir).expanduser().resolve()
     plan = _read_json(run_dir / "RUN_PLAN_V2.json") or {}
-    shards: dict[str, dict[str, Any]] = {}
-    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS, *V2_2_PROBE_SHARDS, *ALL_V2_3_SHARDS, *V2_4_SUPP_SHARDS, *V2_5_P0_GATE_SHARDS, *ALL_V2_6_SHARDS, *V2_7_AGING_MAIN_SHARDS):
-        obj = _read_json(run_dir / sid / "result.json")
-        if obj is not None:
-            shards[sid] = obj
+    shards, resolved_extras, merged_shard_provenance = _discover_and_load_shards(run_dir, extra_run_dirs)
 
     # Merge Qwen Final36 slices (H3FQ_a + H3FQ_b) when present & ok
     q_rows: list[dict[str, Any]] = []
@@ -1439,8 +2094,11 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     final36_qwen_h4b_merged = (
         aggregate_h4_eval_rows(q_h4_rows, model_label="qwen-2509", split_label="Final36") if q_h4_rows else None
     )
-    main_matrix, final_by_model, scale_rows = _write_main_matrix(run_dir, shards)
+    main_matrix, final_by_model, scale_rows, val_by_model = _write_main_matrix(run_dir, shards)
     supp_tables = _write_supplementary_tables(run_dir, shards, final_by_model, scale_rows)
+    expanded_res = _build_and_write_h11_expanded_scan(
+        run_dir, shards, final_by_model, val_by_model, provenance=merged_shard_provenance
+    )
 
     show_sids = (
         list(ALL_V2_SHARDS)
@@ -1451,6 +2109,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         + (list(V2_5_P0_GATE_SHARDS) if any(s in shards for s in V2_5_P0_GATE_SHARDS) else [])
         + (list(ALL_V2_6_SHARDS) if any(s in shards for s in ALL_V2_6_SHARDS) else [])
         + (list(V2_7_AGING_MAIN_SHARDS) if any(s in shards for s in V2_7_AGING_MAIN_SHARDS) else [])
+        + sorted(s for s in shards if _is_h11_shard(s))
     )
 
     md: list[str] = [
@@ -1463,13 +2122,23 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         "Comprehensive supplementary tables (Tables S1–S9 and visual grid index) are available in [`SUPPLEMENTARY_TABLES.md`](SUPPLEMENTARY_TABLES.md), [`SUPPLEMENTARY_TABLES.tex`](SUPPLEMENTARY_TABLES.tex), and [`SUPPLEMENTARY_TABLES.json`](SUPPLEMENTARY_TABLES.json).",
         "",
         f"- **Run Dir**: `{run_dir}`",
+        f"- **Extra Run Dirs (Read-Only)**: `{[str(d) for d in resolved_extras]}`",
         f"- **Host**: `{plan.get('host', 'unknown')}` | **Mode**: `{plan.get('mode', 'unknown')}`",
         "",
-        "## Shard Execution Overview",
-        "",
-        "| Shard | Status | GPU | Wall(s) |",
-        "|---|---|---|---:|",
     ]
+    if merged_shard_provenance:
+        md.extend(["## Merged Shard Provenance", "", "| Shard | Source `result.json` |", "|---|---|"])
+        for sid_p, src_p in merged_shard_provenance.items():
+            md.append(f"| {sid_p} | `{src_p}` |")
+        md.append("")
+    md.extend(
+        [
+            "## Shard Execution Overview",
+            "",
+            "| Shard | Status | GPU | Wall(s) |",
+            "|---|---|---|---:|",
+        ]
+    )
     for sid in show_sids:
         s = shards.get(sid)
         if s is None:
@@ -2228,14 +2897,28 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
             )
         md.append("")
 
+    if expanded_res is not None:
+        exp_summary, exp_md_p, exp_json_p = expanded_res
+        md.extend(
+            [
+                "## H11: Expanded-Scan Operating Points & Cal12 Retention",
+                "",
+                f"The H11 expanded-scan report is available in [`expanded_scan_report.md`](expanded_scan_report.md) and [`expanded_scan_summary.json`](expanded_scan_summary.json). Retained Cal12 arms: `{len(exp_summary.get('cal12_all_arms') or [])}`, Val12 operating points: `{len(exp_summary.get('val12_operating_points') or [])}`, Final36 operating points: `{len(exp_summary.get('final36_operating_points') or [])}`.",
+                "",
+            ]
+        )
+
     summary_json = {
         "run_dir": str(run_dir),
+        "extra_run_dirs": [str(d) for d in resolved_extras],
+        "merged_shard_provenance": merged_shard_provenance,
         "plan": plan,
         "shards": shards,
         "final36_qwen_merged": final36_qwen_merged,
         "final36_qwen_h4b_merged": final36_qwen_h4b_merged,
         "main_matrix": main_matrix,
         "supplementary_tables": supp_tables,
+        "expanded_scan": (expanded_res[0] if expanded_res is not None else None),
     }
     json_path = run_dir / "h20_v2_summary.json"
     md_path = run_dir / "h20_v2_summary.md"
@@ -2253,14 +2936,23 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     }
     if p0_report_path is not None:
         out_paths["p0_gate_report_md"] = p0_report_path
+    if expanded_res is not None:
+        out_paths["expanded_scan_report_md"] = exp_md_p
+        out_paths["expanded_scan_summary_json"] = exp_json_p
     return out_paths
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize a Phase-2 (v2) H20 run directory")
     parser.add_argument("run_dir", type=Path)
+    parser.add_argument(
+        "--extra-run-dirs",
+        action="append",
+        default=[],
+        help="Additional read-only run directories to logically merge (repeatable or comma-separated); primary run_dir takes precedence.",
+    )
     args = parser.parse_args()
-    out = summarize_v2_run_directory(args.run_dir)
+    out = summarize_v2_run_directory(args.run_dir, extra_run_dirs=args.extra_run_dirs)
     print(json.dumps({k: str(v) for k, v in out.items()}, indent=2))
 
 
