@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import gc
 import hashlib
 import inspect
 import json
@@ -1027,8 +1028,9 @@ def _capture_shared_r0_asset(
     seed_r1: int,
     clip_m: OfflineClipImageMetric,
     need_probe_steps: tuple[int, ...] | None = None,
+    capture_bank: bool = True,
 ) -> dict[str, Any]:
-    """Capture ONE Native reference + ONE full-step R0 cross-round bank + probe sketches for a case."""
+    """Capture ONE Native reference + probe sketches (+ optional R0 cross-round bank) for a case."""
     model = bundle["model"]
     meta: _ModelMeta = bundle["meta"]
     rt = bundle["rt"]
@@ -1040,7 +1042,7 @@ def _capture_shared_r0_asset(
 
     if model == "flux2":
         c1 = Flux2C1Cache()
-        cap_steps = tuple(range(earliest_s0, meta.n_steps))
+        cap_steps = tuple(range(earliest_s0, meta.n_steps)) if capture_bank else ()
         cap = run_flux2_request(
             rt,
             images=imgs,
@@ -1059,7 +1061,9 @@ def _capture_shared_r0_asset(
             capture_sketch_layers=meta.probe_layers,
         )
         bank = cap["capture_bank"]
-        assert bank is not None and cap["sketch_bank"] is not None
+        if capture_bank:
+            assert bank is not None
+        assert cap["sketch_bank"] is not None
         sketches: dict[int, GpuSketchBank] = {probe_steps[0]: cap["sketch_bank"]}
         for ps in probe_steps[1:]:
             cap_ps = run_flux2_request(
@@ -1097,8 +1101,10 @@ def _capture_shared_r0_asset(
     elif model == "omnigen2":
         fe = OmniGen2ZeroDriftFrontendCache()
         nat_sched = build_omnigen2_schedule("Native", k_refs, steps=meta.n_steps)
-        cap_calls = tuple(
-            s * meta.branches + b for s in range(earliest_s0, meta.n_steps) for b in range(meta.branches)
+        cap_calls = (
+            tuple(s * meta.branches + b for s in range(earliest_s0, meta.n_steps) for b in range(meta.branches))
+            if capture_bank
+            else ()
         )
         _, bank, cap_st = rt.generate(
             imgs,
@@ -1117,7 +1123,9 @@ def _capture_shared_r0_asset(
             capture_sketch_step=probe_steps[-1],
             capture_sketch_layers=meta.probe_layers,
         )
-        assert bank is not None and cap_st["sketch_bank"] is not None
+        if capture_bank:
+            assert bank is not None
+        assert cap_st["sketch_bank"] is not None
         sketches = {probe_steps[-1]: cap_st["sketch_bank"]}
         for ps in probe_steps[:-1]:
             _, _, ps_st = rt.generate(
@@ -1150,8 +1158,10 @@ def _capture_shared_r0_asset(
     else:
         fe = QwenZeroDriftFrontendCache()
         nat_sched = build_qwen_schedule("Native", k_refs, steps=meta.n_steps, branches=meta.branches)
-        cap_calls = tuple(
-            s * meta.branches + b for s in range(earliest_s0, meta.n_steps) for b in range(meta.branches)
+        cap_calls = (
+            tuple(s * meta.branches + b for s in range(earliest_s0, meta.n_steps) for b in range(meta.branches))
+            if capture_bank
+            else ()
         )
         _, bank, cap_st = rt.generate(
             imgs,
@@ -1169,7 +1179,9 @@ def _capture_shared_r0_asset(
             capture_sketch_step=probe_steps[-1],
             capture_sketch_layers=meta.probe_layers,
         )
-        assert bank is not None and cap_st["sketch_bank"] is not None
+        if capture_bank:
+            assert bank is not None
+        assert cap_st["sketch_bank"] is not None
         sketches = {probe_steps[-1]: cap_st["sketch_bank"]}
         for ps in probe_steps[:-1]:
             _, _, ps_st = rt.generate(
@@ -1219,6 +1231,96 @@ def _capture_shared_r0_asset(
         "prompt": prompt_r1,
         "seed": seed_r1,
     }
+
+
+@contextlib.contextmanager
+def _with_case_bank(
+    bundle: dict[str, Any],
+    asset: dict[str, Any],
+    *,
+    min_s0: int,
+) -> Iterable[dict[str, Any]]:
+    """Ensure ``asset['bank']`` exists for the duration of the block, streaming & freeing when lazy."""
+    if asset.get("bank") is not None:
+        yield asset
+        return
+    model = bundle["model"]
+    meta: _ModelMeta = bundle["meta"]
+    rt = bundle["rt"]
+    dev = bundle["dev"]
+    imgs = asset["imgs"]
+    hashes = asset["hashes"]
+    k_refs = int(asset["k_refs"])
+    p1_prompt = str(asset["case"]["p1_prompt"])
+    eff_min_s0 = max(0, min(int(min_s0), max(0, meta.n_steps - 1)))
+
+    if model == "flux2":
+        cap_steps = tuple(range(eff_min_s0, meta.n_steps))
+        cap = run_flux2_request(
+            rt,
+            images=imgs,
+            image_hashes=hashes,
+            prompt=p1_prompt,
+            height=asset["ch"],
+            width=asset["cw"],
+            num_inference_steps=meta.n_steps,
+            seed=0,
+            use_c1_cache=True,
+            c1_cache=asset["fe"],
+            capture_steps=cap_steps,
+            capture_dtype="int8",
+            packed_int8=True,
+        )
+        bank = cap["capture_bank"]
+    elif model == "omnigen2":
+        nat_sched = build_omnigen2_schedule("Native", k_refs, steps=meta.n_steps)
+        cap_calls = tuple(
+            s * meta.branches + b for s in range(eff_min_s0, meta.n_steps) for b in range(meta.branches)
+        )
+        _, bank, _ = rt.generate(
+            imgs,
+            p1_prompt,
+            image_hashes=hashes,
+            schedule=nat_sched,
+            num_inference_steps=meta.n_steps,
+            capture_cross_calls=cap_calls,
+            capture_dtype="int8",
+            packed_int8=True,
+            frontend_cache=asset["fe"],
+            use_c1_cache=True,
+            use_c2_vit_cache=True,
+            populate_frontend_cache=False,
+            seed=0,
+        )
+    else:
+        nat_sched = build_qwen_schedule("Native", k_refs, steps=meta.n_steps, branches=meta.branches)
+        cap_calls = tuple(
+            s * meta.branches + b for s in range(eff_min_s0, meta.n_steps) for b in range(meta.branches)
+        )
+        _, bank, _ = rt.generate(
+            imgs,
+            p1_prompt,
+            image_hashes=hashes,
+            schedule=nat_sched,
+            capture_cross_calls=cap_calls,
+            capture_dtype="int8",
+            packed_int8=True,
+            frontend_cache=asset["fe"],
+            use_c1_cache=True,
+            use_c2_vit_cache=True,
+            populate_frontend_cache=False,
+            seed=0,
+        )
+    assert bank is not None
+    asset["bank"] = bank
+    try:
+        yield asset
+    finally:
+        if hasattr(bank, "clear"):
+            bank.clear()
+        asset["bank"] = None
+        gc.collect()
+        clean_cuda(dev)
 
 
 def _release_shared_r0_asset(asset: dict[str, Any]) -> None:
@@ -1986,130 +2088,131 @@ def _run_c1_selector_recalibration(
             sub = tuple(j for j in range(k_refs) if j != leave_k)
             if sub and sub not in subsets:
                 subsets.append(sub)
-        for sub in subsets:
-            # Evaluate subset aging LPIPS using static schedule over those refs
-            if model == "flux2":
-                reuse_steps = tuple(range(s0, meta.n_steps))
-                anc_w = max(0, s0 - 1)
-                within_steps = tuple(s for s in reuse_steps if h_cal > 0 and (s - anc_w) <= h_cal)
-                has_cross = any(s not in within_steps for s in reuse_steps)
-                pls = build_selective_flux2_plans(
-                    asset["hashes"], sub, reuse_steps=reuse_steps,
-                    mode=("cross" if has_cross else "within"), anchor_step=(None if has_cross else anc_w),
-                )
-                for p in pls.values():
-                    if p.ref_idx in sub:
-                        p.within_reuse_steps = tuple(within_steps)
-                res_s = run_flux2_request(
-                    bundle["rt"], images=asset["imgs"], image_hashes=asset["hashes"], prompt=asset["prompt"],
-                    height=asset["ch"], width=asset["cw"], num_inference_steps=meta.n_steps, seed=asset["seed"],
-                    use_c1_cache=True, c1_cache=asset["fe"], plans=pls,
-                    capture_within_step=(anc_w if within_steps else None),
-                    supply_mode=("async_h2d_int8" if has_cross else "native"),
-                    cross_bank=(asset["bank"] if has_cross else None), packed_int8=has_cross,
-                )
-                im_s, st_s = res_s["image"], res_s
-            elif model == "omnigen2":
-                sc_s = build_aging_handoff_omnigen2_schedule(
-                    f"C1-Sub-{sub}", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
-                    start_step=s0, within_anchor_step=max(0, s0 - 1), steps=meta.n_steps,
-                )
-                # Restrict to sub
-                acts = [[list(r) for r in sr] for sr in sc_s.actions]
-                origs = [[list(r) for r in sr] for sr in sc_s.origins]
-                for st_i in range(meta.n_steps):
-                    for br_i in range(meta.branches):
-                        for rk in range(k_refs):
-                            if rk not in sub:
-                                acts[st_i][br_i][rk] = "fresh"
-                                origs[st_i][br_i][rk] = None
-                from .qwen_runtime import ArmSchedule as _OmniArmSchedule
-
-                sc_sub = _OmniArmSchedule(
-                    name=sc_s.name, steps=sc_s.steps, branches=sc_s.branches, n_refs=k_refs,
-                    actions=tuple(tuple(tuple(r) for r in sr) for sr in acts),
-                    origins=tuple(tuple(tuple(r) for r in sr) for sr in origs),
-                    bank_source=sc_s.bank_source,
-                )
-                has_c = len(sc_sub.cross_calls_needed()) > 0
-                im_s, _, st_s = bundle["rt"].generate(
-                    asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_sub,
-                    num_inference_steps=meta.n_steps, supply_mode=("async_h2d_int8" if has_c else "native"),
-                    cross_bank=(asset["bank"] if has_c else None), packed_int8=has_c,
-                    frontend_cache=asset["fe"], use_c1_cache=True, use_c2_vit_cache=True, seed=asset["seed"],
-                )
-            else:
-                sc_s = build_aging_handoff_qwen_schedule(
-                    f"C1-Sub-{sub}", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
-                    start_step=s0, within_anchor_step=max(0, s0 - 1), steps=meta.n_steps, branches=meta.branches,
-                )
-                acts = [[list(r) for r in sr] for sr in sc_s.actions]
-                origs = [[list(r) for r in sr] for sr in sc_s.origins]
-                for st_i in range(meta.n_steps):
-                    for br_i in range(meta.branches):
-                        for rk in range(k_refs):
-                            if rk not in sub:
-                                acts[st_i][br_i][rk] = "fresh"
-                                origs[st_i][br_i][rk] = None
-                from .qwen_runtime import ArmSchedule as _QwenArmSchedule
-
-                sc_sub = _QwenArmSchedule(
-                    name=sc_s.name, steps=sc_s.steps, branches=sc_s.branches, n_refs=k_refs,
-                    actions=tuple(tuple(tuple(r) for r in sr) for sr in acts),
-                    origins=tuple(tuple(tuple(r) for r in sr) for sr in origs),
-                    bank_source=sc_s.bank_source,
-                )
-                has_c = len(sc_sub.cross_calls_needed()) > 0
-                im_s, _, st_s = bundle["rt"].generate(
-                    asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_sub,
-                    supply_mode=("async_h2d_int8" if has_c else "native"),
-                    cross_bank=(asset["bank"] if has_c else None), packed_int8=has_c,
-                    frontend_cache=asset["fe"], use_c1_cache=True, use_c2_vit_cache=True, seed=asset["seed"],
-                )
-            assert im_s is not None
-            qm = compute_image_metrics(asset["nat_im"], im_s, lpips_metric=lpips_m)
-            outcomes[("reuse", tuple(sorted(sub)))] = {
-                "lpips": float(qm["lpips"] or 0.0),
-                "e2e_speedup": float(asset["nat_tot"]) / max(1e-6, float(st_s["timings"]["total_request_s"])),
-                "mac_speedup": float(st_s.get("theoretical_macs_speedup", 1.0)),
-            }
-            clean_cuda(dev)
-
-        if base_cfg.qwen_fallback_mode == "late25" and model != "flux2":
-            l25_s = 22 if meta.n_steps == 28 else max(ps + 1, (3 * meta.n_steps) // 4)
-            if l25_s > s0 and l25_s < meta.n_steps:
-                if model == "omnigen2":
-                    sc_l25 = build_aging_handoff_omnigen2_schedule(
-                        "C1-Late25", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
-                        start_step=l25_s, within_anchor_step=max(0, l25_s - 1), steps=meta.n_steps,
+        with _with_case_bank(bundle, asset, min_s0=s0):
+            for sub in subsets:
+                # Evaluate subset aging LPIPS using static schedule over those refs
+                if model == "flux2":
+                    reuse_steps = tuple(range(s0, meta.n_steps))
+                    anc_w = max(0, s0 - 1)
+                    within_steps = tuple(s for s in reuse_steps if h_cal > 0 and (s - anc_w) <= h_cal)
+                    has_cross = any(s not in within_steps for s in reuse_steps)
+                    pls = build_selective_flux2_plans(
+                        asset["hashes"], sub, reuse_steps=reuse_steps,
+                        mode=("cross" if has_cross else "within"), anchor_step=(None if has_cross else anc_w),
                     )
-                    has_c_l25 = len(sc_l25.cross_calls_needed()) > 0
-                    im_l25, _, st_l25 = bundle["rt"].generate(
-                        asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_l25,
-                        num_inference_steps=meta.n_steps, supply_mode=("async_h2d_int8" if has_c_l25 else "native"),
-                        cross_bank=(asset["bank"] if has_c_l25 else None), packed_int8=has_c_l25,
+                    for p in pls.values():
+                        if p.ref_idx in sub:
+                            p.within_reuse_steps = tuple(within_steps)
+                    res_s = run_flux2_request(
+                        bundle["rt"], images=asset["imgs"], image_hashes=asset["hashes"], prompt=asset["prompt"],
+                        height=asset["ch"], width=asset["cw"], num_inference_steps=meta.n_steps, seed=asset["seed"],
+                        use_c1_cache=True, c1_cache=asset["fe"], plans=pls,
+                        capture_within_step=(anc_w if within_steps else None),
+                        supply_mode=("async_h2d_int8" if has_cross else "native"),
+                        cross_bank=(asset["bank"] if has_cross else None), packed_int8=has_cross,
+                    )
+                    im_s, st_s = res_s["image"], res_s
+                elif model == "omnigen2":
+                    sc_s = build_aging_handoff_omnigen2_schedule(
+                        f"C1-Sub-{sub}", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
+                        start_step=s0, within_anchor_step=max(0, s0 - 1), steps=meta.n_steps,
+                    )
+                    # Restrict to sub
+                    acts = [[list(r) for r in sr] for sr in sc_s.actions]
+                    origs = [[list(r) for r in sr] for sr in sc_s.origins]
+                    for st_i in range(meta.n_steps):
+                        for br_i in range(meta.branches):
+                            for rk in range(k_refs):
+                                if rk not in sub:
+                                    acts[st_i][br_i][rk] = "fresh"
+                                    origs[st_i][br_i][rk] = None
+                    from .qwen_runtime import ArmSchedule as _OmniArmSchedule
+
+                    sc_sub = _OmniArmSchedule(
+                        name=sc_s.name, steps=sc_s.steps, branches=sc_s.branches, n_refs=k_refs,
+                        actions=tuple(tuple(tuple(r) for r in sr) for sr in acts),
+                        origins=tuple(tuple(tuple(r) for r in sr) for sr in origs),
+                        bank_source=sc_s.bank_source,
+                    )
+                    has_c = len(sc_sub.cross_calls_needed()) > 0
+                    im_s, _, st_s = bundle["rt"].generate(
+                        asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_sub,
+                        num_inference_steps=meta.n_steps, supply_mode=("async_h2d_int8" if has_c else "native"),
+                        cross_bank=(asset["bank"] if has_c else None), packed_int8=has_c,
                         frontend_cache=asset["fe"], use_c1_cache=True, use_c2_vit_cache=True, seed=asset["seed"],
                     )
                 else:
-                    sc_l25 = build_aging_handoff_qwen_schedule(
-                        "C1-Late25", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
-                        start_step=l25_s, within_anchor_step=max(0, l25_s - 1), steps=meta.n_steps, branches=meta.branches,
+                    sc_s = build_aging_handoff_qwen_schedule(
+                        f"C1-Sub-{sub}", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
+                        start_step=s0, within_anchor_step=max(0, s0 - 1), steps=meta.n_steps, branches=meta.branches,
                     )
-                    has_c_l25 = len(sc_l25.cross_calls_needed()) > 0
-                    im_l25, _, st_l25 = bundle["rt"].generate(
-                        asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_l25,
-                        supply_mode=("async_h2d_int8" if has_c_l25 else "native"),
-                        cross_bank=(asset["bank"] if has_c_l25 else None), packed_int8=has_c_l25,
+                    acts = [[list(r) for r in sr] for sr in sc_s.actions]
+                    origs = [[list(r) for r in sr] for sr in sc_s.origins]
+                    for st_i in range(meta.n_steps):
+                        for br_i in range(meta.branches):
+                            for rk in range(k_refs):
+                                if rk not in sub:
+                                    acts[st_i][br_i][rk] = "fresh"
+                                    origs[st_i][br_i][rk] = None
+                    from .qwen_runtime import ArmSchedule as _QwenArmSchedule
+
+                    sc_sub = _QwenArmSchedule(
+                        name=sc_s.name, steps=sc_s.steps, branches=sc_s.branches, n_refs=k_refs,
+                        actions=tuple(tuple(tuple(r) for r in sr) for sr in acts),
+                        origins=tuple(tuple(tuple(r) for r in sr) for sr in origs),
+                        bank_source=sc_s.bank_source,
+                    )
+                    has_c = len(sc_sub.cross_calls_needed()) > 0
+                    im_s, _, st_s = bundle["rt"].generate(
+                        asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_sub,
+                        supply_mode=("async_h2d_int8" if has_c else "native"),
+                        cross_bank=(asset["bank"] if has_c else None), packed_int8=has_c,
                         frontend_cache=asset["fe"], use_c1_cache=True, use_c2_vit_cache=True, seed=asset["seed"],
                     )
-                assert im_l25 is not None
-                qm_l25 = compute_image_metrics(asset["nat_im"], im_l25, lpips_metric=lpips_m)
-                outcomes[("late25", ())] = {
-                    "lpips": float(qm_l25["lpips"] or 0.0),
-                    "e2e_speedup": float(asset["nat_tot"]) / max(1e-6, float(st_l25["timings"]["total_request_s"])),
-                    "mac_speedup": float(st_l25.get("theoretical_macs_speedup", 1.0)),
+                assert im_s is not None
+                qm = compute_image_metrics(asset["nat_im"], im_s, lpips_metric=lpips_m)
+                outcomes[("reuse", tuple(sorted(sub)))] = {
+                    "lpips": float(qm["lpips"] or 0.0),
+                    "e2e_speedup": float(asset["nat_tot"]) / max(1e-6, float(st_s["timings"]["total_request_s"])),
+                    "mac_speedup": float(st_s.get("theoretical_macs_speedup", 1.0)),
                 }
                 clean_cuda(dev)
+
+            if base_cfg.qwen_fallback_mode == "late25" and model != "flux2":
+                l25_s = 22 if meta.n_steps == 28 else max(ps + 1, (3 * meta.n_steps) // 4)
+                if l25_s > s0 and l25_s < meta.n_steps:
+                    if model == "omnigen2":
+                        sc_l25 = build_aging_handoff_omnigen2_schedule(
+                            "C1-Late25", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
+                            start_step=l25_s, within_anchor_step=max(0, l25_s - 1), steps=meta.n_steps,
+                        )
+                        has_c_l25 = len(sc_l25.cross_calls_needed()) > 0
+                        im_l25, _, st_l25 = bundle["rt"].generate(
+                            asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_l25,
+                            num_inference_steps=meta.n_steps, supply_mode=("async_h2d_int8" if has_c_l25 else "native"),
+                            cross_bank=(asset["bank"] if has_c_l25 else None), packed_int8=has_c_l25,
+                            frontend_cache=asset["fe"], use_c1_cache=True, use_c2_vit_cache=True, seed=asset["seed"],
+                        )
+                    else:
+                        sc_l25 = build_aging_handoff_qwen_schedule(
+                            "C1-Late25", k_refs, handoff_age_by_ref=[h_cal] * k_refs,
+                            start_step=l25_s, within_anchor_step=max(0, l25_s - 1), steps=meta.n_steps, branches=meta.branches,
+                        )
+                        has_c_l25 = len(sc_l25.cross_calls_needed()) > 0
+                        im_l25, _, st_l25 = bundle["rt"].generate(
+                            asset["imgs"], asset["prompt"], image_hashes=asset["hashes"], schedule=sc_l25,
+                            supply_mode=("async_h2d_int8" if has_c_l25 else "native"),
+                            cross_bank=(asset["bank"] if has_c_l25 else None), packed_int8=has_c_l25,
+                            frontend_cache=asset["fe"], use_c1_cache=True, use_c2_vit_cache=True, seed=asset["seed"],
+                        )
+                    assert im_l25 is not None
+                    qm_l25 = compute_image_metrics(asset["nat_im"], im_l25, lpips_metric=lpips_m)
+                    outcomes[("late25", ())] = {
+                        "lpips": float(qm_l25["lpips"] or 0.0),
+                        "e2e_speedup": float(asset["nat_tot"]) / max(1e-6, float(st_l25["timings"]["total_request_s"])),
+                        "mac_speedup": float(st_l25.get("theoretical_macs_speedup", 1.0)),
+                    }
+                    clean_cuda(dev)
         samples.append({"scores": scores, "outcomes": outcomes})
 
     # Grid search over (tau_reuse, tau_fallback, min_reuse_count, always_keep_top1_fresh_if_hetero)
@@ -2196,22 +2299,26 @@ def _run_c1_selector_recalibration(
     if base_sig not in seen_cfg_sigs:
         live_cands.append(("C1-BaseCfg", base_cfg, before_rows))
 
-    # Execute top proxy candidates LIVE with real Online inference on Cal12
+    # Execute top proxy candidates LIVE with real Online inference on Cal12 (case-outer for streaming banks)
+    c_eval_rows_by_lbl: dict[str, list[dict[str, Any]]] = {c_lbl: [] for c_lbl, _, _ in live_cands}
+    for asset in assets:
+        with _with_case_bank(bundle, asset, min_s0=s0):
+            for c_lbl, c_cfg, _ in live_cands:
+                spec_c = {"kind": "online_cond", "selector_cfg": c_cfg.to_dict()}
+                _, _, row = _execute_arm_on_shared_asset(
+                    bundle, asset, arm_name=c_lbl, arm_spec=spec_c,
+                    lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{asset['case']['id']}_{c_lbl}",
+                )
+                row.update({"block": "C", "s0": s0, "probe_step": ps, "handoff_age": h_cal, "refresh_steps": [], "c1_eval_stage": "live_online_cal12"})
+                c_eval_rows_by_lbl[c_lbl].append(row)
+
     live_results: list[dict[str, Any]] = []
     best_live_rank: Any = None
     best_cfg = base_cfg
     best_after_rows: list[dict[str, Any]] = []
     best_eval_rows: list[dict[str, Any]] = []
-    for c_lbl, c_cfg, p_rows in live_cands:
-        spec_c = {"kind": "online_cond", "selector_cfg": c_cfg.to_dict()}
-        c_eval_rows: list[dict[str, Any]] = []
-        for asset in assets:
-            _, _, row = _execute_arm_on_shared_asset(
-                bundle, asset, arm_name=c_lbl, arm_spec=spec_c,
-                lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{asset['case']['id']}_{c_lbl}",
-            )
-            row.update({"block": "C", "s0": s0, "probe_step": ps, "handoff_age": h_cal, "refresh_steps": [], "c1_eval_stage": "live_online_cal12"})
-            c_eval_rows.append(row)
+    for c_lbl, c_cfg, _ in live_cands:
+        c_eval_rows = c_eval_rows_by_lbl[c_lbl]
         l_lps = [float(r["lpips"]) for r in c_eval_rows if r.get("lpips") is not None]
         l_spds = [float(r["e2e_speedup"]) for r in c_eval_rows if r.get("e2e_speedup") is not None]
         l_fb = sum(1 for r in c_eval_rows if r.get("fallback_mode") in ("late25", "full_fresh")) / max(1, len(c_eval_rows))
@@ -2295,16 +2402,231 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
         meta: _ModelMeta = bundle["meta"]
         h_cal = int(bundle["h_cal"])
         active_cross_cfg: OnlineSelectorConfig = bundle["cross_cfg"]
+        streaming_banks = model in ("qwen", "omnigen2", "qwen_lightning8")
 
-        # Shared-resource contract: ONE Native + ONE full-step R0 bank + needed probe sketches per Cal12 case
+        # Cache identical OnlineEarlyCond evaluations by config signature to prevent redundant runs
+        eval_cache_by_cfg: dict[str, dict[str, dict[str, Any]]] = {}
+
+        def _spec_start_step(spec: dict[str, Any]) -> int:
+            if spec.get("kind") == "static_cond":
+                return int(spec["s0"])
+            sc = spec.get("selector_cfg") or {}
+            st = int(sc.get("reuse_start_cross", meta.base_s0))
+            ts = sc.get("tiered_start_steps")
+            if ts:
+                st = min(st, min(int(x) for x in ts))
+            return st
+
+        def _eval_arm_all_cases(
+            arm_name: str,
+            spec: dict[str, Any],
+            *,
+            block: str,
+            extra_cols: dict[str, Any],
+            target_assets: list[dict[str, Any]] | None = None,
+            sensitivity: dict[tuple[int, int, int], float] | None = None,
+        ) -> list[dict[str, Any]]:
+            use_assets = target_assets if target_assets is not None else shared_assets
+            cfg_sig = json.dumps(spec, sort_keys=True) if (target_assets is None and sensitivity is None) else None
+            out_arm: list[dict[str, Any]] = []
+            if cfg_sig is not None and cfg_sig in eval_cache_by_cfg:
+                cached_map = eval_cache_by_cfg[cfg_sig]
+                for ast in use_assets:
+                    cid = str(ast["case"]["id"])
+                    copied = dict(cached_map[cid])
+                    copied["arm"] = arm_name
+                    copied["block"] = block
+                    copied.update(extra_cols)
+                    all_rows.append(copied)
+                    out_arm.append(copied)
+                return out_arm
+
+            per_case_map: dict[str, dict[str, Any]] = {}
+            min_s0_arm = _spec_start_step(spec)
+            for ast in use_assets:
+                cid = str(ast["case"]["id"])
+                with _with_case_bank(bundle, ast, min_s0=min_s0_arm):
+                    _, _, row = _execute_arm_on_shared_asset(
+                        bundle, ast, arm_name=arm_name, arm_spec=spec, sensitivity=sensitivity,
+                        lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_{arm_name}",
+                    )
+                row["block"] = block
+                row.update(extra_cols)
+                all_rows.append(row)
+                out_arm.append(row)
+                per_case_map[cid] = row
+            if cfg_sig is not None:
+                eval_cache_by_cfg[cfg_sig] = per_case_map
+            return out_arm
+
+        def _eval_arm_batch(
+            batch_specs: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]],
+            *,
+            min_s0: int,
+            target_assets: list[dict[str, Any]] | None = None,
+            only_case_ids_by_arm: dict[str, set[str]] | None = None,
+        ) -> dict[str, list[dict[str, Any]]]:
+            out_by_arm: dict[str, list[dict[str, Any]]] = {nm: [] for nm, *_ in batch_specs}
+            if not batch_specs:
+                return out_by_arm
+            use_assets = target_assets if target_assets is not None else shared_assets
+            if not streaming_banks:
+                for nm, sp, blk, ex, sens in batch_specs:
+                    sub_ids = only_case_ids_by_arm.get(nm) if only_case_ids_by_arm is not None else None
+                    t_asts = [a for a in use_assets if str(a["case"]["id"]) in sub_ids] if sub_ids is not None else target_assets
+                    out_by_arm[nm] = _eval_arm_all_cases(nm, sp, block=blk, extra_cols=ex, target_assets=t_asts, sensitivity=sens)
+                return out_by_arm
+
+            per_arm_cfg_sig: dict[str, str | None] = {}
+            per_arm_cache_map: dict[str, dict[str, dict[str, Any]]] = {}
+            for nm, sp, _blk, _ex, sens in batch_specs:
+                sub_ids = only_case_ids_by_arm.get(nm) if only_case_ids_by_arm is not None else None
+                sig = json.dumps(sp, sort_keys=True) if (target_assets is None and sens is None and sub_ids is None) else None
+                per_arm_cfg_sig[nm] = sig
+                if sig is not None and sig not in eval_cache_by_cfg:
+                    per_arm_cache_map[nm] = {}
+
+            for ast in use_assets:
+                cid = str(ast["case"]["id"])
+                need_live = False
+                for nm, _sp, _blk, _ex, _sens in batch_specs:
+                    sub_ids = only_case_ids_by_arm.get(nm) if only_case_ids_by_arm is not None else None
+                    if sub_ids is not None and cid not in sub_ids:
+                        continue
+                    sig = per_arm_cfg_sig[nm]
+                    if sig is None or sig not in eval_cache_by_cfg or cid not in eval_cache_by_cfg[sig]:
+                        need_live = True
+                        break
+
+                def _run_batch_on_asset() -> None:
+                    for nm, sp, blk, ex, sens in batch_specs:
+                        sub_ids = only_case_ids_by_arm.get(nm) if only_case_ids_by_arm is not None else None
+                        if sub_ids is not None and cid not in sub_ids:
+                            continue
+                        sig = per_arm_cfg_sig[nm]
+                        if sig is not None and sig in eval_cache_by_cfg and cid in eval_cache_by_cfg[sig]:
+                            copied = dict(eval_cache_by_cfg[sig][cid])
+                            copied["arm"] = nm
+                            copied["block"] = blk
+                            copied.update(ex)
+                            all_rows.append(copied)
+                            out_by_arm[nm].append(copied)
+                            continue
+                        _, _, row = _execute_arm_on_shared_asset(
+                            bundle, ast, arm_name=nm, arm_spec=sp, sensitivity=sens,
+                            lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_{nm}",
+                        )
+                        row["block"] = blk
+                        row.update(ex)
+                        all_rows.append(row)
+                        out_by_arm[nm].append(row)
+                        if sig is not None and nm in per_arm_cache_map:
+                            per_arm_cache_map[nm][cid] = row
+
+                if need_live:
+                    with _with_case_bank(bundle, ast, min_s0=min_s0):
+                        _run_batch_on_asset()
+                else:
+                    _run_batch_on_asset()
+
+            for nm, _sp, _blk, _ex, _sens in batch_specs:
+                sig = per_arm_cfg_sig[nm]
+                if sig is not None and nm in per_arm_cache_map and len(per_arm_cache_map[nm]) == len(use_assets):
+                    eval_cache_by_cfg[sig] = per_arm_cache_map[nm]
+            return out_by_arm
+
+        def _build_block_a_batch() -> list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]]:
+            a_batch_out: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]] = []
+            if model == "flux2":
+                for aname, aspec, s0_v, ps_v in (
+                    ("StaticEarlyCond-s1", {"kind": "static_cond", "s0": 1, "handoff_age": h_cal}, 1, 0),
+                    (
+                        "Online-Probe0-s1",
+                        {
+                            "kind": "online_cond",
+                            "selector_cfg": OnlineSelectorConfig.from_dict(
+                                {**active_cross_cfg.to_dict(), "probe_step": 0, "reuse_start_cross": 1, "within_anchor_step": 0, "handoff_age": h_cal}
+                            ).to_dict(),
+                        },
+                        1,
+                        0,
+                    ),
+                    (
+                        "Online-Base50-s2",
+                        {
+                            "kind": "online_cond",
+                            "selector_cfg": OnlineSelectorConfig.from_dict(
+                                {**active_cross_cfg.to_dict(), "probe_step": 1, "reuse_start_cross": 2, "within_anchor_step": 1, "handoff_age": h_cal}
+                            ).to_dict(),
+                        },
+                        2,
+                        1,
+                    ),
+                ):
+                    a_batch_out.append((aname, aspec, "A", {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": []}, None))
+            else:
+                for s0_v in meta.early_s0s:
+                    ps_v = _probe_step_for_s0(model, s0_v)
+                    st_spec = {"kind": "static_cond", "s0": s0_v, "handoff_age": h_cal}
+                    a_batch_out.append((f"StaticEarlyCond-s{s0_v}", st_spec, "A", {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": []}, None))
+                    sel_s0 = OnlineSelectorConfig.from_dict(
+                        {
+                            **active_cross_cfg.to_dict(),
+                            "probe_step": ps_v,
+                            "reuse_start_cross": s0_v,
+                            "within_anchor_step": max(0, s0_v - 1),
+                            "handoff_age": h_cal,
+                        }
+                    )
+                    a_batch_out.append((f"OnlineEarlyCond-s{s0_v}", {"kind": "online_cond", "selector_cfg": sel_s0.to_dict()}, "A", {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": []}, None))
+            return a_batch_out
+
+        # Shared-resource prepass: stream 1 R0 bank at a time on multi-step models to avoid pinned host RAM OOM
         shared_assets: list[dict[str, Any]] = []
-        for c in cal_cases:
-            shared_assets.append(
-                _capture_shared_r0_asset(
+        block_a_rows: list[dict[str, Any]] = []
+        block_a_prepass_done = False
+        if streaming_banks and model != "qwen_lightning8" and "A" in blocks:
+            a_batch = _build_block_a_batch()
+            prepass_cache: dict[str, dict[str, dict[str, Any]]] = {
+                json.dumps(sp, sort_keys=True): {} for _nm, sp, _blk, _ex, _sens in a_batch
+            }
+            for c in cal_cases:
+                ast = _capture_shared_r0_asset(
                     bundle, c, prompt_r1=str(c["s1_prompt"]), seed_r1=1, clip_m=clip_m,
-                    need_probe_steps=meta.valid_probe_steps,
+                    need_probe_steps=meta.valid_probe_steps, capture_bank=True,
                 )
-            )
+                cid = str(ast["case"]["id"])
+                try:
+                    for nm, sp, blk, ex, sens in a_batch:
+                        _, _, row = _execute_arm_on_shared_asset(
+                            bundle, ast, arm_name=nm, arm_spec=sp, sensitivity=sens,
+                            lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_{nm}",
+                        )
+                        row["block"] = blk
+                        row.update(ex)
+                        all_rows.append(row)
+                        block_a_rows.append(row)
+                        prepass_cache[json.dumps(sp, sort_keys=True)][cid] = row
+                finally:
+                    bk_tmp = ast.get("bank")
+                    if bk_tmp is not None and hasattr(bk_tmp, "clear"):
+                        bk_tmp.clear()
+                    ast["bank"] = None
+                    gc.collect()
+                    clean_cuda(bundle["dev"])
+                shared_assets.append(ast)
+            for sig, cmap in prepass_cache.items():
+                if len(cmap) == len(shared_assets):
+                    eval_cache_by_cfg[sig] = cmap
+            block_a_prepass_done = True
+        else:
+            for c in cal_cases:
+                shared_assets.append(
+                    _capture_shared_r0_asset(
+                        bundle, c, prompt_r1=str(c["s1_prompt"]), seed_r1=1, clip_m=clip_m,
+                        need_probe_steps=meta.valid_probe_steps, capture_bank=(not streaming_banks),
+                    )
+                )
 
         try:
             # Lightning-8: run C1 selector recalibration FIRST if "C" in blocks so FB=83.3% doesn't mask s0
@@ -2320,117 +2642,19 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                 block_meta["C1"] = c1_info
                 c1_already_ran = True
 
-            # Cache identical OnlineEarlyCond evaluations by config signature to prevent redundant runs
-            eval_cache_by_cfg: dict[str, dict[str, dict[str, Any]]] = {}
-
-            def _eval_arm_all_cases(
-                arm_name: str,
-                spec: dict[str, Any],
-                *,
-                block: str,
-                extra_cols: dict[str, Any],
-                target_assets: list[dict[str, Any]] | None = None,
-                sensitivity: dict[tuple[int, int, int], float] | None = None,
-            ) -> list[dict[str, Any]]:
-                use_assets = target_assets if target_assets is not None else shared_assets
-                cfg_sig = json.dumps(spec, sort_keys=True) if (target_assets is None and sensitivity is None) else None
-                out_arm: list[dict[str, Any]] = []
-                if cfg_sig is not None and cfg_sig in eval_cache_by_cfg:
-                    cached_map = eval_cache_by_cfg[cfg_sig]
-                    for ast in use_assets:
-                        cid = str(ast["case"]["id"])
-                        copied = dict(cached_map[cid])
-                        copied["arm"] = arm_name
-                        copied["block"] = block
-                        copied.update(extra_cols)
-                        all_rows.append(copied)
-                        out_arm.append(copied)
-                    return out_arm
-
-                per_case_map: dict[str, dict[str, Any]] = {}
-                for ast in use_assets:
-                    cid = str(ast["case"]["id"])
-                    _, _, row = _execute_arm_on_shared_asset(
-                        bundle, ast, arm_name=arm_name, arm_spec=spec, sensitivity=sensitivity,
-                        lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_{arm_name}",
-                    )
-                    row["block"] = block
-                    row.update(extra_cols)
-                    all_rows.append(row)
-                    out_arm.append(row)
-                    per_case_map[cid] = row
-                if cfg_sig is not None:
-                    eval_cache_by_cfg[cfg_sig] = per_case_map
-                return out_arm
-
             # ---------------- Block A ----------------
-            block_a_rows: list[dict[str, Any]] = []
-            if "A" in blocks:
-                if model == "flux2":
-                    a_arms = [
-                        ("StaticEarlyCond-s1", {"kind": "static_cond", "s0": 1, "handoff_age": h_cal}, 1, 0),
-                        (
-                            "Online-Probe0-s1",
-                            {
-                                "kind": "online_cond",
-                                "selector_cfg": OnlineSelectorConfig.from_dict(
-                                    {**active_cross_cfg.to_dict(), "probe_step": 0, "reuse_start_cross": 1, "within_anchor_step": 0, "handoff_age": h_cal}
-                                ).to_dict(),
-                            },
-                            1,
-                            0,
-                        ),
-                        (
-                            "Online-Base50-s2",
-                            {
-                                "kind": "online_cond",
-                                "selector_cfg": OnlineSelectorConfig.from_dict(
-                                    {**active_cross_cfg.to_dict(), "probe_step": 1, "reuse_start_cross": 2, "within_anchor_step": 1, "handoff_age": h_cal}
-                                ).to_dict(),
-                            },
-                            2,
-                            1,
-                        ),
-                    ]
-                    for aname, aspec, s0_v, ps_v in a_arms:
-                        block_a_rows.extend(
-                            _eval_arm_all_cases(
-                                aname, aspec, block="A",
-                                extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": []},
-                            )
-                        )
-                else:
-                    for s0_v in meta.early_s0s:
-                        ps_v = _probe_step_for_s0(model, s0_v)
-                        st_spec = {"kind": "static_cond", "s0": s0_v, "handoff_age": h_cal}
-                        block_a_rows.extend(
-                            _eval_arm_all_cases(
-                                f"StaticEarlyCond-s{s0_v}", st_spec, block="A",
-                                extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": []},
-                            )
-                        )
-                        sel_s0 = OnlineSelectorConfig.from_dict(
-                            {
-                                **active_cross_cfg.to_dict(),
-                                "probe_step": ps_v,
-                                "reuse_start_cross": s0_v,
-                                "within_anchor_step": max(0, s0_v - 1),
-                                "handoff_age": h_cal,
-                            }
-                        )
-                        on_spec = {"kind": "online_cond", "selector_cfg": sel_s0.to_dict()}
-                        block_a_rows.extend(
-                            _eval_arm_all_cases(
-                                f"OnlineEarlyCond-s{s0_v}", on_spec, block="A",
-                                extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": []},
-                            )
-                        )
+            if "A" in blocks and not block_a_prepass_done:
+                a_batch = _build_block_a_batch()
+                a_res = _eval_arm_batch(a_batch, min_s0=min(meta.early_s0s))
+                for nm, *_ in a_batch:
+                    block_a_rows.extend(a_res[nm])
 
             anchors_b = select_block_b_anchors(block_a_rows, base_s0=meta.base_s0, valid_early_s0s=meta.early_s0s)
             block_meta["block_b_anchors"] = list(anchors_b)
 
             # ---------------- Block B ----------------
             if "B" in blocks:
+                b_batch: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]] = []
                 if model == "flux2":
                     for s0_v in (1, 2):
                         ps_v = _probe_step_for_s0(model, s0_v)
@@ -2444,9 +2668,8 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                                     "handoff_age": h_v,
                                 }
                             )
-                            _eval_arm_all_cases(
-                                f"BlockB-s{s0_v}-h{h_v}", {"kind": "online_cond", "selector_cfg": sel_b.to_dict()},
-                                block="B", extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_v, "refresh_steps": []},
+                            b_batch.append(
+                                (f"BlockB-s{s0_v}-h{h_v}", {"kind": "online_cond", "selector_cfg": sel_b.to_dict()}, "B", {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_v, "refresh_steps": []}, None)
                             )
                 elif model == "qwen_lightning8":
                     for s0_v in (3, 4):
@@ -2464,18 +2687,20 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                                         "refresh_steps": list(ref),
                                     }
                                 )
-                                _eval_arm_all_cases(
-                                    f"BlockB-s{s0_v}-{ref_lbl}-h{h_v}", {"kind": "online_cond", "selector_cfg": sel_b.to_dict()},
-                                    block="B", extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_v, "refresh_steps": list(ref)},
+                                b_batch.append(
+                                    (f"BlockB-s{s0_v}-{ref_lbl}-h{h_v}", {"kind": "online_cond", "selector_cfg": sel_b.to_dict()}, "B", {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_v, "refresh_steps": list(ref)}, None)
                                 )
                         # Static SparseEdit-style control (fixed early freeze + 1 mid-refresh)
                         r_mid_static = 16
                         if r_mid_static > s0_v and r_mid_static < meta.n_steps:
-                            _eval_arm_all_cases(
-                                f"B-Static-s{s0_v}-R{r_mid_static}-h{h_cal}",
-                                {"kind": "static_cond", "s0": s0_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
-                                block="B",
-                                extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
+                            b_batch.append(
+                                (
+                                    f"B-Static-s{s0_v}-R{r_mid_static}-h{h_cal}",
+                                    {"kind": "static_cond", "s0": s0_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
+                                    "B",
+                                    {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
+                                    None,
+                                )
                             )
                 else:
                     # Qwen / OmniGen2: 3 anchors x refresh in ((), (16,), (18,)) x clamped {h_cal-2, h_cal, h_cal+2} + 2 per-ref h_k tiers
@@ -2497,18 +2722,20 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                                         "refresh_steps": list(ref),
                                     }
                                 )
-                                _eval_arm_all_cases(
-                                    f"BlockB-s{s0_v}-{ref_lbl}-h{h_v}", {"kind": "online_cond", "selector_cfg": sel_b.to_dict()},
-                                    block="B", extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_v, "refresh_steps": list(ref)},
+                                b_batch.append(
+                                    (f"BlockB-s{s0_v}-{ref_lbl}-h{h_v}", {"kind": "online_cond", "selector_cfg": sel_b.to_dict()}, "B", {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_v, "refresh_steps": list(ref)}, None)
                                 )
                         # Static SparseEdit-style control (fixed early freeze + 1 mid-refresh)
                         r_mid_static = 16
                         if r_mid_static > s0_v and r_mid_static < meta.n_steps:
-                            _eval_arm_all_cases(
-                                f"B-Static-s{s0_v}-R{r_mid_static}-h{h_cal}",
-                                {"kind": "static_cond", "s0": s0_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
-                                block="B",
-                                extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
+                            b_batch.append(
+                                (
+                                    f"B-Static-s{s0_v}-R{r_mid_static}-h{h_cal}",
+                                    {"kind": "static_cond", "s0": s0_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
+                                    "B",
+                                    {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "refresh_steps": [r_mid_static]},
+                                    None,
+                                )
                             )
                         # Pre-registered 3-tier & 2-tier per-ref h_k tuples
                         tier3 = (max(0, h_cal - 2), h_cal, min(max_h_s0, h_cal + 2))
@@ -2524,11 +2751,18 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                                     "handoff_age_by_tier": list(tier_t),
                                 }
                             )
-                            _eval_arm_all_cases(
-                                f"BlockB-s{s0_v}-0R-hk_{t_lbl}", {"kind": "online_cond", "selector_cfg": sel_t.to_dict()},
-                                block="B",
-                                extra_cols={"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "handoff_age_by_tier": list(tier_t), "refresh_steps": []},
+                            b_batch.append(
+                                (
+                                    f"BlockB-s{s0_v}-0R-hk_{t_lbl}",
+                                    {"kind": "online_cond", "selector_cfg": sel_t.to_dict()},
+                                    "B",
+                                    {"s0": s0_v, "probe_step": ps_v, "handoff_age": h_cal, "handoff_age_by_tier": list(tier_t), "refresh_steps": []},
+                                    None,
+                                )
                             )
+                if b_batch:
+                    min_b_s0 = min(_spec_start_step(sp) for _nm, sp, _blk, _ex, _sens in b_batch)
+                    _eval_arm_batch(b_batch, min_s0=min_b_s0)
 
             # ---------------- Block C ----------------
             if "C" in blocks:
@@ -2545,6 +2779,7 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                 # C2: 2 pre-registered tiered_start_steps rules (early_s0, base_s0) with tier_low_ratio in (0.5, 0.7)
                 early_c2 = anchors_b[0] if anchors_b[0] < meta.base_s0 else meta.early_s0s[0]
                 ps_c2 = _probe_step_for_s0(model, early_c2)
+                c2_batch: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]] = []
                 for ratio in (0.5, 0.7):
                     sel_c2 = OnlineSelectorConfig.from_dict(
                         {
@@ -2557,19 +2792,23 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                             "tier_low_ratio": ratio,
                         }
                     )
-                    _eval_arm_all_cases(
-                        f"C2-Tiered-s{early_c2}_{meta.base_s0}-r{ratio}",
-                        {"kind": "online_cond", "selector_cfg": sel_c2.to_dict()},
-                        block="C",
-                        extra_cols={
-                            "s0": early_c2,
-                            "probe_step": ps_c2,
-                            "handoff_age": h_cal,
-                            "tiered_start_steps": [early_c2, meta.base_s0],
-                            "tier_low_ratio": ratio,
-                            "refresh_steps": [],
-                        },
+                    c2_batch.append(
+                        (
+                            f"C2-Tiered-s{early_c2}_{meta.base_s0}-r{ratio}",
+                            {"kind": "online_cond", "selector_cfg": sel_c2.to_dict()},
+                            "C",
+                            {
+                                "s0": early_c2,
+                                "probe_step": ps_c2,
+                                "handoff_age": h_cal,
+                                "tiered_start_steps": [early_c2, meta.base_s0],
+                                "tier_low_ratio": ratio,
+                                "refresh_steps": [],
+                            },
+                            None,
+                        )
                     )
+                _eval_arm_batch(c2_batch, min_s0=early_c2)
 
                 # C3: Fixed identical OnlineDecision comparing anchor_step_stride=1 vs 2 on selected early-start schedule
                 c3_s0 = anchors_b[0]
@@ -2596,68 +2835,69 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                 else:
                     for ast in shared_assets:
                         cid = str(ast["case"]["id"])
-                        _, st1, r1 = _execute_arm_on_shared_asset(
-                            bundle, ast, arm_name="C3-Stride1",
-                            arm_spec={"kind": "online_cond", "selector_cfg": c3_cfg1.to_dict()},
-                            lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_C3_stride1",
-                        )
-                        dec_dict = st1.get("online_decision") or {}
-                        fixed_dec = OnlineDecision(
-                            per_ref_scores={int(k): float(v) for k, v in (dec_dict.get("per_ref_scores") or {}).items()},
-                            sensitive_ref=int(dec_dict.get("sensitive_ref", 0)),
-                            heterogeneity_ratio=float(dec_dict.get("heterogeneity_ratio", 1.0)),
-                            reuse_refs=tuple(int(x) for x in dec_dict.get("reuse_refs", ())),
-                            fresh_refs=tuple(int(x) for x in dec_dict.get("fresh_refs", ())),
-                            fallback_mode=str(dec_dict.get("fallback_mode", "full_fresh")),  # type: ignore[arg-type]
-                            selected_anchor_idx=int(dec_dict.get("selected_anchor_idx", 0)),
-                            fallback_reason=str(dec_dict.get("fallback_reason") or "none"),
-                        )
-                        _, st2, r2 = _execute_arm_on_shared_asset(
-                            bundle, ast, arm_name="C3-Stride2",
-                            arm_spec={"kind": "online_cond", "selector_cfg": c3_cfg2.to_dict()},
-                            fixed_decision=fixed_dec, lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_C3_stride2",
-                        )
-                        for stride_val, st_x, row_x, cfg_x in ((1, st1, r1, c3_cfg1), (2, st2, r2, c3_cfg2)):
-                            aa_x = st_x.get("action_audit") or {}
-                            base_sc = (
-                                build_omnigen2_schedule("Native", ast["k_refs"], steps=meta.n_steps)
-                                if model == "omnigen2"
-                                else build_qwen_schedule("Native", ast["k_refs"], steps=meta.n_steps, branches=meta.branches)
+                        with _with_case_bank(bundle, ast, min_s0=c3_s0):
+                            _, st1, r1 = _execute_arm_on_shared_asset(
+                                bundle, ast, arm_name="C3-Stride1",
+                                arm_spec={"kind": "online_cond", "selector_cfg": c3_cfg1.to_dict()},
+                                lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_C3_stride1",
                             )
-                            mut_fn = mutate_omnigen2_schedule_from_decision if model == "omnigen2" else mutate_qwen_schedule_from_decision
-                            needed_set = set(mut_fn(base_sc, fixed_dec, cfg_x).cross_calls_needed())
-                            sub_bank = _subset_bank_for_calls_or_steps(model, ast["bank"], needed_set)
-                            ram_bytes = int(sub_bank.nbytes)
-                            origins = {
-                                "within": aa_x.get("actual_within_origins_read", []),
-                                "cross": aa_x.get("actual_cross_origins_read", []),
-                            }
-                            row_x.update(
-                                {
-                                    "block": "C",
-                                    "s0": c3_s0,
-                                    "probe_step": c3_ps,
-                                    "handoff_age": h_cal,
-                                    "anchor_step_stride": stride_val,
-                                    "capture_steps": sorted(needed_set),
-                                    "origins": origins,
-                                    "bank_ram_bytes": ram_bytes,
-                                    "h2d_bytes": int(st_x.get("h2d_bytes", 0)),
+                            dec_dict = st1.get("online_decision") or {}
+                            fixed_dec = OnlineDecision(
+                                per_ref_scores={int(k): float(v) for k, v in (dec_dict.get("per_ref_scores") or {}).items()},
+                                sensitive_ref=int(dec_dict.get("sensitive_ref", 0)),
+                                heterogeneity_ratio=float(dec_dict.get("heterogeneity_ratio", 1.0)),
+                                reuse_refs=tuple(int(x) for x in dec_dict.get("reuse_refs", ())),
+                                fresh_refs=tuple(int(x) for x in dec_dict.get("fresh_refs", ())),
+                                fallback_mode=str(dec_dict.get("fallback_mode", "full_fresh")),  # type: ignore[arg-type]
+                                selected_anchor_idx=int(dec_dict.get("selected_anchor_idx", 0)),
+                                fallback_reason=str(dec_dict.get("fallback_reason") or "none"),
+                            )
+                            _, st2, r2 = _execute_arm_on_shared_asset(
+                                bundle, ast, arm_name="C3-Stride2",
+                                arm_spec={"kind": "online_cond", "selector_cfg": c3_cfg2.to_dict()},
+                                fixed_decision=fixed_dec, lpips_m=lpips_m, clip_m=clip_m, eval_id=f"{cid}_C3_stride2",
+                            )
+                            for stride_val, st_x, row_x, cfg_x in ((1, st1, r1, c3_cfg1), (2, st2, r2, c3_cfg2)):
+                                aa_x = st_x.get("action_audit") or {}
+                                base_sc = (
+                                    build_omnigen2_schedule("Native", ast["k_refs"], steps=meta.n_steps)
+                                    if model == "omnigen2"
+                                    else build_qwen_schedule("Native", ast["k_refs"], steps=meta.n_steps, branches=meta.branches)
+                                )
+                                mut_fn = mutate_omnigen2_schedule_from_decision if model == "omnigen2" else mutate_qwen_schedule_from_decision
+                                needed_set = set(mut_fn(base_sc, fixed_dec, cfg_x).cross_calls_needed())
+                                sub_bank = _subset_bank_for_calls_or_steps(model, ast["bank"], needed_set)
+                                ram_bytes = int(sub_bank.nbytes)
+                                origins = {
+                                    "within": aa_x.get("actual_within_origins_read", []),
+                                    "cross": aa_x.get("actual_cross_origins_read", []),
                                 }
-                            )
-                            all_rows.append(row_x)
-                            c3_logs.append(
-                                {
-                                    "case_id": cid,
-                                    "stride": stride_val,
-                                    "capture_steps": sorted(needed_set),
-                                    "origins": origins,
-                                    "bank_ram_bytes": ram_bytes,
-                                    "h2d_bytes": int(st_x.get("h2d_bytes", 0)),
-                                    "lpips": row_x.get("lpips"),
-                                    "e2e_speedup": row_x.get("e2e_speedup"),
-                                }
-                            )
+                                row_x.update(
+                                    {
+                                        "block": "C",
+                                        "s0": c3_s0,
+                                        "probe_step": c3_ps,
+                                        "handoff_age": h_cal,
+                                        "anchor_step_stride": stride_val,
+                                        "capture_steps": sorted(needed_set),
+                                        "origins": origins,
+                                        "bank_ram_bytes": ram_bytes,
+                                        "h2d_bytes": int(st_x.get("h2d_bytes", 0)),
+                                    }
+                                )
+                                all_rows.append(row_x)
+                                c3_logs.append(
+                                    {
+                                        "case_id": cid,
+                                        "stride": stride_val,
+                                        "capture_steps": sorted(needed_set),
+                                        "origins": origins,
+                                        "bank_ram_bytes": ram_bytes,
+                                        "h2d_bytes": int(st_x.get("h2d_bytes", 0)),
+                                        "lpips": row_x.get("lpips"),
+                                        "e2e_speedup": row_x.get("e2e_speedup"),
+                                    }
+                                )
                 block_meta["C3"] = c3_logs
 
             # ---------------- Block D ----------------
@@ -2672,14 +2912,72 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                     }
                 )
                 base50_spec = {"kind": "online_cond", "selector_cfg": base50_cfg.to_dict()}
-                base50_rows = _eval_arm_all_cases(
-                    "Aging-Base50", base50_spec, block="D",
-                    extra_cols={"s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal, "refresh_steps": []},
-                )
+
+                # Pre-batch Aging-Base50 + D2 (non-FLUX.2) + D3 (Qwen/OmniGen2) so each case bank is captured once
+                d_pre_batch: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]] = [
+                    ("Aging-Base50", base50_spec, "D", {"s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal, "refresh_steps": []}, None)
+                ]
+                d2_meta_items: list[tuple[str, dict[str, Any]]] = []
+                d3_meta_items: list[str] = []
+                only_case_ids_d: dict[str, set[str]] = {}
+                if model != "flux2":
+                    dc_base: DBCacheConfig = bundle["dc_combined"]
+                    cd_threshs = sorted(
+                        {
+                            round(dc_base.residual_diff_threshold * mult, 4)
+                            for mult in ((0.6, 1.0) if mode == "smoke" else (0.5, 0.75, 1.0, 1.3))
+                        }
+                    )
+                    for th in cd_threshs:
+                        dc_c = DBCacheConfig(
+                            fn_blocks=dc_base.fn_blocks,
+                            bn_blocks=dc_base.bn_blocks,
+                            max_warmup_steps=dc_base.max_warmup_steps,
+                            max_continuous_cached_steps=min(2, max(1, dc_base.max_continuous_cached_steps)),
+                            residual_diff_threshold=th,
+                        )
+                        arm_lbl = f"D2-CacheDiT-t{th}"
+                        spec_cd = {"kind": "online_cond", "selector_cfg": base50_cfg.to_dict(), "n2_kind": "cachedit", "cachedit_cfg": dc_c.to_dict()}
+                        d_pre_batch.append(
+                            (arm_lbl, spec_cd, "D", {"s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal, "noisy_mech": "N2-CacheDiT", "cachedit_thresh": th}, None)
+                        )
+                        d2_meta_items.append((arm_lbl, spec_cd))
+                    if meta.n_steps == 8:
+                        tc_base = max(0.15, float(bundle.get("tc_cons", 0.30)))
+                        tc_threshs = tuple(sorted({round(tc_base * m, 4) for m in ((0.8, 1.4) if mode == "smoke" else (0.6, 1.0, 1.4, 1.8))}))
+                    else:
+                        tc_threshs = (0.10, 0.20) if mode == "smoke" else (0.06, 0.10, 0.16, 0.24)
+                    for th in tc_threshs:
+                        arm_lbl = f"D2-TeaCache-t{th}"
+                        spec_tc = {"kind": "online_cond", "selector_cfg": base50_cfg.to_dict(), "n2_kind": "teacache", "teacache_thresh": th}
+                        d_pre_batch.append(
+                            (arm_lbl, spec_tc, "D", {"s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal, "noisy_mech": "N2-TeaCache", "teacache_thresh": th}, None)
+                        )
+                        d2_meta_items.append((arm_lbl, spec_tc))
+                if model in ("qwen", "omnigen2"):
+                    d3_assets = _select_stratified_cal_cases(cal_cases, mode=mode, n_formal=6)
+                    d3_ids = {str(c["id"]) for c in d3_assets}
+                    skip_modes_d3 = ("img_uncond_only", "both_uncond") if model == "omnigen2" else ("img_uncond_only",)
+                    for k_late in (4, 8):
+                        for sm in skip_modes_d3:
+                            arm_lbl = f"Probe-LateCFG-k{k_late}" if model == "qwen" else f"Probe-LateCFG-k{k_late}-{sm}"
+                            spec_d3 = {
+                                "kind": "online_cond",
+                                "selector_cfg": base50_cfg.to_dict(),
+                                "late_cfg": {"enabled": True, "last_k_steps": k_late, "omnigen2_skip_mode": sm},
+                            }
+                            d_pre_batch.append(
+                                (arm_lbl, spec_d3, "D", {"s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal, "noisy_mech": "N3-LateCFG", "late_cfg_k": k_late, "is_probe_only": True}, None)
+                            )
+                            only_case_ids_d[arm_lbl] = d3_ids
+                            d3_meta_items.append(arm_lbl)
+
+                d_pre_res = _eval_arm_batch(d_pre_batch, min_s0=meta.base_s0, only_case_ids_by_arm=(only_case_ids_d or None))
+                base50_rows = d_pre_res["Aging-Base50"]
                 base50_mean_tot = float(statistics.mean(float(r["total_request_s"]) for r in base50_rows))
                 base50_mean_lp = float(statistics.mean(float(r["lpips"]) for r in base50_rows if r.get("lpips") is not None))
 
-                # D1: Per-model stratified Cal12 sensitivity profiling (alpha=0.0 and alpha=0.5 separately) -> N1 sweep
+                # D1: Per-model stratified Cal12 sensitivity profiling (case-outer so each prof bank is captured once)
                 prof_selected_cases = _select_stratified_cal_cases(
                     [ast["case"] for ast in shared_assets], mode=mode, n_formal=4
                 )
@@ -2690,43 +2988,51 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                 sens_by_alpha: dict[float, dict[tuple[int, int, int], float]] = {0.0: {}, 0.5: {}}
                 flux2_supports_ffn = "noisy_ffn_ctrl" in inspect.signature(run_flux2_request).parameters
                 if model != "flux2" or flux2_supports_ffn:
-                    for prof_al in (0.0, 0.5):
-                        prof_cfg = WholeSiteNoisyFFNConfig(
-                            enabled=True,
-                            layer_groups=default_layer_groups(n_layers, 3),
-                            obs_steps=(),
-                            skip_sites=frozenset(),
-                            alpha=prof_al,
-                            mode=("single_ffn_only" if model == "flux2" else "noisy_only"),  # type: ignore[arg-type]
-                            start_step=n1_prof_start,
+                    prof_ctrls = {
+                        prof_al: WholeSiteNoisyFFNController(
+                            WholeSiteNoisyFFNConfig(
+                                enabled=True,
+                                layer_groups=default_layer_groups(n_layers, 3),
+                                obs_steps=(),
+                                skip_sites=frozenset(),
+                                alpha=prof_al,
+                                mode=("single_ffn_only" if model == "flux2" else "noisy_only"),  # type: ignore[arg-type]
+                                start_step=n1_prof_start,
+                            ),
+                            profiling=True,
                         )
-                        prof_ctrl = WholeSiteNoisyFFNController(prof_cfg, profiling=True)
-                        for ast in prof_assets:
-                            if model == "flux2":
-                                run_flux2_request(
-                                    bundle["rt"], images=ast["imgs"], image_hashes=ast["hashes"],
-                                    prompt=ast["prompt"], height=ast["ch"], width=ast["cw"],
-                                    num_inference_steps=meta.n_steps, seed=ast["seed"],
-                                    use_c1_cache=True, c1_cache=ast["fe"],
-                                    supply_mode="async_h2d_int8", cross_bank=ast["bank"], packed_int8=True,
-                                    online_observer=make_gpu_observer(base50_cfg, [ast["sketches"][meta.default_probe_step]], ast["k_refs"], bundle["dev"]),
-                                    noisy_ffn_ctrl=prof_ctrl,
-                                )
-                            else:
-                                sched_p = (
-                                    build_omnigen2_schedule("Native", ast["k_refs"], steps=meta.n_steps)
-                                    if model == "omnigen2"
-                                    else build_qwen_schedule("Native", ast["k_refs"], steps=meta.n_steps, branches=meta.branches)
-                                )
-                                bundle["rt"].generate(
-                                    ast["imgs"], ast["prompt"], image_hashes=ast["hashes"], schedule=sched_p,
-                                    supply_mode="async_h2d_int8", cross_bank=ast["bank"], packed_int8=True,
-                                    frontend_cache=ast["fe"], use_c1_cache=True, use_c2_vit_cache=True,
-                                    online_observer=make_gpu_observer(base50_cfg, [ast["sketches"][meta.default_probe_step]], ast["k_refs"], bundle["dev"]),
-                                    seed=ast["seed"], noisy_ffn_ctrl=prof_ctrl,
-                                )
-                            clean_cuda(bundle["dev"])
-                        sens_by_alpha[prof_al] = prof_ctrl.get_profile_sensitivity()
+                        for prof_al in (0.0, 0.5)
+                    }
+                    for ast in prof_assets:
+                        with _with_case_bank(bundle, ast, min_s0=meta.base_s0):
+                            for prof_al in (0.0, 0.5):
+                                prof_ctrl = prof_ctrls[prof_al]
+                                if model == "flux2":
+                                    run_flux2_request(
+                                        bundle["rt"], images=ast["imgs"], image_hashes=ast["hashes"],
+                                        prompt=ast["prompt"], height=ast["ch"], width=ast["cw"],
+                                        num_inference_steps=meta.n_steps, seed=ast["seed"],
+                                        use_c1_cache=True, c1_cache=ast["fe"],
+                                        supply_mode="async_h2d_int8", cross_bank=ast["bank"], packed_int8=True,
+                                        online_observer=make_gpu_observer(base50_cfg, [ast["sketches"][meta.default_probe_step]], ast["k_refs"], bundle["dev"]),
+                                        noisy_ffn_ctrl=prof_ctrl,
+                                    )
+                                else:
+                                    sched_p = (
+                                        build_omnigen2_schedule("Native", ast["k_refs"], steps=meta.n_steps)
+                                        if model == "omnigen2"
+                                        else build_qwen_schedule("Native", ast["k_refs"], steps=meta.n_steps, branches=meta.branches)
+                                    )
+                                    bundle["rt"].generate(
+                                        ast["imgs"], ast["prompt"], image_hashes=ast["hashes"], schedule=sched_p,
+                                        supply_mode="async_h2d_int8", cross_bank=ast["bank"], packed_int8=True,
+                                        frontend_cache=ast["fe"], use_c1_cache=True, use_c2_vit_cache=True,
+                                        online_observer=make_gpu_observer(base50_cfg, [ast["sketches"][meta.default_probe_step]], ast["k_refs"], bundle["dev"]),
+                                        seed=ast["seed"], noisy_ffn_ctrl=prof_ctrl,
+                                    )
+                                clean_cuda(bundle["dev"])
+                    for prof_al in (0.0, 0.5):
+                        sens_by_alpha[prof_al] = prof_ctrls[prof_al].get_profile_sensitivity()
 
                 sens_json = out_dir / f"site_sensitivity_{model}.json"
                 sens_json.write_text(
@@ -2757,6 +3063,8 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                     else:
                         grid_d1 = [(2, frac, al, "single_ffn_only") for frac in (0.15, 0.25) for al in (0.0, 0.5)]
 
+                    d1_batch: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]] = []
+                    d1_meta_list: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
                     for iv, frac, al, md in grid_d1:
                         sens_cur = sens_by_alpha.get(float(al), {})
                         if not sens_cur:
@@ -2776,13 +3084,22 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         frozen_n1_dict = nctrl_tmp.cfg.to_dict()
                         arm_lbl = f"D1-N1-I{iv}-f{frac}-a{al}-{md}"
                         arm_spec = {"kind": "online_cond", "selector_cfg": base50_cfg.to_dict(), "noisy_ffn": frozen_n1_dict}
-                        d1_rows = _eval_arm_all_cases(
-                            arm_lbl, arm_spec, block="D",
-                            extra_cols={
-                                "s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal,
-                                "noisy_mech": "N1", "alpha": al, "skip_fraction": frac, "obs_interval": iv, "noisy_mode": md,
-                            },
+                        d1_batch.append(
+                            (
+                                arm_lbl,
+                                arm_spec,
+                                "D",
+                                {
+                                    "s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal,
+                                    "noisy_mech": "N1", "alpha": al, "skip_fraction": frac, "obs_interval": iv, "noisy_mode": md,
+                                },
+                                None,
+                            )
                         )
+                        d1_meta_list.append((arm_lbl, arm_spec, frozen_n1_dict))
+                    d1_res = _eval_arm_batch(d1_batch, min_s0=meta.base_s0)
+                    for arm_lbl, arm_spec, frozen_n1_dict in d1_meta_list:
+                        d1_rows = d1_res[arm_lbl]
                         mean_tot = float(statistics.mean(float(r["total_request_s"]) for r in d1_rows))
                         mean_lp = float(statistics.mean(float(r["lpips"]) for r in d1_rows if r.get("lpips") is not None))
                         spd_vs_b50 = base50_mean_tot / max(1e-6, mean_tot)
@@ -2810,7 +3127,7 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                 )
                 block_meta["D1"] = {"candidates": d1_candidates, "winning_d1": winning_d1}
 
-                # D2: Orthogonal Block/Step Skip (+CacheDiT & +TeaCache on multi-step; noisy_skip_blocks on FLUX.2)
+                # D2: Orthogonal Block/Step Skip (non-FLUX.2 results collected from d_pre_res above; FLUX.2 runs directly)
                 d2_candidates: list[dict[str, Any]] = []
                 if model == "flux2":
                     full_reuse_sel_f = OnlineSelectorConfig.from_dict(
@@ -2881,64 +3198,12 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         }
                     )
                 else:
-                    dc_base: DBCacheConfig = bundle["dc_combined"]
-                    cd_threshs = sorted(
-                        {
-                            round(dc_base.residual_diff_threshold * mult, 4)
-                            for mult in ((0.6, 1.0) if mode == "smoke" else (0.5, 0.75, 1.0, 1.3))
-                        }
-                    )
-                    for th in cd_threshs:
-                        dc_c = DBCacheConfig(
-                            fn_blocks=dc_base.fn_blocks,
-                            bn_blocks=dc_base.bn_blocks,
-                            max_warmup_steps=dc_base.max_warmup_steps,
-                            max_continuous_cached_steps=min(2, max(1, dc_base.max_continuous_cached_steps)),
-                            residual_diff_threshold=th,
-                        )
-                        arm_lbl = f"D2-CacheDiT-t{th}"
-                        spec_cd = {"kind": "online_cond", "selector_cfg": base50_cfg.to_dict(), "n2_kind": "cachedit", "cachedit_cfg": dc_c.to_dict()}
-                        d2_rows = _eval_arm_all_cases(
-                            arm_lbl, spec_cd, block="D",
-                            extra_cols={
-                                "s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal,
-                                "noisy_mech": "N2-CacheDiT", "cachedit_thresh": th,
-                            },
-                        )
+                    for arm_lbl, spec_d2 in d2_meta_items:
+                        d2_rows = d_pre_res[arm_lbl]
                         d2_candidates.append(
                             {
                                 "arm": arm_lbl,
-                                "arm_spec": spec_cd,
-                                "mean_lpips": round(float(statistics.mean(float(r["lpips"]) for r in d2_rows if r.get("lpips") is not None)), 4),
-                                "mean_e2e_speedup": round(float(statistics.mean(float(r["e2e_speedup"]) for r in d2_rows)), 4),
-                            }
-                        )
-                    if meta.n_steps == 8:
-                        tc_base = max(0.15, float(bundle.get("tc_cons", 0.30)))
-                        tc_threshs = tuple(
-                            sorted(
-                                {
-                                    round(tc_base * m, 4)
-                                    for m in ((0.8, 1.4) if mode == "smoke" else (0.6, 1.0, 1.4, 1.8))
-                                }
-                            )
-                        )
-                    else:
-                        tc_threshs = (0.10, 0.20) if mode == "smoke" else (0.06, 0.10, 0.16, 0.24)
-                    for th in tc_threshs:
-                        arm_lbl = f"D2-TeaCache-t{th}"
-                        spec_tc = {"kind": "online_cond", "selector_cfg": base50_cfg.to_dict(), "n2_kind": "teacache", "teacache_thresh": th}
-                        d2_rows = _eval_arm_all_cases(
-                            arm_lbl, spec_tc, block="D",
-                            extra_cols={
-                                "s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal,
-                                "noisy_mech": "N2-TeaCache", "teacache_thresh": th,
-                            },
-                        )
-                        d2_candidates.append(
-                            {
-                                "arm": arm_lbl,
-                                "arm_spec": spec_tc,
+                                "arm_spec": spec_d2,
                                 "mean_lpips": round(float(statistics.mean(float(r["lpips"]) for r in d2_rows if r.get("lpips") is not None)), 4),
                                 "mean_e2e_speedup": round(float(statistics.mean(float(r["e2e_speedup"]) for r in d2_rows)), 4),
                             }
@@ -2954,36 +3219,19 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                 )
                 block_meta["D2"] = {"candidates": d2_candidates, "winning_d2": winning_d2}
 
-                # D3: Optional Pilot (Probe-LateCFG-k{k}) on Qwen & OmniGen2 ONLY, 4-6 stratified Cal12 cases, probe-only
+                # D3 summary (already executed in d_pre_res above)
                 if model in ("qwen", "omnigen2"):
-                    d3_assets = _select_stratified_cal_cases(cal_cases, mode=mode, n_formal=6)
-                    d3_ids = {str(c["id"]) for c in d3_assets}
-                    d3_shared = [ast for ast in shared_assets if str(ast["case"]["id"]) in d3_ids]
                     d3_summary: list[dict[str, Any]] = []
-                    skip_modes_d3 = ("img_uncond_only", "both_uncond") if model == "omnigen2" else ("img_uncond_only",)
-                    for k_late in (4, 8):
-                        for sm in skip_modes_d3:
-                            arm_lbl = f"Probe-LateCFG-k{k_late}" if model == "qwen" else f"Probe-LateCFG-k{k_late}-{sm}"
-                            spec_d3 = {
-                                "kind": "online_cond",
-                                "selector_cfg": base50_cfg.to_dict(),
-                                "late_cfg": {"enabled": True, "last_k_steps": k_late, "omnigen2_skip_mode": sm},
+                    for arm_lbl in d3_meta_items:
+                        d3_rows = d_pre_res[arm_lbl]
+                        d3_summary.append(
+                            {
+                                "arm": arm_lbl,
+                                "n": len(d3_rows),
+                                "mean_lpips": round(float(statistics.mean(float(r["lpips"]) for r in d3_rows if r.get("lpips") is not None)), 4),
+                                "mean_e2e_speedup": round(float(statistics.mean(float(r["e2e_speedup"]) for r in d3_rows)), 4),
                             }
-                            d3_rows = _eval_arm_all_cases(
-                                arm_lbl, spec_d3, block="D", target_assets=d3_shared,
-                                extra_cols={
-                                    "s0": meta.base_s0, "probe_step": meta.default_probe_step, "handoff_age": h_cal,
-                                    "noisy_mech": "N3-LateCFG", "late_cfg_k": k_late, "is_probe_only": True,
-                                },
-                            )
-                            d3_summary.append(
-                                {
-                                    "arm": arm_lbl,
-                                    "n": len(d3_rows),
-                                    "mean_lpips": round(float(statistics.mean(float(r["lpips"]) for r in d3_rows if r.get("lpips") is not None)), 4),
-                                    "mean_e2e_speedup": round(float(statistics.mean(float(r["e2e_speedup"]) for r in d3_rows)), 4),
-                                }
-                            )
+                        )
                     block_meta["D3"] = d3_summary
 
                 # D4: Joint Interaction (Cond-Safe & Cond-Fast from Blocks A-C x winning D2 x gated D1)
@@ -3003,11 +3251,14 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                 if not cond_picks and cond_summaries:
                     cond_picks.append(("CondBest", min(cond_summaries, key=lambda s: float(s["mean_lpips"]))))
 
-                d4_logs: list[dict[str, Any]] = []
+                # Prepare promoted online_cond specs and batch-evaluate them first
+                c_sel_by_tag: dict[str, dict[str, Any]] = {}
+                c_lp_by_tag: dict[str, float] = {}
+                promo_batch: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]] = []
+                promo_tag_by_lbl: dict[str, str] = {}
                 for c_tag, c_sum in cond_picks:
                     c_spec = dict(c_sum["arm_spec"])
-                    c_lp = float(c_sum["mean_lpips"])
-                    # Ensure online_cond so N2 composition hooks work cleanly, and align c_lp to exact promoted online_cond
+                    c_lp_by_tag[c_tag] = float(c_sum["mean_lpips"])
                     if c_spec["kind"] == "static_cond":
                         c_s0 = int(c_spec["s0"])
                         c_sel = OnlineSelectorConfig.from_dict(
@@ -3022,29 +3273,30 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                                 "always_keep_top1_fresh_if_hetero": None,
                             }
                         ).to_dict()
-                        promoted_rows = _eval_arm_all_cases(
-                            f"D4-{c_tag}-PromotedCond",
-                            {"kind": "online_cond", "selector_cfg": c_sel},
-                            block="D",
-                            extra_cols={"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Cond-Promoted"},
-                        )
-                        c_lp = float(statistics.mean(float(r["lpips"]) for r in promoted_rows if r.get("lpips") is not None))
+                        p_lbl = f"D4-{c_tag}-PromotedCond"
+                        promo_batch.append((p_lbl, {"kind": "online_cond", "selector_cfg": c_sel}, "D", {"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Cond-Promoted"}, None))
+                        promo_tag_by_lbl[p_lbl] = c_tag
+                        c_sel_by_tag[c_tag] = c_sel
                     else:
-                        c_sel = dict(c_spec["selector_cfg"])
+                        c_sel_by_tag[c_tag] = dict(c_spec["selector_cfg"])
 
+                if promo_batch:
+                    min_p_s0 = min(_spec_start_step(sp) for _nm, sp, _blk, _ex, _sens in promo_batch)
+                    promo_res = _eval_arm_batch(promo_batch, min_s0=min_p_s0)
+                    for p_lbl, p_tag in promo_tag_by_lbl.items():
+                        p_rows = promo_res[p_lbl]
+                        c_lp_by_tag[p_tag] = float(statistics.mean(float(r["lpips"]) for r in p_rows if r.get("lpips") is not None))
+
+                d4_batch: list[tuple[str, dict[str, Any], str, dict[str, Any], dict[tuple[int, int, int], float] | None]] = []
+                d4_pending: list[tuple[str, str, str, bool]] = []  # (kind, c_tag, arm_lbl, reprofiled_n1)
+                for c_tag, _c_sum in cond_picks:
+                    c_sel = c_sel_by_tag[c_tag]
                     # Joint: Cond + D2 (never inherit hard per-case assert_noisy_skip_executed into multi-case online eval)
                     d2_spec = dict(winning_d2["arm_spec"])
                     joint_d2_spec = {**d2_spec, "selector_cfg": c_sel, "assert_noisy_skip_executed": False}
                     j_lbl = f"D4-{c_tag}+D2"
-                    j_rows = _eval_arm_all_cases(
-                        j_lbl, joint_d2_spec, block="D",
-                        extra_cols={"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Joint-D2"},
-                    )
-                    j_lp = float(statistics.mean(float(r["lpips"]) for r in j_rows if r.get("lpips") is not None))
-                    inter = compute_non_additive_lpips_interaction(j_lp, c_lp, float(winning_d2["mean_lpips"]), base50_mean_lp)
-                    for r in j_rows:
-                        r["lpips_interaction"] = round(inter, 5)
-                    d4_logs.append({"arm": j_lbl, "lpips_joint": round(j_lp, 4), "lpips_cond": c_lp, "lpips_noisy": winning_d2["mean_lpips"], "lpips_base50": round(base50_mean_lp, 4), "lpips_interaction": round(inter, 5)})
+                    d4_batch.append((j_lbl, joint_d2_spec, "D", {"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Joint-D2"}, None))
+                    d4_pending.append(("D2", c_tag, j_lbl, False))
 
                     if winning_d1 is not None:
                         d1_n1_dict = dict(winning_d1["noisy_ffn"])
@@ -3067,30 +3319,31 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                             for ast_rp in prof_assets:
                                 ps_rp = int(c_sel_obj.probe_step)
                                 sk_rp = ast_rp["sketches"].get(ps_rp) or ast_rp["sketches"][meta.default_probe_step]
-                                if model == "flux2":
-                                    run_flux2_request(
-                                        bundle["rt"], images=ast_rp["imgs"], image_hashes=ast_rp["hashes"],
-                                        prompt=ast_rp["prompt"], height=ast_rp["ch"], width=ast_rp["cw"],
-                                        num_inference_steps=meta.n_steps, seed=ast_rp["seed"],
-                                        use_c1_cache=True, c1_cache=ast_rp["fe"],
-                                        supply_mode="async_h2d_int8", cross_bank=ast_rp["bank"], packed_int8=True,
-                                        online_observer=make_gpu_observer(c_sel_obj, [sk_rp], ast_rp["k_refs"], bundle["dev"]),
-                                        noisy_ffn_ctrl=rp_ctrl,
-                                    )
-                                else:
-                                    sc_rp = (
-                                        build_omnigen2_schedule("Native", ast_rp["k_refs"], steps=meta.n_steps)
-                                        if model == "omnigen2"
-                                        else build_qwen_schedule("Native", ast_rp["k_refs"], steps=meta.n_steps, branches=meta.branches)
-                                    )
-                                    bundle["rt"].generate(
-                                        ast_rp["imgs"], ast_rp["prompt"], image_hashes=ast_rp["hashes"], schedule=sc_rp,
-                                        supply_mode="async_h2d_int8", cross_bank=ast_rp["bank"], packed_int8=True,
-                                        frontend_cache=ast_rp["fe"], use_c1_cache=True, use_c2_vit_cache=True,
-                                        online_observer=make_gpu_observer(c_sel_obj, [sk_rp], ast_rp["k_refs"], bundle["dev"]),
-                                        seed=ast_rp["seed"], noisy_ffn_ctrl=rp_ctrl,
-                                    )
-                                clean_cuda(bundle["dev"])
+                                with _with_case_bank(bundle, ast_rp, min_s0=int(c_sel["reuse_start_cross"])):
+                                    if model == "flux2":
+                                        run_flux2_request(
+                                            bundle["rt"], images=ast_rp["imgs"], image_hashes=ast_rp["hashes"],
+                                            prompt=ast_rp["prompt"], height=ast_rp["ch"], width=ast_rp["cw"],
+                                            num_inference_steps=meta.n_steps, seed=ast_rp["seed"],
+                                            use_c1_cache=True, c1_cache=ast_rp["fe"],
+                                            supply_mode="async_h2d_int8", cross_bank=ast_rp["bank"], packed_int8=True,
+                                            online_observer=make_gpu_observer(c_sel_obj, [sk_rp], ast_rp["k_refs"], bundle["dev"]),
+                                            noisy_ffn_ctrl=rp_ctrl,
+                                        )
+                                    else:
+                                        sc_rp = (
+                                            build_omnigen2_schedule("Native", ast_rp["k_refs"], steps=meta.n_steps)
+                                            if model == "omnigen2"
+                                            else build_qwen_schedule("Native", ast_rp["k_refs"], steps=meta.n_steps, branches=meta.branches)
+                                        )
+                                        bundle["rt"].generate(
+                                            ast_rp["imgs"], ast_rp["prompt"], image_hashes=ast_rp["hashes"], schedule=sc_rp,
+                                            supply_mode="async_h2d_int8", cross_bank=ast_rp["bank"], packed_int8=True,
+                                            frontend_cache=ast_rp["fe"], use_c1_cache=True, use_c2_vit_cache=True,
+                                            online_observer=make_gpu_observer(c_sel_obj, [sk_rp], ast_rp["k_refs"], bundle["dev"]),
+                                            seed=ast_rp["seed"], noisy_ffn_ctrl=rp_ctrl,
+                                        )
+                                    clean_cuda(bundle["dev"])
                             rp_sens = rp_ctrl.get_profile_sensitivity()
                             if rp_sens:
                                 orig_sites_n = max(1, len(d1_n1_dict.get("skip_sites") or ()))
@@ -3122,25 +3375,33 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         # Cond + D1
                         j_d1_spec = {"kind": "online_cond", "selector_cfg": c_sel, "noisy_ffn": d1_n1_dict}
                         j1_lbl = f"D4-{c_tag}+D1"
-                        j1_rows = _eval_arm_all_cases(
-                            j1_lbl, j_d1_spec, block="D",
-                            extra_cols={"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Joint-D1", "n1_reprofiled_on_expanded_cond": reprofiled_n1},
-                        )
-                        j1_lp = float(statistics.mean(float(r["lpips"]) for r in j1_rows if r.get("lpips") is not None))
-                        inter1 = compute_non_additive_lpips_interaction(j1_lp, c_lp, float(winning_d1["mean_lpips"]), base50_mean_lp)
-                        for r in j1_rows:
-                            r["lpips_interaction"] = round(inter1, 5)
-                        d4_logs.append({"arm": j1_lbl, "lpips_joint": round(j1_lp, 4), "lpips_cond": c_lp, "lpips_noisy": winning_d1["mean_lpips"], "lpips_base50": round(base50_mean_lp, 4), "lpips_interaction": round(inter1, 5), "n1_reprofiled_on_expanded_cond": reprofiled_n1})
+                        d4_batch.append((j1_lbl, j_d1_spec, "D", {"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Joint-D1", "n1_reprofiled_on_expanded_cond": reprofiled_n1}, None))
+                        d4_pending.append(("D1", c_tag, j1_lbl, reprofiled_n1))
 
                         # Cond + D1 + D2
                         j12_spec = {**joint_d2_spec, "noisy_ffn": d1_n1_dict}
                         j12_lbl = f"D4-{c_tag}+D1+D2"
-                        j12_rows = _eval_arm_all_cases(
-                            j12_lbl, j12_spec, block="D",
-                            extra_cols={"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Joint-D1+D2", "n1_reprofiled_on_expanded_cond": reprofiled_n1},
-                        )
-                        j12_lp = float(statistics.mean(float(r["lpips"]) for r in j12_rows if r.get("lpips") is not None))
-                        d4_logs.append({"arm": j12_lbl, "lpips_joint": round(j12_lp, 4), "lpips_cond": c_lp, "n1_reprofiled_on_expanded_cond": reprofiled_n1})
+                        d4_batch.append((j12_lbl, j12_spec, "D", {"s0": c_sel["reuse_start_cross"], "handoff_age": c_sel["handoff_age"], "noisy_mech": "Joint-D1+D2", "n1_reprofiled_on_expanded_cond": reprofiled_n1}, None))
+                        d4_pending.append(("D1+D2", c_tag, j12_lbl, reprofiled_n1))
+
+                d4_res = _eval_arm_batch(d4_batch, min_s0=min(_spec_start_step(sp) for _nm, sp, _blk, _ex, _sens in d4_batch)) if d4_batch else {}
+                d4_logs: list[dict[str, Any]] = []
+                for j_kind, c_tag, j_lbl, reprofiled_n1 in d4_pending:
+                    j_rows = d4_res[j_lbl]
+                    c_lp = c_lp_by_tag[c_tag]
+                    j_lp = float(statistics.mean(float(r["lpips"]) for r in j_rows if r.get("lpips") is not None))
+                    if j_kind == "D2":
+                        inter = compute_non_additive_lpips_interaction(j_lp, c_lp, float(winning_d2["mean_lpips"]), base50_mean_lp)
+                        for r in j_rows:
+                            r["lpips_interaction"] = round(inter, 5)
+                        d4_logs.append({"arm": j_lbl, "lpips_joint": round(j_lp, 4), "lpips_cond": c_lp, "lpips_noisy": winning_d2["mean_lpips"], "lpips_base50": round(base50_mean_lp, 4), "lpips_interaction": round(inter, 5)})
+                    elif j_kind == "D1" and winning_d1 is not None:
+                        inter1 = compute_non_additive_lpips_interaction(j_lp, c_lp, float(winning_d1["mean_lpips"]), base50_mean_lp)
+                        for r in j_rows:
+                            r["lpips_interaction"] = round(inter1, 5)
+                        d4_logs.append({"arm": j_lbl, "lpips_joint": round(j_lp, 4), "lpips_cond": c_lp, "lpips_noisy": winning_d1["mean_lpips"], "lpips_base50": round(base50_mean_lp, 4), "lpips_interaction": round(inter1, 5), "n1_reprofiled_on_expanded_cond": reprofiled_n1})
+                    else:
+                        d4_logs.append({"arm": j_lbl, "lpips_joint": round(j_lp, 4), "lpips_cond": c_lp, "n1_reprofiled_on_expanded_cond": reprofiled_n1})
                 block_meta["D4"] = d4_logs
         finally:
             for ast in shared_assets:

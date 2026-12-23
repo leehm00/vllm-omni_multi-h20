@@ -532,6 +532,10 @@ class PreRopeOmniGen2KVBank:
             cpu_packed = copy_int8_kv_to_host_async(
                 packed, copy_stream=copy_stream, pin_memory=self.pin_memory, packed_blob=self.packed_int8
             )
+            if self.pin_memory and torch.cuda.is_available():
+                chk = cpu_packed.packed_blob if cpu_packed.packed_blob is not None else cpu_packed.k_int8
+                if not chk.is_pinned():
+                    self.pin_memory = False
             self.d2h_seconds += time.perf_counter() - t1
             self.d2h_bytes += cpu_packed.compressed_bytes
             self.entries[key] = cpu_packed
@@ -543,6 +547,8 @@ class PreRopeOmniGen2KVBank:
                 copy_tensor_to_host_async(k_b, copy_stream=copy_stream, pin_memory=self.pin_memory),
                 copy_tensor_to_host_async(v_b, copy_stream=copy_stream, pin_memory=self.pin_memory),
             )
+            if self.pin_memory and torch.cuda.is_available() and not pair[0].is_pinned():
+                self.pin_memory = False
             self.d2h_seconds += time.perf_counter() - t1
             self.d2h_bytes += int(k_b.numel() * 2 + v_b.numel() * 2)
             self.entries[key] = pair

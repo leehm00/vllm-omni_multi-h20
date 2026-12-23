@@ -2444,3 +2444,96 @@ def test_h11_flux2_execute_arm_defaults_non_crashing_on_active_refs_blocked(monk
     )
     noisy_abl = next(spec for name, spec in abls if "NoisyOnly" in name)
     assert "assert_noisy_skip_executed" not in noisy_abl
+
+
+def test_pinned_alloc_oom_fallback_and_streaming_case_bank_lifecycle(monkeypatch: Any) -> None:
+    import h20_suite.fused_int8_rope as fir
+    import h20_suite.h11_expanded_scan as h11
+    import h20_suite.qwen_runtime as qr
+
+    # 1. _alloc_cpu_maybe_pinned falls back to unpinned CPU RAM on CUDA pinned-alloc OOM
+    real_empty = torch.empty
+    seen_pin_flags: list[bool] = []
+
+    def _fail_pinned_empty(*args: Any, **kwargs: Any):
+        pin = bool(kwargs.get("pin_memory", False))
+        seen_pin_flags.append(pin)
+        if pin:
+            raise RuntimeError("CUDA error: out of memory (cudaHostAlloc)")
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(fir.torch, "empty", _fail_pinned_empty)
+    ten, actual_pin = fir._alloc_cpu_maybe_pinned(16, dtype=torch.uint8, pin_memory=True)
+    assert actual_pin is False
+    assert tuple(ten.shape) == (16,)
+    assert seen_pin_flags == [True, False]
+
+    # 2. PreRopeQwenKVBank.put_from_device disables pin_memory after unpinned fallback
+    monkeypatch.setattr(qr.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        qr,
+        "encode_pre_rope_grouped_int8",
+        lambda *_a, **_kw: fir.PreRopeInt8KV(
+            k_int8=torch.zeros((1, 4, 1, 8), dtype=torch.int8),
+            k_scale=torch.ones((1, 4, 1, 1), dtype=torch.float16),
+            v_int8=torch.zeros((1, 4, 1, 8), dtype=torch.int8),
+            v_scale=torch.ones((1, 4, 1, 1), dtype=torch.float16),
+            shape=(1, 4, 1, 8),
+            layout="qwen",
+            group_size=8,
+            scale_dtype=torch.float16,
+        ),
+    )
+
+    class _FakeUnpinnedKV:
+        def __init__(self) -> None:
+            self.packed_blob = torch.zeros(32, dtype=torch.uint8)
+            self.k_int8 = torch.zeros(8, dtype=torch.int8)
+            self.compressed_bytes = 32
+
+    monkeypatch.setattr(qr, "copy_int8_kv_to_host_async", lambda *_a, **_kw: _FakeUnpinnedKV())
+    bank_q = qr.PreRopeQwenKVBank(payload_dtype="int8", pin_memory=True, packed_int8=True)
+    bank_q.put_from_device(0, 0, 0, torch.zeros((1, 4, 1, 8)), torch.zeros((1, 4, 1, 8)))
+    assert bank_q.pin_memory is False
+
+    # 3. _with_case_bank populates asset['bank'] on entry and clears it strictly even on exception
+    class _FakeBank:
+        def __init__(self) -> None:
+            self.entries: dict[Any, Any] = {(0, 0, 0): "payload"}
+
+        def clear(self) -> None:
+            self.entries.clear()
+
+    created_banks: list[_FakeBank] = []
+
+    class _FakeRT:
+        def generate(self, *_a: Any, **kwargs: Any):
+            assert kwargs.get("populate_frontend_cache") is False
+            bk = _FakeBank()
+            created_banks.append(bk)
+            return None, bk, {}
+
+    meta = h11._model_meta("qwen", 60)
+    bundle = {"model": "qwen", "meta": meta, "rt": _FakeRT(), "dev": torch.device("cpu")}
+    asset: dict[str, Any] = {
+        "case": {"id": "c0", "p1_prompt": "p1"},
+        "imgs": [Image.new("RGB", (8, 8))],
+        "hashes": ["h0"],
+        "k_refs": 1,
+        "fe": object(),
+        "bank": None,
+    }
+    monkeypatch.setattr(h11, "clean_cuda", lambda *_a, **_kw: None)
+
+    with h11._with_case_bank(bundle, asset, min_s0=15) as ast_in:
+        assert ast_in["bank"] is created_banks[0]
+        assert len(created_banks[0].entries) == 1
+    assert asset["bank"] is None
+    assert created_banks[0].entries == {}
+
+    with pytest.raises(ValueError, match="boom"):
+        with h11._with_case_bank(bundle, asset, min_s0=15):
+            assert asset["bank"] is created_banks[1]
+            raise ValueError("boom")
+    assert asset["bank"] is None
+    assert created_banks[1].entries == {}

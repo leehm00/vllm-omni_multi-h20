@@ -316,6 +316,23 @@ class PreRopeInt8KV:
         )
 
 
+def _alloc_cpu_maybe_pinned(
+    shape_or_len: int | tuple[int, ...],
+    *,
+    dtype: torch.dtype,
+    pin_memory: bool,
+) -> tuple[torch.Tensor, bool]:
+    """Allocate a CPU tensor, falling back to unpinned RAM on CUDA pinned-alloc OOM."""
+    if pin_memory:
+        try:
+            return torch.empty(shape_or_len, dtype=dtype, device="cpu", pin_memory=True), True
+        except (RuntimeError, torch.OutOfMemoryError) as exc:
+            msg = str(exc).lower()
+            if "out of memory" not in msg and "memory allocation" not in msg:
+                raise
+    return torch.empty(shape_or_len, dtype=dtype, device="cpu", pin_memory=False), False
+
+
 def copy_tensor_to_host_async(
     src: torch.Tensor,
     *,
@@ -329,8 +346,8 @@ def copy_tensor_to_host_async(
     if t_src.device.type != "cuda":
         return t_src.clone()
     use_pin = bool(pin_memory and torch.cuda.is_available())
-    dst = torch.empty(tuple(t_src.shape), dtype=t_src.dtype, device="cpu", pin_memory=use_pin)
-    if copy_stream is not None:
+    dst, actual_pin = _alloc_cpu_maybe_pinned(tuple(t_src.shape), dtype=t_src.dtype, pin_memory=use_pin)
+    if copy_stream is not None and actual_pin:
         cur = torch.cuda.current_stream(t_src.device)
         ev = torch.cuda.Event()
         ev.record(cur)
@@ -361,8 +378,10 @@ def copy_int8_kv_to_host_async(
         dev_packed = packed if packed.packed_blob is not None else packed.pack_contiguous(pin_memory=False)
         assert dev_packed.packed_blob is not None
         src_blob = dev_packed.packed_blob
-        dst_blob = torch.empty(int(src_blob.numel()), dtype=torch.uint8, device="cpu", pin_memory=use_pin)
-        if copy_stream is not None:
+        dst_blob, actual_pin = _alloc_cpu_maybe_pinned(
+            int(src_blob.numel()), dtype=torch.uint8, pin_memory=use_pin
+        )
+        if copy_stream is not None and actual_pin:
             cur = torch.cuda.current_stream(dev)
             ev = torch.cuda.Event()
             ev.record(cur)
@@ -385,12 +404,13 @@ def copy_int8_kv_to_host_async(
     v_i8 = packed.v_int8.detach().contiguous()
     v_sc = packed.v_scale.detach().contiguous()
 
-    k_i8_cpu = torch.empty(tuple(k_i8.shape), dtype=k_i8.dtype, device="cpu", pin_memory=use_pin)
-    k_sc_cpu = torch.empty(tuple(k_sc.shape), dtype=k_sc.dtype, device="cpu", pin_memory=use_pin)
-    v_i8_cpu = torch.empty(tuple(v_i8.shape), dtype=v_i8.dtype, device="cpu", pin_memory=use_pin)
-    v_sc_cpu = torch.empty(tuple(v_sc.shape), dtype=v_sc.dtype, device="cpu", pin_memory=use_pin)
+    k_i8_cpu, p1 = _alloc_cpu_maybe_pinned(tuple(k_i8.shape), dtype=k_i8.dtype, pin_memory=use_pin)
+    k_sc_cpu, p2 = _alloc_cpu_maybe_pinned(tuple(k_sc.shape), dtype=k_sc.dtype, pin_memory=(use_pin and p1))
+    v_i8_cpu, p3 = _alloc_cpu_maybe_pinned(tuple(v_i8.shape), dtype=v_i8.dtype, pin_memory=(use_pin and p1 and p2))
+    v_sc_cpu, p4 = _alloc_cpu_maybe_pinned(tuple(v_sc.shape), dtype=v_sc.dtype, pin_memory=(use_pin and p1 and p2 and p3))
+    actual_pin = bool(p1 and p2 and p3 and p4)
 
-    if copy_stream is not None:
+    if copy_stream is not None and actual_pin:
         cur = torch.cuda.current_stream(dev)
         ev = torch.cuda.Event()
         ev.record(cur)
