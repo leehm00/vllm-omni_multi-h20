@@ -1615,7 +1615,11 @@ class PerRefOmniGen2SCARuntime:
                     lambda l_idx, hx: _omnigen2_joint_block_sca(tr.layers[l_idx], l_idx, hx, temb, ctx, apply_rotary_fn),
                     branch_key=f"b{br_idx}",
                     ntail=img_len,
-                    active_sig=(tuple(sorted(fresh_refiner_ids)), tuple(sorted(retired))),
+                    active_sig=(
+                        tuple(sorted(fresh_refiner_ids)),
+                        tuple(sorted(retired)),
+                        tuple((rk, kind) for rk, kind, _ in ctx.schedule.cached_refs_for_call(call, 0)),
+                    ),
                     force_compute=force_db,
                     prefetch_layer_fn=_prefetch_layer,
                     on_skip_fn=_drain_ring,
@@ -2837,11 +2841,20 @@ def run_omnigen2_online_plus_cachedit(
         if int(num_inference_steps) == OMNIGEN2_NUM_STEPS
         else max(1, (3 * int(num_inference_steps)) // 4)
     )
-    force_steps = frozenset({int(cross_cfg.probe_step), int(cross_cfg.reuse_start_cross), late25_s})
+    h_age = max(0, int(getattr(cross_cfg, "handoff_age", 0) or 0))
+    force_steps = {int(cross_cfg.probe_step), int(cross_cfg.reuse_start_cross), late25_s}
+    if h_age > 0:
+        for st_s in (int(cross_cfg.reuse_start_cross), late25_s):
+            anc_s = max(0, st_s - 1)
+            if anc_s > int(cross_cfg.probe_step):
+                force_steps.add(anc_s)
+                handoff_s = anc_s + h_age + 1
+                if handoff_s < int(num_inference_steps):
+                    force_steps.add(handoff_s)
     db_ctrl = {
         "cfg": eff_cfg,
         "stats": dc_stats,
-        "force_steps": force_steps,
+        "force_steps": frozenset(force_steps),
         "num_steps": int(num_inference_steps),
     }
     rt._dbcache_ctrl = db_ctrl  # type: ignore[attr-defined]

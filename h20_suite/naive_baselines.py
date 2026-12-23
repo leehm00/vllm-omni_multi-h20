@@ -2384,10 +2384,29 @@ def run_qwen_online_plus_cachedit(
     obs = make_gpu_observer(cross_cfg, sketch_banks, len(images), dev)
     cfg_enabled = eff_branches > 1
 
+    h_age = max(0, int(getattr(cross_cfg, "handoff_age", 0) or 0))
+    force_steps = {int(cross_cfg.probe_step)}
+    if h_age > 0:
+        late25_s = 22 if int(num_steps) == TOTAL_STEPS else max(int(cross_cfg.probe_step) + 1, (3 * int(num_steps)) // 4)
+        for st_s in (int(cross_cfg.reuse_start_cross), late25_s):
+            anc_s = max(0, st_s - 1)
+            if anc_s > int(cross_cfg.probe_step):
+                force_steps.add(anc_s)
+                force_steps.add(st_s)
+                handoff_s = anc_s + h_age + 1
+                if handoff_s < int(num_steps):
+                    force_steps.add(handoff_s)
+
     def _active_sig() -> Any:
         ctx = getattr(rt, "_active_ctx", None)
         if ctx is None:
             return None
+        if h_age > 0:
+            return (
+                ctx.schedule.fresh_refs_for_call(ctx.call),
+                ctx.schedule.retired_refs_for_call(ctx.call),
+                tuple((rk, kind) for rk, kind, _ in ctx.schedule.cached_refs_for_call(ctx.call, 0)),
+            )
         return (ctx.schedule.fresh_refs_for_call(ctx.call), ctx.schedule.retired_refs_for_call(ctx.call))
 
     def _noisy_tok() -> int | None:
@@ -2406,7 +2425,7 @@ def run_qwen_online_plus_cachedit(
         cfg_spec=dbcache_cfg,
         num_steps=int(num_steps),
         cfg=cfg_enabled,
-        force_compute_steps=frozenset({int(cross_cfg.probe_step)}),
+        force_compute_steps=frozenset(force_steps),
         active_sig_fn=_active_sig,
         noisy_token_count_fn=_noisy_tok,
         on_skip_callback=_on_skip,

@@ -36,6 +36,7 @@ class SCARefPlan:
     ref_idx: int = 0
     state: SCAState = "stable"
     reuse_steps: list[int] = field(default_factory=list)
+    within_reuse_steps: list[int] = field(default_factory=list)
     recompute_layers: list[int] = field(default_factory=list)
     retire_step: int | None = None
     token_mask: torch.Tensor | None = None
@@ -60,11 +61,15 @@ class SCARefPlan:
             raise ValueError(f"Invalid SCA state {self.state!r}; expected one of {VALID_SCA_STATES}")
         if isinstance(self.reuse_steps, tuple):
             self.reuse_steps = list(self.reuse_steps)
+        if isinstance(self.within_reuse_steps, tuple):
+            self.within_reuse_steps = list(self.within_reuse_steps)
         if isinstance(self.recompute_layers, tuple):
             self.recompute_layers = list(self.recompute_layers)
         self.reuse_steps = sorted(set(int(s) for s in self.reuse_steps))
+        self.within_reuse_steps = sorted(set(int(s) for s in self.within_reuse_steps))
         self.recompute_layers = sorted(set(int(l) for l in self.recompute_layers))
         _validate_sorted_unique_int_list("reuse_steps", self.reuse_steps)
+        _validate_sorted_unique_int_list("within_reuse_steps", self.within_reuse_steps)
         _validate_sorted_unique_int_list("recompute_layers", self.recompute_layers)
 
         if self.retire_step is not None:
@@ -106,6 +111,7 @@ class SCARefPlan:
             ref_idx=idx,
             state=obj.get("state", "stable"),
             reuse_steps=list(obj.get("reuse_steps", [])),
+            within_reuse_steps=list(obj.get("within_reuse_steps", [])),
             recompute_layers=list(obj.get("recompute_layers", [])),
             retire_step=None if retire is None else int(retire),
             token_mask=mask,

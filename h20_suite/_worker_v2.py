@@ -66,6 +66,14 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H9QL_pub": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "pub"}),
     "H9QL_scale": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "scale"}),
     "H9QL_mech_oracle": ("h20_suite.h9_qwen_lightning8", {"model": "qwen_lightning8", "phase": "mech_oracle"}),
+    # v2.7 Online-PerRef-Aging Main-Table Backfill (H10A)
+    "H10A_Q_a": ("h20_suite.h10_aging_main", {"model": "qwen", "f36_slice": [0, 18], "val_slice": [0, 6], "run_r5": True}),
+    "H10A_Q_b": ("h20_suite.h10_aging_main", {"model": "qwen", "f36_slice": [18, 36], "val_slice": [6, 12], "run_r5": False}),
+    "H10A_QL_a": ("h20_suite.h10_aging_main", {"model": "qwen_lightning8", "f36_slice": [0, 18], "val_slice": [0, 6], "run_r5": True}),
+    "H10A_QL_b": ("h20_suite.h10_aging_main", {"model": "qwen_lightning8", "f36_slice": [18, 36], "val_slice": [6, 12], "run_r5": False}),
+    "H10A_O_a": ("h20_suite.h10_aging_main", {"model": "omnigen2", "f36_slice": [0, 18], "val_slice": [0, 6], "run_r5": True}),
+    "H10A_O_b": ("h20_suite.h10_aging_main", {"model": "omnigen2", "f36_slice": [18, 36], "val_slice": [6, 12], "run_r5": False}),
+    "H10A_F": ("h20_suite.h10_aging_main", {"model": "flux2", "f36_slice": [0, 36], "val_slice": [0, 12], "run_r5": True}),
 }
 
 

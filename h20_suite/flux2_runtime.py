@@ -448,6 +448,8 @@ class StepExecutionContext:
 
 def _resolve_flux2_ref_source(ctx: StepExecutionContext, rk: int, layer_idx: int) -> tuple[str, int]:
     plan = ctx.plans[rk]
+    if ctx.step_idx in plan.within_reuse_steps and rk in ctx.within_kv_by_ref:
+        return "within", int(plan.anchor_step) if plan.anchor_step is not None else max(0, ctx.step_idx - 1)
     if plan.source_round is not None and plan.anchor_step is not None:
         return "cross", int(plan.anchor_step)
     if plan.anchor_step is not None and rk not in ctx.within_kv_by_ref:
@@ -1364,6 +1366,7 @@ def mutate_flux2_plans_from_decision(
                 ref_idx=k,
                 ref_sha256=hashes[k],
                 reuse_steps=(),
+                within_reuse_steps=(),
                 token_mask=p.token_mask,
                 retire_step=p.retire_step,
                 role=p.role,
@@ -1371,25 +1374,34 @@ def mutate_flux2_plans_from_decision(
             )
         return
 
+    h_age = max(0, int(getattr(cfg, "handoff_age", 0) or 0))
     if cfg.mode == "cross":
-        reuse_steps = tuple(range(int(cfg.reuse_start_cross), int(num_inference_steps)))
-        src_round: int | None = 0
-        anc_step: int | None = None
+        start_s = int(cfg.reuse_start_cross)
+        reuse_steps = tuple(range(start_s, int(num_inference_steps)))
+        anc_within = max(0, start_s - 1)
+        within_steps = tuple(s for s in reuse_steps if h_age > 0 and (s - anc_within) <= h_age)
+        has_cross = any(s not in within_steps for s in reuse_steps)
+        src_round: int | None = 0 if has_cross else None
+        anc_step: int | None = None if has_cross else anc_within
     else:
         anc_step = int(cfg.within_anchor_step)
         reuse_steps = tuple(range(anc_step + 1, int(num_inference_steps)))
+        within_steps = reuse_steps
         src_round = None
 
     reuse_set = set(decision.reuse_refs)
+    within_set = set(within_steps)
     for k, p in plans.items():
         if k in reuse_set:
             eff_steps = tuple(s for s in reuse_steps if p.retire_step is None or s < int(p.retire_step))
+            eff_within = tuple(s for s in eff_steps if s in within_set)
             eff_src = src_round if eff_steps else None
             eff_anc = anc_step if eff_steps else None
             plans[k] = SCARefPlan(
                 ref_idx=k,
                 ref_sha256=hashes[k],
                 reuse_steps=eff_steps,
+                within_reuse_steps=eff_within,
                 source_round=eff_src,
                 anchor_step=eff_anc,
                 token_mask=p.token_mask,
@@ -1402,6 +1414,7 @@ def mutate_flux2_plans_from_decision(
                 ref_idx=k,
                 ref_sha256=hashes[k],
                 reuse_steps=(),
+                within_reuse_steps=(),
                 token_mask=p.token_mask,
                 retire_step=p.retire_step,
                 role=p.role,
@@ -1701,6 +1714,15 @@ def run_flux2_request(
     online_decision: OnlineDecision | None = None
 
     ev_den0 = torch.cuda.Event(enable_timing=True) if dev.type == "cuda" else None
+    eff_within_capture_step = capture_within_step
+    if (
+        eff_within_capture_step is None
+        and not uninstrumented
+        and online_observer is not None
+        and online_observer.cfg.mode == "cross"
+        and int(getattr(online_observer.cfg, "handoff_age", 0) or 0) > 0
+    ):
+        eff_within_capture_step = max(0, int(online_observer.cfg.reuse_start_cross) - 1)
     t_den0 = time.perf_counter()
     if ev_den0 is not None:
         ev_den0.record()
@@ -1733,7 +1755,7 @@ def run_flux2_request(
                     target_refs = set(range(len(images))) if capture_target_refs is None else set(capture_target_refs)
                 else:
                     target_refs = set()
-                within_cap = set(range(len(images))) if (capture_within_step is not None and i == capture_within_step) else set()
+                within_cap = set(range(len(images))) if (eff_within_capture_step is not None and i == eff_within_capture_step) else set()
                 noise_pred, step_meta = _run_transformer_step(
                     pipe.transformer,
                     noisy_latents=latents,
@@ -1804,7 +1826,10 @@ def run_flux2_request(
                     eff_plans, hashes, online_decision, online_observer.cfg, num_inference_steps=num_inference_steps
                 )
                 has_active_cross = (
-                    any(eff_plans[k].reuse_steps for k in range(len(images)))
+                    any(
+                        any(s not in eff_plans[k].within_reuse_steps for s in eff_plans[k].reuse_steps)
+                        for k in range(len(images))
+                    )
                     and online_observer.cfg.mode == "cross"
                     and cross_bank is not None
                 )

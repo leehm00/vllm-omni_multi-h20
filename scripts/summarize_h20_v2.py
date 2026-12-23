@@ -28,6 +28,7 @@ from h20_suite.run_h20_v2 import (
     V2_2_PROBE_SHARDS,
     V2_4_SUPP_SHARDS,
     V2_5_P0_GATE_SHARDS,
+    V2_7_AGING_MAIN_SHARDS,
 )
 
 
@@ -37,7 +38,9 @@ MAIN_TABLE_ARMS = (
     "Cross-WholeBundle",
     "Online-PerRef-AlgoOnly",
     "Online-PerRef-FullSystem",
+    "Online-PerRef-Aging",
     "Combined-Online+CacheDiT",
+    "Combined-Online-Aging+CacheDiT",
     "TeaCache-Safe",
     "TeaCache-Conservative",
     "CacheDiT-Safe",
@@ -63,6 +66,7 @@ CANONICAL_SCALE_PAIRS = tuple((res, k) for res in (512, 1024) for k in (1, 2, 3,
 STRUCTURALLY_NA_MODEL_ARMS: frozenset[tuple[str, str]] = frozenset(
     {
         ("FLUX.2-klein-4B", "Combined-Online+CacheDiT"),
+        ("FLUX.2-klein-4B", "Combined-Online-Aging+CacheDiT"),
         ("FLUX.2-klein-4B", "TeaCache-Conservative"),
         ("FLUX.2-klein-4B", "RegionE-Safe"),
         ("Qwen-Image-Edit-2509", "RegionE-4Step-NoAVD"),
@@ -285,6 +289,8 @@ def _aggregate_matrix_arm(
         arm_tot = _numeric(row, "total_request_s")
         if arm_tot is not None and arm_tot > 0.0:
             nat_tot_val = nat_tot_by_key.get(_row_nat_key(row))
+            if nat_tot_val is None:
+                nat_tot_val = _numeric(row, "native_total_request_s")
             if nat_tot_val is not None:
                 sum_nat_tot += nat_tot_val
                 sum_arm_tot += arm_tot
@@ -487,6 +493,8 @@ def _write_main_matrix(
                 _rows_from_obj(shards.get("H4BQ_f36_b"), "rows"),
                 _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "rows"),
                 _rows_from_obj(shards.get("H6Q_f36_ortho_b"), "rows"),
+                _rows_from_obj(shards.get("H10A_Q_a"), "rows"),
+                _rows_from_obj(shards.get("H10A_Q_b"), "rows"),
             ],
             _eval_point_arm_key,
         )
@@ -497,6 +505,7 @@ def _write_main_matrix(
                 _rows_from_obj(shards.get("H3FF"), "rows"),
                 _rows_from_obj(shards.get("H4BF"), "final36.rows"),
                 _rows_from_obj(shards.get("H6F_ortho"), "final36.rows"),
+                _rows_from_obj(shards.get("H10A_F"), "rows"),
             ],
             _eval_point_arm_key,
         )
@@ -506,6 +515,8 @@ def _write_main_matrix(
             [
                 _rows_from_obj(shards.get("H6O_f36_a"), "rows"),
                 _rows_from_obj(shards.get("H6O_f36_b"), "rows"),
+                _rows_from_obj(shards.get("H10A_O_a"), "rows"),
+                _rows_from_obj(shards.get("H10A_O_b"), "rows"),
             ],
             _eval_point_arm_key,
         )
@@ -515,6 +526,8 @@ def _write_main_matrix(
             [
                 _rows_from_obj(shards.get("H9QL_f36_a"), "rows"),
                 _rows_from_obj(shards.get("H9QL_f36_b"), "rows"),
+                _rows_from_obj(shards.get("H10A_QL_a"), "rows"),
+                _rows_from_obj(shards.get("H10A_QL_b"), "rows"),
             ],
             _eval_point_arm_key,
         )
@@ -534,6 +547,8 @@ def _write_main_matrix(
             _rows_from_obj(shards.get("H1Q"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H4BQ_val"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H5Q_probe"), "rows"),
+            _rows_from_obj(shards.get("H10A_Q_a"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H10A_Q_b"), "val12.rows", "rows"),
         ],
         _eval_point_arm_key,
     )
@@ -542,15 +557,24 @@ def _write_main_matrix(
             _rows_from_obj(shards.get("H1F"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H4BF"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H6F_ortho"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H10A_F"), "val12.rows", "rows"),
         ],
         _eval_point_arm_key,
     )
     o_val = _merge_dedup_rows(
-        [_rows_from_obj(shards.get("H6O_val"), "val12.rows", "rows")],
+        [
+            _rows_from_obj(shards.get("H6O_val"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H10A_O_a"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H10A_O_b"), "val12.rows", "rows"),
+        ],
         _eval_point_arm_key,
     )
     ql_val = _merge_dedup_rows(
-        [_rows_from_obj(shards.get("H9QL_val"), "val12.rows", "rows")],
+        [
+            _rows_from_obj(shards.get("H9QL_val"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H10A_QL_a"), "val12.rows", "rows"),
+            _rows_from_obj(shards.get("H10A_QL_b"), "val12.rows", "rows"),
+        ],
         _eval_point_arm_key,
     )
     val_by_model = {
@@ -601,18 +625,38 @@ def _write_main_matrix(
     h6q_r5 = _rows_from_obj(shards.get("H6Q_f36_ortho_a"), "r5_sessions")
     h6f_r5 = _rows_from_obj(shards.get("H6F_ortho"), "r5_sessions")
     r5_rows = {
-        "Qwen-Image-Edit-2509": (
-            _merge_dedup_rows([h6q_r5], _r5_key)
-            if len({_normalise_arm(r.get("arm")) for r in h6q_r5}) >= 8
-            else _merge_dedup_rows([_rows_from_obj(shards.get("H4BQ_val"), "r5_sessions"), h6q_r5], _r5_key)
+        "Qwen-Image-Edit-2509": _merge_dedup_rows(
+            (
+                [h6q_r5]
+                if len({_normalise_arm(r.get("arm")) for r in h6q_r5}) >= 8
+                else [_rows_from_obj(shards.get("H4BQ_val"), "r5_sessions"), h6q_r5]
+            )
+            + [_rows_from_obj(shards.get("H10A_Q_a"), "r5_sessions")],
+            _r5_key,
         ),
-        "Qwen-Image-Edit-2509-Lightning-8Step": _merge_dedup_rows([_rows_from_obj(shards.get("H9QL_val"), "r5_sessions")], _r5_key),
-        "FLUX.2-klein-4B": (
-            _merge_dedup_rows([h6f_r5], _r5_key)
-            if len({_normalise_arm(r.get("arm")) for r in h6f_r5}) >= 8
-            else _merge_dedup_rows([_rows_from_obj(shards.get("H4BF"), "r5_sessions"), h6f_r5], _r5_key)
+        "Qwen-Image-Edit-2509-Lightning-8Step": _merge_dedup_rows(
+            [
+                _rows_from_obj(shards.get("H9QL_val"), "r5_sessions"),
+                _rows_from_obj(shards.get("H10A_QL_a"), "r5_sessions"),
+            ],
+            _r5_key,
         ),
-        "OmniGen2": _merge_dedup_rows([_rows_from_obj(shards.get("H6O_val"), "r5_sessions")], _r5_key),
+        "FLUX.2-klein-4B": _merge_dedup_rows(
+            (
+                [h6f_r5]
+                if len({_normalise_arm(r.get("arm")) for r in h6f_r5}) >= 8
+                else [_rows_from_obj(shards.get("H4BF"), "r5_sessions"), h6f_r5]
+            )
+            + [_rows_from_obj(shards.get("H10A_F"), "r5_sessions")],
+            _r5_key,
+        ),
+        "OmniGen2": _merge_dedup_rows(
+            [
+                _rows_from_obj(shards.get("H6O_val"), "r5_sessions"),
+                _rows_from_obj(shards.get("H10A_O_a"), "r5_sessions"),
+            ],
+            _r5_key,
+        ),
     }
     table4 = _build_matrix_table(r5_rows, MAIN_TABLE_ARMS)
 
@@ -882,10 +926,21 @@ def _write_supplementary_tables(
             arm = _normalise_arm(r.get("arm"))
             by_pt_arm[(pt, arm)] = r
             eval_ids.add(pt)
-        for ours in ("Online-PerRef-FullSystem", "Combined-Online+CacheDiT"):
+        for ours in (
+            "Online-PerRef-FullSystem",
+            "Online-PerRef-Aging",
+            "Combined-Online+CacheDiT",
+            "Combined-Online-Aging+CacheDiT",
+        ):
             if (model, ours) in STRUCTURALLY_NA_MODEL_ARMS:
                 continue
-            for base in cmp_baselines:
+            if ours == "Online-PerRef-Aging":
+                eff_bases: tuple[str, ...] = ("Online-PerRef-FullSystem", *cmp_baselines)
+            elif ours == "Combined-Online-Aging+CacheDiT":
+                eff_bases = ("Combined-Online+CacheDiT", *cmp_baselines)
+            else:
+                eff_bases = cmp_baselines
+            for base in eff_bases:
                 if (model, base) in STRUCTURALLY_NA_MODEL_ARMS:
                     continue
                 dlp_c: dict[str, list[float]] = {}
@@ -1191,6 +1246,50 @@ def _write_supplementary_tables(
         col_spec="lrrrrrrr",
     )
 
+    # Table S10: Final36 Aging Main-Table System Savings (H10A_*)
+    if any(shards.get(s) and shards[s].get("status") == "ok" for s in V2_7_AGING_MAIN_SHARDS):
+        s10_rows: list[list[Any]] = []
+        for model in MAIN_TABLE_MODELS:
+            m_rows = final_by_model.get(model, [])
+            for arm in ("Online-PerRef-Aging", "Combined-Online-Aging+CacheDiT"):
+                if (model, arm) in STRUCTURALLY_NA_MODEL_ARMS:
+                    continue
+                sub = [r for r in m_rows if _normalise_arm(r.get("arm")) == arm]
+                if not sub:
+                    continue
+                lps = [float(x["lpips"]) for x in sub if _numeric(x, "lpips") is not None]
+                spds = [float(x["e2e_speedup"]) for x in sub if _numeric(x, "e2e_speedup") is not None]
+                h2ds = [float(x["h2d_mib"]) for x in sub if _numeric(x, "h2d_mib") is not None]
+                waits = [float(x["h2d_wait_ms"]) for x in sub if _numeric(x, "h2d_wait_ms") is not None]
+                savs = [float(x["cross_ram_saving_pct"]) for x in sub if _numeric(x, "cross_ram_saving_pct") is not None]
+                banks = [float(x["bank_int8_mib"]) for x in sub if _numeric(x, "bank_int8_mib") is not None]
+                hs = sorted({int(_coerce_round(x.get("handoff_age"))) for x in sub if _coerce_round(x.get("handoff_age")) is not None})
+                h_s = ",".join(str(v) for v in hs) if hs else "—"
+                pass05 = f"{sum(1 for v in lps if v <= 0.05)}/{len(lps)}" if lps else "—"
+                s10_rows.append(
+                    [
+                        model,
+                        arm,
+                        h_s,
+                        len(sub),
+                        f"{(sum(lps) / len(lps)):.4f}" if lps else "—",
+                        pass05,
+                        f"{(sum(spds) / len(spds)):.3f}x" if spds else "—",
+                        f"{(sum(h2ds) / len(h2ds)):.2f}" if h2ds else "—",
+                        f"{(sum(waits) / len(waits)):.2f}" if waits else "—",
+                        f"{(sum(savs) / len(savs)):.1f}%" if savs else "—",
+                        f"{(sum(banks) / len(banks)):.2f}" if banks else "—",
+                    ]
+                )
+        if s10_rows:
+            _emit_table(
+                "S10_aging_system_savings",
+                "Table S10. Final36 Online-PerRef-Aging System Savings (H10A)",
+                ["Model", "Method", "h_cal", "N", "Mean LPIPS", "<=0.05", "E2E Spd", "Mean H2D(MiB)", "H2D Wait(ms)", "Cross-RAM Saved%", "Bank INT8(MiB)"],
+                s10_rows,
+                col_spec="llrrrrrrrrr",
+            )
+
     # Qualitative Visual Grids Index
     grid_rows: list[list[Any]] = []
     for sid in ("H7Q_ablation", "H7F_ablation", "H7O_ablation"):
@@ -1318,7 +1417,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
     run_dir = Path(run_dir).expanduser().resolve()
     plan = _read_json(run_dir / "RUN_PLAN_V2.json") or {}
     shards: dict[str, dict[str, Any]] = {}
-    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS, *V2_2_PROBE_SHARDS, *ALL_V2_3_SHARDS, *V2_4_SUPP_SHARDS, *V2_5_P0_GATE_SHARDS, *ALL_V2_6_SHARDS):
+    for sid in (*ALL_V2_SHARDS, *ALL_V2_1_SHARDS, *V2_2_PROBE_SHARDS, *ALL_V2_3_SHARDS, *V2_4_SUPP_SHARDS, *V2_5_P0_GATE_SHARDS, *ALL_V2_6_SHARDS, *V2_7_AGING_MAIN_SHARDS):
         obj = _read_json(run_dir / sid / "result.json")
         if obj is not None:
             shards[sid] = obj
@@ -1351,6 +1450,7 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
         + (list(V2_4_SUPP_SHARDS) if any(s in shards for s in V2_4_SUPP_SHARDS) else [])
         + (list(V2_5_P0_GATE_SHARDS) if any(s in shards for s in V2_5_P0_GATE_SHARDS) else [])
         + (list(ALL_V2_6_SHARDS) if any(s in shards for s in ALL_V2_6_SHARDS) else [])
+        + (list(V2_7_AGING_MAIN_SHARDS) if any(s in shards for s in V2_7_AGING_MAIN_SHARDS) else [])
     )
 
     md: list[str] = [
@@ -2112,6 +2212,21 @@ def summarize_v2_run_directory(run_dir: Path) -> dict[str, Path]:
                 f"`top1_acc={kv_d.get('top1_accuracy')}`"
             )
             md.append("")
+
+    if any(shards.get(s) and shards[s].get("status") == "ok" for s in V2_7_AGING_MAIN_SHARDS):
+        md.extend(["## H10: Online-PerRef-Aging Main-Table Backfill", ""])
+        for sid in V2_7_AGING_MAIN_SHARDS:
+            obj = shards.get(sid)
+            if not (obj and obj.get("status") == "ok"):
+                continue
+            md.append(
+                f"- **{sid}** (`model={obj.get('model')}`): `h_cal={obj.get('handoff_age')}` "
+                f"(`source={obj.get('handoff_age_source')}`) | "
+                f"`Final36={len(obj.get('rows') or [])}`, "
+                f"`Val12={len((obj.get('val12') or {}).get('rows') or [])}`, "
+                f"`R5={len(obj.get('r5_sessions') or [])}`"
+            )
+        md.append("")
 
     summary_json = {
         "run_dir": str(run_dir),

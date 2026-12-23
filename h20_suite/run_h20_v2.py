@@ -55,11 +55,21 @@ V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS = (
     "H9QL_mech_oracle",
 )
 ALL_V2_6_SHARDS = (*V2_6_QWEN_LIGHTNING8_STAGE1_SHARDS, *V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS)
+V2_7_AGING_MAIN_SHARDS = (
+    "H10A_Q_a",
+    "H10A_Q_b",
+    "H10A_QL_a",
+    "H10A_QL_b",
+    "H10A_O_a",
+    "H10A_O_b",
+    "H10A_F",
+)
 
 SHARD_DEPS: dict[str, tuple[str, ...]] = {
     **{sid: () for sid in V2_5_P0_GATE_SHARDS},
     "H9QL_cal": (),
     **{sid: ("H9QL_cal",) for sid in V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS},
+    **{sid: () for sid in V2_7_AGING_MAIN_SHARDS},
 }
 SHARD_EST_MINUTES: dict[str, int] = {
     "H8O_p0_val_guard": 35,
@@ -73,6 +83,13 @@ SHARD_EST_MINUTES: dict[str, int] = {
     "H9QL_pub": 20,
     "H9QL_scale": 20,
     "H9QL_mech_oracle": 25,
+    "H10A_Q_a": 25,
+    "H10A_Q_b": 25,
+    "H10A_QL_a": 10,
+    "H10A_QL_b": 10,
+    "H10A_O_a": 20,
+    "H10A_O_b": 20,
+    "H10A_F": 6,
 }
 SHARD_PREF_GPU: dict[str, str] = {
     "H8O_p0_val_guard": "any_idle",
@@ -80,6 +97,13 @@ SHARD_PREF_GPU: dict[str, str] = {
     "H8Q_p0_mech_oracle": "h20_96gb",
     "H8Q_p0_sparse_stride": "h20_96gb",
     **{sid: "h20_96gb" for sid in ALL_V2_6_SHARDS},
+    "H10A_Q_a": "h20_96gb",
+    "H10A_Q_b": "h20_96gb",
+    "H10A_QL_a": "h20_96gb",
+    "H10A_QL_b": "h20_96gb",
+    "H10A_O_a": "any_idle",
+    "H10A_O_b": "any_idle",
+    "H10A_F": "any_idle",
 }
 SHARD_MODEL_NEEDS: dict[str, tuple[str, ...]] = {
     "H8O_p0_val_guard": ("omnigen2",),
@@ -87,6 +111,13 @@ SHARD_MODEL_NEEDS: dict[str, tuple[str, ...]] = {
     "H8Q_p0_mech_oracle": ("qwen",),
     "H8Q_p0_sparse_stride": ("qwen",),
     **{sid: ("qwen", "qwen_lightning_lora") for sid in ALL_V2_6_SHARDS},
+    "H10A_Q_a": ("qwen",),
+    "H10A_Q_b": ("qwen",),
+    "H10A_QL_a": ("qwen", "qwen_lightning_lora"),
+    "H10A_QL_b": ("qwen", "qwen_lightning_lora"),
+    "H10A_O_a": ("omnigen2",),
+    "H10A_O_b": ("omnigen2",),
+    "H10A_F": ("flux2",),
 }
 
 STAGE2_LPT_WEIGHT: dict[str, int] = {
@@ -101,9 +132,13 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H4BQ_f36_a": 80,
     "H4BQ_f36_b": 80,
     "H8Q_p0_mech_oracle": 78,
+    "H10A_Q_a": 76,
+    "H10A_Q_b": 76,
     "H6O_val": 75,
     "H7O_lifecycle": 70,
     "H8O_p0_mech_oracle": 68,
+    "H10A_O_a": 66,
+    "H10A_O_b": 66,
     "H2Q": 65,
     "H8O_p0_val_guard": 62,
     "H6Q_scale_all": 60,
@@ -115,6 +150,8 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H4BQ_val": 55,
     "H9QL_mech_oracle": 52,
     "H5Q_probe": 50,
+    "H10A_QL_a": 48,
+    "H10A_QL_b": 48,
     "H4DQ": 45,
     "H6O_pub": 45,
     "H9QL_val": 45,
@@ -124,6 +161,7 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H3S": 30,
     "H3FF": 25,
     "H4BF": 25,
+    "H10A_F": 22,
     "H6F_ortho": 20,
     "H6F_scale_all": 20,
     "H7F_ablation": 20,
@@ -150,6 +188,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             + list(V2_4_SUPP_SHARDS)
             + list(V2_5_P0_GATE_SHARDS)
             + list(ALL_V2_6_SHARDS)
+            + list(V2_7_AGING_MAIN_SHARDS)
         ),
     )
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -317,7 +356,10 @@ def main(argv: list[str] | None = None) -> int:
         imgedit_override=args.imgedit_dir,
         out_override=args.out_dir,
     )
-    need_ql = any(s in ALL_V2_6_SHARDS for s in args.shards) and not bool(getattr(args, "skip_qwen_lightning", False))
+    need_ql = (
+        any(s in ALL_V2_6_SHARDS or s in ("H10A_QL_a", "H10A_QL_b") for s in args.shards)
+        and not bool(getattr(args, "skip_qwen_lightning", False))
+    )
     asset_info = verify_v2_assets(
         qwen_lightning_lora_override=args.qwen_lightning_lora,
         qwen_model_override=args.qwen_model,
@@ -352,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
             *V2_4_SUPP_SHARDS,
             *V2_5_P0_GATE_SHARDS,
             *V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS,
+            *V2_7_AGING_MAIN_SHARDS,
         )
         if s in req_set
     ]
