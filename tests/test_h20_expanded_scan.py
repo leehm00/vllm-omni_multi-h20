@@ -1946,3 +1946,280 @@ def test_h11_capture_r0_stride_parity_union_and_n2_exact_macs(tmp_path: Path, mo
     assert abs(st_cd["theoretical_macs_speedup"] - (1000.0 / 700.0)) < 1e-6
     assert st_cd["online_only_macs_speedup"] == 1.25
 
+
+# ---------------------------------------------------------------------------
+# 10. ff135802 Gap-Closure Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_mechanism_execution_validity_and_cal_selection_filter() -> None:
+    from h20_suite.h11_expanded_scan import (
+        _aggregate_cal_arm_summaries,
+        evaluate_mechanism_execution_validity,
+        select_val_candidates_from_cal_scan,
+    )
+
+    # N1 zero-skip vs valid
+    n1_spec = {"kind": "online_cond", "noisy_ffn": {"enabled": True}}
+    assert evaluate_mechanism_execution_validity(
+        n1_spec, {"action_audit": {"n_noisy_skipped_sites": 0, "noisy_ffn_audit": {"executed_total_skips": 0}}}
+    ) == (False, "n1_zero_skips")
+    assert evaluate_mechanism_execution_validity(
+        n1_spec, {"action_audit": {"n_noisy_skipped_sites": 4, "noisy_ffn_audit": {"executed_total_skips": 4}}}
+    ) == (True, "ok")
+
+    # N3 zero-skip vs valid
+    n3_spec = {"kind": "online_cond", "late_cfg": {"enabled": True}}
+    assert evaluate_mechanism_execution_validity(n3_spec, {"action_audit": {"n_late_cfg_skipped_steps": 0}}) == (
+        False,
+        "n3_zero_skips",
+    )
+    assert evaluate_mechanism_execution_validity(n3_spec, {"action_audit": {"n_late_cfg_skipped_steps": 2}}) == (
+        True,
+        "ok",
+    )
+
+    # N2 CacheDiT / TeaCache / FLUX.2 compute skip
+    assert evaluate_mechanism_execution_validity(
+        {"kind": "online_cond", "n2_kind": "cachedit"}, {"cachedit_stats": {"skipped_calls": 0}}
+    ) == (False, "n2_cachedit_zero_skips")
+    assert evaluate_mechanism_execution_validity(
+        {"kind": "online_cond", "n2_kind": "cachedit"}, {"cachedit_stats": {"skipped_calls": 3}}
+    ) == (True, "ok")
+    assert evaluate_mechanism_execution_validity(
+        {"kind": "online_cond", "n2_kind": "teacache"}, {"teacache_stats": {"skipped_calls": 0}}
+    ) == (False, "n2_teacache_zero_skips")
+    assert evaluate_mechanism_execution_validity(
+        {"kind": "online_cond", "n2_kind": "teacache"}, {"teacache_stats": {"skipped_calls": 5}}
+    ) == (True, "ok")
+    flux_spec = {"kind": "online_cond", "flux2_noisy_skip_blocks": [0, 1]}
+    assert evaluate_mechanism_execution_validity(flux_spec, {"noisy_skip_audit": {"compute_skip_executed": False}}) == (
+        False,
+        "n2_flux2_zero_compute_skips",
+    )
+    assert evaluate_mechanism_execution_validity(
+        flux_spec, {"noisy_skip_audit": {"compute_skip_executed": False}}, is_quality_sim=True
+    ) == (True, "ok")
+    assert evaluate_mechanism_execution_validity(flux_spec, {"noisy_skip_audit": {"compute_skip_executed": True}}) == (
+        True,
+        "ok",
+    )
+
+    # Candidate selector filters mechanism_valid=False and is_quality_sim=True while summaries retain all rows
+    cal_rows = [
+        {
+            "arm": "Invalid-ZeroSkip-Fast",
+            "lpips": 0.020,
+            "e2e_speedup": 2.50,
+            "mac_speedup": 2.50,
+            "mechanism_valid": False,
+            "mechanism_invalid_reason": "n1_zero_skips",
+            "arm_spec": n1_spec,
+        },
+        {
+            "arm": "QualitySim-Only-Fast",
+            "lpips": 0.022,
+            "e2e_speedup": 2.10,
+            "mac_speedup": 2.10,
+            "mechanism_valid": True,
+            "is_quality_sim": True,
+            "arm_spec": flux_spec,
+        },
+        {
+            "arm": "Valid-Real-Safe",
+            "lpips": 0.032,
+            "e2e_speedup": 1.40,
+            "mac_speedup": 1.45,
+            "mechanism_valid": True,
+            "is_quality_sim": False,
+            "arm_spec": {"kind": "static_cond", "s0": 8},
+        },
+    ]
+    sums = {s["arm"]: s for s in _aggregate_cal_arm_summaries(cal_rows)}
+    assert len(sums) == 3
+    assert sums["Invalid-ZeroSkip-Fast"]["mechanism_valid"] is False
+    assert sums["Invalid-ZeroSkip-Fast"]["mechanism_invalid_reasons"] == {"n1_zero_skips": 1}
+    assert sums["QualitySim-Only-Fast"]["is_quality_sim"] is True
+
+    picked = select_val_candidates_from_cal_scan(cal_rows, model="qwen")
+    assert [c["source_arm"] for c in picked] == ["Valid-Real-Safe"]
+
+
+def test_classify_val12_gate_status() -> None:
+    from h20_suite.h11_expanded_scan import classify_val12_gate_status
+
+    assert classify_val12_gate_status("Expanded-Safe", 0.025, 0.0) == (
+        "failed_mechanism_invalid",
+        "Invalid-ZeroSkip-Expanded-Safe",
+        False,
+    )
+    assert classify_val12_gate_status("Expanded-Safe", 0.038, 1.0) == (
+        "passed_safe",
+        "Expanded-Safe",
+        True,
+    )
+    # Safe > 0.040 and <= 0.050 downgrades honestly to Fast
+    status, honest_lbl, passed = classify_val12_gate_status("Expanded-Safe", 0.045, 1.0)
+    assert status == "passed_fast" and passed is True and "Fast" in honest_lbl
+    assert classify_val12_gate_status("Expanded-Fast", 0.055, 1.0) == (
+        "failed_overcap_diagnostic",
+        "Diagnostic-OverCap-Expanded-Fast",
+        False,
+    )
+
+
+def test_static_cond_refresh_steps_capture_contract(monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+    import h20_suite.h11_expanded_scan as h11
+    from h20_suite.qwen_runtime import build_aging_handoff_qwen_schedule
+
+    captured_calls: dict[str, Any] = {}
+
+    class _FakeRT:
+        def generate(self, *args: Any, **kwargs: Any):
+            captured_calls["capture_cross_calls"] = tuple(kwargs["capture_cross_calls"])
+            return None, SimpleNamespace(nbytes=2048), {"sketch_bank": None}
+
+    monkeypatch.setattr(h11, "resize_case_images", lambda case, resolution=512: ([Image.new("RGB", (8, 8))], ["h0"], 8, 8))
+    meta = h11._ModelMeta(
+        model="qwen",
+        model_key="qwen-2509",
+        n_steps=28,
+        branches=2,
+        base_s0=8,
+        default_probe_step=4,
+        probe_layers=(0,),
+        early_s0s=(6, 8, 10, 12, 15),
+        valid_probe_steps=(4,),
+    )
+    bundle = {"model": "qwen", "meta": meta, "rt": _FakeRT(), "h_cal": 6}
+    static_spec = {"kind": "static_cond", "s0": 8, "handoff_age": 6, "refresh_steps": [16]}
+
+    h11._capture_per_arm_r0_bank(bundle, {"id": "c0", "p1_prompt": "p"}, arm_spec=static_spec, k_refs=2)
+    expected_sched = build_aging_handoff_qwen_schedule(
+        "Ref-Check", 2, handoff_age_by_ref=[6, 6], start_step=8, within_anchor_step=7,
+        refresh_steps=(16,), steps=28, branches=2,
+    )
+    expected_calls = tuple(expected_sched.cross_calls_needed())
+    assert captured_calls["capture_cross_calls"] == expected_calls
+    # Step 16 (calls 32, 33) is refreshed, and within-age 6 resets after step 16 (so 17..22 are within, 23..27 cross)
+    assert 32 not in expected_calls and 33 not in expected_calls
+    assert 28 in expected_calls and 46 in expected_calls
+
+    # Dynamic swap guard: None in handoff_age_by_ref keeps ref 1 strictly "fresh" across all steps and branches
+    swap_sched = build_aging_handoff_qwen_schedule(
+        "Swap-Check", 2, handoff_age_by_ref=[6, None], start_step=8, within_anchor_step=7,
+        refresh_steps=(16,), steps=28, branches=2,
+    )
+    assert all(swap_sched.actions[s][b][1] == "fresh" for s in range(28) for b in range(2))
+
+
+def test_summarizer_h11_main_matrix_integration_and_extra_sections(tmp_path: Path) -> None:
+    def _write_shard(root: Path, sid: str, obj: dict[str, Any]) -> None:
+        sd = root / sid
+        sd.mkdir(parents=True, exist_ok=True)
+        (sd / "result.json").write_text(json.dumps({"shard": sid, "status": "ok", **obj}), encoding="utf-8")
+
+    # Legacy-only dir: MAIN_TABLE_ARMS must stay strictly unchanged
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    _write_shard(
+        legacy_dir,
+        "H10A_Q_a",
+        {
+            "model": "qwen-2509",
+            "rows": [
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Native", "psnr": 999.0, "mse": 0.0, "lpips": 0.0, "total_request_s": 20.0, "e2e_speedup": 1.0, "mac_speedup": 1.0},
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Online-PerRef-Aging", "psnr": 30.0, "mse": 0.001, "lpips": 0.030, "total_request_s": 16.0, "native_total_request_s": 20.0, "e2e_speedup": 1.25, "mac_speedup": 1.25},
+            ],
+        },
+    )
+    leg_out = summarize_v2_run_directory(legacy_dir)
+    leg_mat = json.loads(leg_out["main_matrix_json"].read_text(encoding="utf-8"))
+    leg_q_t1_arms = [r["arm"] for r in leg_mat["tables"][0]["rows"] if r["model"] == "Qwen-Image-Edit-2509"]
+    assert leg_q_t1_arms == leg_mat["arms"]
+
+    # Combined H10A + H11 dir
+    h11_dir = tmp_path / "h11"
+    h11_dir.mkdir()
+    _write_shard(
+        h11_dir,
+        "H10A_Q_a",
+        {
+            "model": "qwen-2509",
+            "rows": [
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Native", "psnr": 999.0, "mse": 0.0, "lpips": 0.0, "total_request_s": 20.0, "e2e_speedup": 1.0, "mac_speedup": 1.0},
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Online-PerRef-Aging", "psnr": 30.0, "mse": 0.001, "lpips": 0.030, "total_request_s": 16.0, "native_total_request_s": 20.0, "e2e_speedup": 1.25, "mac_speedup": 1.25},
+            ],
+        },
+    )
+    _write_shard(
+        h11_dir,
+        "H11Q_val_gate",
+        {
+            "model": "qwen",
+            "rows": [
+                {"eval_id": "v0_r1", "case_id": "v0", "round_idx": 1, "seed": 1, "arm": "Expanded-Safe", "target_tier": "Safe", "gate_status": "passed_safe", "mechanism_valid": True, "lpips": 0.034, "psnr": 29.8, "mse": 0.001, "e2e_speedup": 1.38, "mac_speedup": 1.40, "resolution": 512},
+                {"eval_id": "v0_r1", "case_id": "v0", "round_idx": 1, "seed": 1, "arm": "Diagnostic-OverCap-Expanded-Fast", "is_diagnostic_overcap": True, "lpips": 0.061, "e2e_speedup": 1.70, "resolution": 512},
+            ],
+        },
+    )
+    _write_shard(
+        h11_dir,
+        "H11Q_f36_a",
+        {
+            "model": "qwen",
+            "rows": [
+                # Must NOT overwrite legacy Native or include diagnostic/swap/1024/invalid
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Native", "lpips": 0.999, "e2e_speedup": 0.1, "resolution": 512},
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Expanded-Safe", "target_tier": "Safe", "gate_status": "passed_safe", "mechanism_valid": True, "lpips": 0.032, "psnr": 29.9, "mse": 0.001, "total_request_s": 14.0, "native_total_request_s": 20.0, "e2e_speedup": 1.4286, "mac_speedup": 1.45, "resolution": 512},
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Diagnostic-OverCap-Expanded-Fast", "is_diagnostic_overcap": True, "lpips": 0.062, "e2e_speedup": 1.80, "resolution": 512},
+                {"eval_id": "sw0_r1", "case_id": "sw0", "round_idx": 1, "seed": 1, "arm": "Swap-Expanded-Safe", "is_swap_spot": True, "lpips": 0.041, "e2e_speedup": 1.20, "resolution": 512},
+                {"eval_id": "sc_1024", "case_id": "sc", "round_idx": 1, "seed": 1, "arm": "Scale1024-Expanded-Safe", "lpips": 0.036, "e2e_speedup": 1.35, "resolution": 1024},
+                {"eval_id": "c0_r1", "case_id": "c0", "round_idx": 1, "seed": 1, "arm": "Expanded-Fast-Bad", "mechanism_valid": False, "lpips": 0.010, "e2e_speedup": 2.00, "resolution": 512},
+            ],
+            "r5_sessions": [
+                {"model": "qwen-2509", "case_id": "dev_mo2", "k_refs": 2, "rounds": 5, "arm": "R5-Expanded-Safe-0R", "r5_base_arm": "Expanded-Safe", "r5_variant": "0R", "r5_comparison_type": "0R_vs_1R", "mean_lpips": 0.035, "worst_lpips": 0.041, "amortized_speedup": 1.55, "mac_speedup": 1.60, "r0_capture_s": 18.0, "bank_int8_mib": 1200.0},
+                {"model": "qwen-2509", "case_id": "dev_mo2", "k_refs": 2, "rounds": 5, "arm": "R5-Expanded-Safe-1R", "r5_base_arm": "Expanded-Safe", "r5_variant": "1R", "r5_comparison_type": "0R_vs_1R", "mean_lpips": 0.031, "worst_lpips": 0.037, "amortized_speedup": 1.48, "mac_speedup": 1.52, "r0_capture_s": 18.0, "bank_int8_mib": 1200.0},
+            ],
+            "scale_1024_records": [
+                {"status": "ok", "case_id": "wf0", "k_refs": 3, "resolution": 1024, "arm": "Scale1024-Base50", "lpips": 0.030, "psnr": 30.2, "e2e_speedup": 1.25, "mac_speedup": 1.30, "bank_int8_mib": 4000.0},
+                {"status": "ok", "case_id": "wf0", "k_refs": 3, "resolution": 1024, "arm": "Scale1024-Expanded-Safe", "lpips": 0.035, "psnr": 29.6, "e2e_speedup": 1.40, "mac_speedup": 1.44, "bank_int8_mib": 4200.0},
+            ],
+            "swap_spot_records": [
+                {"swap_id": "swap0", "direction": "tail_swap", "arm": "Swap-Expanded-Safe", "lpips": 0.038, "psnr": 29.1, "ghost_dclip": -0.002, "new_ref_dclip": 0.001, "e2e_speedup": 1.22},
+            ],
+            "paired_timing_3x": [
+                {"case_id": "c0", "repeat_idx": 0, "order_pos": 0, "arm": "Native", "total_request_s": 20.0, "denoise_s": 18.0, "nat_total_s": 20.0, "e2e_speedup": 1.0},
+                {"case_id": "c0", "repeat_idx": 0, "order_pos": 1, "arm": "Expanded-Safe", "total_request_s": 14.0, "denoise_s": 12.0, "nat_total_s": 20.0, "e2e_speedup": 1.4286},
+            ],
+            "contact_sheets": {"wins": "/tmp/wins.png", "worst_lpips_failures": "/tmp/worst.png", "1024_and_swap": "/tmp/swap.png"},
+        },
+    )
+
+    out = summarize_v2_run_directory(h11_dir)
+    mat = json.loads(out["main_matrix_json"].read_text(encoding="utf-8"))
+    t1_q = {r["arm"]: r for r in mat["tables"][0]["rows"] if r["model"] == "Qwen-Image-Edit-2509"}
+    t2_q = {r["arm"]: r for r in mat["tables"][1]["rows"] if r["model"] == "Qwen-Image-Edit-2509"}
+    t4_q = {r["arm"]: r for r in mat["tables"][3]["rows"] if r["model"] == "Qwen-Image-Edit-2509"}
+
+    assert float(t1_q["Native"]["lpips"]) == 0.0  # legacy Native preserved
+    assert "Expanded-Safe" in t1_q and t1_q["Expanded-Safe"]["type"] == "Online"
+    assert "Diagnostic-OverCap-Expanded-Fast" not in t1_q
+    assert "Swap-Expanded-Safe" not in t1_q
+    assert "Scale1024-Expanded-Safe" not in t1_q
+    assert "Expanded-Fast-Bad" not in t1_q
+    assert "Expanded-Safe" in t2_q
+    assert "Diagnostic-OverCap-Expanded-Fast" not in t2_q
+    assert "R5-Expanded-Safe-0R" in t4_q and "R5-Expanded-Safe-1R" in t4_q
+
+    supp = json.loads(out["supplementary_json"].read_text(encoding="utf-8"))
+    s2_cmps = [row[1] for row in supp["tables"]["S2_paired_significance"]["rows"]]
+    assert "Expanded-Safe vs Online-PerRef-Aging" in s2_cmps
+
+    exp_md = out["expanded_scan_report_md"].read_text(encoding="utf-8")
+    assert "## H11 R=5 Sessions (0R vs 1R / Handoff+1)" in exp_md
+    assert "## H11 1024 K=3/4 Scaling (Base50 vs Expanded)" in exp_md
+    assert "## H11 Dynamic Swap Spot Checks" in exp_md
+    assert "## H11 3x Interleaved Paired Timing & Visual Contact Sheets" in exp_md
+    assert "Mech Valid" in exp_md and "Gate Status" in exp_md

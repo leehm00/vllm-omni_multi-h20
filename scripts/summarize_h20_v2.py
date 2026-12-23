@@ -173,6 +173,43 @@ def _numeric(row: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
+def _is_h11_main_eligible(row: dict[str, Any]) -> bool:
+    """True when an H11 row belongs in MAIN_TABLE_MATRIX (non-Native, 512px, non-diagnostic, non-swap, valid)."""
+    arm = _normalise_arm(row.get("arm"))
+    if not arm or arm == "Native":
+        return False
+    if bool(row.get("is_diagnostic_overcap", False)):
+        return False
+    if bool(row.get("is_swap_spot", False)) or bool(row.get("is_swap", False)):
+        return False
+    res = _coerce_round(row.get("resolution"))
+    if res is not None and res != 512:
+        return False
+    if row.get("mechanism_valid") is False:
+        return False
+    return True
+
+
+def _extend_arms(base_arms: tuple[str, ...], extra_rows_by_model: dict[str, list[dict[str, Any]]]) -> tuple[str, ...]:
+    extras: list[str] = []
+    seen = set(base_arms)
+    for model in MAIN_TABLE_MODELS:
+        for r in extra_rows_by_model.get(model, []):
+            arm = _normalise_arm(r.get("arm"))
+            if arm and arm not in seen:
+                seen.add(arm)
+                extras.append(arm)
+    return (*base_arms, *extras) if extras else base_arms
+
+
+def _arm_row_type(arm: str) -> str:
+    if arm == "Native":
+        return "Native"
+    if arm.startswith(("Online", "Combined", "Expanded", "R5-Expanded")):
+        return "Online"
+    return "Baseline"
+
+
 def _aggregate_matrix_arm(
     rows: list[dict[str, Any]],
     model: str,
@@ -184,7 +221,7 @@ def _aggregate_matrix_arm(
             "model": model,
             "method": arm,
             "arm": arm,
-            "type": "Native" if arm == "Native" else ("Online" if arm.startswith("Online") or arm.startswith("Combined") else "Baseline"),
+            "type": _arm_row_type(arm),
             "n": 0,
             "na": True,
             "mse_psnr": None,
@@ -336,7 +373,7 @@ def _aggregate_matrix_arm(
         "model": model,
         "method": arm,
         "arm": arm,
-        "type": "Native" if arm == "Native" else ("Online" if arm.startswith("Online") or arm.startswith("Combined") else "Baseline"),
+        "type": _arm_row_type(arm),
         "n": len(items),
         "mse_psnr": p_info.get("mse_psnr"),
         "finite_psnr": p_info.get("finite_psnr"),
@@ -537,6 +574,40 @@ def _render_matrix_tex(
 def _write_main_matrix(
     run_dir: Path, shards: dict[str, dict[str, Any]]
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    # Collect eligible H11 Final36 / Val12 / R=5 rows without altering legacy MAIN_TABLE_ARMS when absent
+    h11_final_by_model: dict[str, list[dict[str, Any]]] = {m: [] for m in MAIN_TABLE_MODELS}
+    h11_val_by_model: dict[str, list[dict[str, Any]]] = {m: [] for m in MAIN_TABLE_MODELS}
+    h11_r5_by_model: dict[str, list[dict[str, Any]]] = {m: [] for m in MAIN_TABLE_MODELS}
+    for sid, obj in sorted(shards.items()):
+        if not (_is_h11_shard(sid) and isinstance(obj, dict) and obj.get("status") in (None, "ok")):
+            continue
+        shard_model = _normalise_model_name(obj.get("model") or obj.get("model_key") or "")
+        sid_low = sid.lower()
+        if "smoke" in sid_low or "cal_scan" in sid_low:
+            continue
+        if isinstance(obj.get("r5_sessions"), list):
+            for r in obj["r5_sessions"]:
+                if isinstance(r, dict):
+                    rm = _normalise_model_name(r.get("model") or shard_model)
+                    if rm in h11_r5_by_model:
+                        h11_r5_by_model[rm].append({**r, "model": rm, "shard": sid})
+        if sid_low.endswith("_val_gate") or str(obj.get("split") or "").lower() == "val12":
+            vr = _rows_from_obj(obj, "val12.rows", "val12_rows", "rows")
+            for r in vr:
+                if not _is_h11_main_eligible(r):
+                    continue
+                rm = _normalise_model_name(r.get("model") or shard_model)
+                if rm in h11_val_by_model:
+                    h11_val_by_model[rm].append({**r, "model": rm, "shard": sid})
+        elif "_f36" in sid_low or str(obj.get("split") or "").lower() == "final36":
+            fr = _rows_from_obj(obj, "final36.rows", "final36_rows", "rows")
+            for r in fr:
+                if not _is_h11_main_eligible(r):
+                    continue
+                rm = _normalise_model_name(r.get("model") or shard_model)
+                if rm in h11_final_by_model:
+                    h11_final_by_model[rm].append({**r, "model": rm, "shard": sid})
+
     q_final = _aligned_final_rows(
         _merge_dedup_rows(
             [
@@ -548,6 +619,7 @@ def _write_main_matrix(
                 _rows_from_obj(shards.get("H6Q_f36_ortho_b"), "rows"),
                 _rows_from_obj(shards.get("H10A_Q_a"), "rows"),
                 _rows_from_obj(shards.get("H10A_Q_b"), "rows"),
+                h11_final_by_model["Qwen-Image-Edit-2509"],
             ],
             _eval_point_arm_key,
         )
@@ -559,6 +631,7 @@ def _write_main_matrix(
                 _rows_from_obj(shards.get("H4BF"), "final36.rows"),
                 _rows_from_obj(shards.get("H6F_ortho"), "final36.rows"),
                 _rows_from_obj(shards.get("H10A_F"), "rows"),
+                h11_final_by_model["FLUX.2-klein-4B"],
             ],
             _eval_point_arm_key,
         )
@@ -570,6 +643,7 @@ def _write_main_matrix(
                 _rows_from_obj(shards.get("H6O_f36_b"), "rows"),
                 _rows_from_obj(shards.get("H10A_O_a"), "rows"),
                 _rows_from_obj(shards.get("H10A_O_b"), "rows"),
+                h11_final_by_model["OmniGen2"],
             ],
             _eval_point_arm_key,
         )
@@ -581,6 +655,7 @@ def _write_main_matrix(
                 _rows_from_obj(shards.get("H9QL_f36_b"), "rows"),
                 _rows_from_obj(shards.get("H10A_QL_a"), "rows"),
                 _rows_from_obj(shards.get("H10A_QL_b"), "rows"),
+                h11_final_by_model["Qwen-Image-Edit-2509-Lightning-8Step"],
             ],
             _eval_point_arm_key,
         )
@@ -591,7 +666,8 @@ def _write_main_matrix(
         "FLUX.2-klein-4B": f_final,
         "OmniGen2": o_final,
     }
-    table1 = _build_matrix_table(final_by_model, MAIN_TABLE_ARMS)
+    eff_table1_arms = _extend_arms(MAIN_TABLE_ARMS, h11_final_by_model)
+    table1 = _build_matrix_table(final_by_model, eff_table1_arms)
     final_pts_by_model = {m: _count_unique_eval_points(rs) for m, rs in final_by_model.items()}
     final_aligned_pts = final_pts_by_model.get("Qwen-Image-Edit-2509") or max(final_pts_by_model.values(), default=0)
 
@@ -602,6 +678,7 @@ def _write_main_matrix(
             _rows_from_obj(shards.get("H5Q_probe"), "rows"),
             _rows_from_obj(shards.get("H10A_Q_a"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H10A_Q_b"), "val12.rows", "rows"),
+            h11_val_by_model["Qwen-Image-Edit-2509"],
         ],
         _eval_point_arm_key,
     )
@@ -611,6 +688,7 @@ def _write_main_matrix(
             _rows_from_obj(shards.get("H4BF"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H6F_ortho"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H10A_F"), "val12.rows", "rows"),
+            h11_val_by_model["FLUX.2-klein-4B"],
         ],
         _eval_point_arm_key,
     )
@@ -619,6 +697,7 @@ def _write_main_matrix(
             _rows_from_obj(shards.get("H6O_val"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H10A_O_a"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H10A_O_b"), "val12.rows", "rows"),
+            h11_val_by_model["OmniGen2"],
         ],
         _eval_point_arm_key,
     )
@@ -627,6 +706,7 @@ def _write_main_matrix(
             _rows_from_obj(shards.get("H9QL_val"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H10A_QL_a"), "val12.rows", "rows"),
             _rows_from_obj(shards.get("H10A_QL_b"), "val12.rows", "rows"),
+            h11_val_by_model["Qwen-Image-Edit-2509-Lightning-8Step"],
         ],
         _eval_point_arm_key,
     )
@@ -636,7 +716,8 @@ def _write_main_matrix(
         "FLUX.2-klein-4B": f_val,
         "OmniGen2": o_val,
     }
-    table2 = _build_matrix_table(val_by_model, MAIN_TABLE_ARMS)
+    eff_table2_arms = _extend_arms(MAIN_TABLE_ARMS, h11_val_by_model)
+    table2 = _build_matrix_table(val_by_model, eff_table2_arms)
     val_pts_by_model = {m: _count_unique_eval_points(rs) for m, rs in val_by_model.items()}
     val_aligned_pts = val_pts_by_model.get("Qwen-Image-Edit-2509") or max(val_pts_by_model.values(), default=0)
 
@@ -684,13 +765,14 @@ def _write_main_matrix(
                 if len({_normalise_arm(r.get("arm")) for r in h6q_r5}) >= 8
                 else [_rows_from_obj(shards.get("H4BQ_val"), "r5_sessions"), h6q_r5]
             )
-            + [_rows_from_obj(shards.get("H10A_Q_a"), "r5_sessions")],
+            + [_rows_from_obj(shards.get("H10A_Q_a"), "r5_sessions"), h11_r5_by_model["Qwen-Image-Edit-2509"]],
             _r5_key,
         ),
         "Qwen-Image-Edit-2509-Lightning-8Step": _merge_dedup_rows(
             [
                 _rows_from_obj(shards.get("H9QL_val"), "r5_sessions"),
                 _rows_from_obj(shards.get("H10A_QL_a"), "r5_sessions"),
+                h11_r5_by_model["Qwen-Image-Edit-2509-Lightning-8Step"],
             ],
             _r5_key,
         ),
@@ -700,18 +782,20 @@ def _write_main_matrix(
                 if len({_normalise_arm(r.get("arm")) for r in h6f_r5}) >= 8
                 else [_rows_from_obj(shards.get("H4BF"), "r5_sessions"), h6f_r5]
             )
-            + [_rows_from_obj(shards.get("H10A_F"), "r5_sessions")],
+            + [_rows_from_obj(shards.get("H10A_F"), "r5_sessions"), h11_r5_by_model["FLUX.2-klein-4B"]],
             _r5_key,
         ),
         "OmniGen2": _merge_dedup_rows(
             [
                 _rows_from_obj(shards.get("H6O_val"), "r5_sessions"),
                 _rows_from_obj(shards.get("H10A_O_a"), "r5_sessions"),
+                h11_r5_by_model["OmniGen2"],
             ],
             _r5_key,
         ),
     }
-    table4 = _build_matrix_table(r5_rows, MAIN_TABLE_ARMS)
+    eff_table4_arms = _extend_arms(MAIN_TABLE_ARMS, h11_r5_by_model)
+    table4 = _build_matrix_table(r5_rows, eff_table4_arms)
 
     def _scale_key(row: dict[str, Any]) -> tuple[Any, Any, Any, str]:
         return (
@@ -986,18 +1070,24 @@ def _write_supplementary_tables(
             arm = _normalise_arm(r.get("arm"))
             by_pt_arm[(pt, arm)] = r
             eval_ids.add(pt)
-        for ours in (
+        present_arms = {_normalise_arm(r.get("arm")) for r in m_rows}
+        dyn_expanded = sorted(a for a in present_arms if a.startswith(("Expanded-Safe", "Expanded-Fast")))
+        s2_ours_list = (
             "Online-PerRef-FullSystem",
             "Online-PerRef-Aging",
             "Combined-Online+CacheDiT",
             "Combined-Online-Aging+CacheDiT",
-        ):
+            *dyn_expanded,
+        )
+        for ours in s2_ours_list:
             if (model, ours) in STRUCTURALLY_NA_MODEL_ARMS:
                 continue
             if ours == "Online-PerRef-Aging":
                 eff_bases: tuple[str, ...] = ("Online-PerRef-FullSystem", *cmp_baselines)
             elif ours == "Combined-Online-Aging+CacheDiT":
                 eff_bases = ("Combined-Online+CacheDiT", *cmp_baselines)
+            elif ours.startswith(("Expanded-Safe", "Expanded-Fast")):
+                eff_bases = ("Online-PerRef-Aging", "Online-PerRef-FullSystem", "Aging-Base50")
             else:
                 eff_bases = cmp_baselines
             for base in eff_bases:
@@ -1688,11 +1778,15 @@ def _fallback_reason_breakdown(items: list[dict[str, Any]]) -> dict[str, int]:
 
 def _aggregate_h11_cal12_arm(model: str, block: str, arm: str, items: list[dict[str, Any]]) -> dict[str, Any]:
     mse_p, fin_p = _psnr_from_rows(items)
+    mv_flags = [bool(r.get("mechanism_valid", True)) for r in items]
+    mv_rate = (sum(1 for ok in mv_flags if ok) / len(mv_flags)) if mv_flags else None
     return {
         "model": model,
         "block": block,
         "arm": arm,
         "n": len(items),
+        "mechanism_valid_rate": mv_rate,
+        "mechanism_valid": (mv_rate is not None and mv_rate > 0.0) if mv_rate is not None else None,
         "n_fresh_steps": _mean_opt([_audit_val(r, "n_fresh_steps") for r in items]),
         "n_within_steps": _mean_opt([_audit_val(r, "n_within_steps") for r in items]),
         "n_cross_steps": _mean_opt([_audit_val(r, "n_cross_steps") for r in items]),
@@ -1843,6 +1937,9 @@ def _summarize_h11_operating_points(
         else:
             e2e_positive_delta = bool(mean_e2e is not None and float(mean_e2e) > 1.0)
 
+        gate_status = next((str(r["gate_status"]) for r in items if r.get("gate_status")), None)
+        mv_flags = [bool(r.get("mechanism_valid", True)) for r in items]
+        mv_rate = (sum(1 for ok in mv_flags if ok) / len(mv_flags)) if mv_flags else None
         out.append(
             {
                 "model": m,
@@ -1850,6 +1947,8 @@ def _summarize_h11_operating_points(
                 "target_tier": target_tier,
                 "downgraded_label": downgraded_label,
                 "honest_label": downgraded_label if downgraded_label is not None else (target_tier or arm),
+                "gate_status": gate_status,
+                "mechanism_valid_rate": mv_rate,
                 "n": len(items),
                 "lpips": mean_lpips,
                 "lpips_ci": lp_ci,
@@ -1906,12 +2005,28 @@ def _build_and_write_h11_expanded_scan(
     val12_rows: list[dict[str, Any]] = []
     final36_rows: list[dict[str, Any]] = []
     frozen_candidates: list[dict[str, Any]] = []
+    h11_r5_sessions: list[dict[str, Any]] = []
+    h11_scale_1024: list[dict[str, Any]] = []
+    h11_swap_spot: list[dict[str, Any]] = []
+    h11_paired_timing_3x: list[dict[str, Any]] = []
+    h11_contact_sheets: dict[str, dict[str, str | None]] = {}
 
     for sid, obj in h11_shards.items():
-        shard_model = _normalise_model_name(obj.get("model") or "")
+        shard_model = _normalise_model_name(obj.get("model") or obj.get("model_key") or "")
 
         def _tag(r: dict[str, Any]) -> dict[str, Any]:
             return {**r, "model": _normalise_model_name(r.get("model") or shard_model), "shard": sid}
+
+        if isinstance(obj.get("r5_sessions"), list):
+            h11_r5_sessions.extend(_tag(r) for r in obj["r5_sessions"] if isinstance(r, dict))
+        if isinstance(obj.get("scale_1024_records"), list):
+            h11_scale_1024.extend(_tag(r) for r in obj["scale_1024_records"] if isinstance(r, dict))
+        if isinstance(obj.get("swap_spot_records"), list):
+            h11_swap_spot.extend(_tag(r) for r in obj["swap_spot_records"] if isinstance(r, dict))
+        if isinstance(obj.get("paired_timing_3x"), list):
+            h11_paired_timing_3x.extend(_tag(r) for r in obj["paired_timing_3x"] if isinstance(r, dict))
+        if isinstance(obj.get("contact_sheets"), dict) and obj["contact_sheets"]:
+            h11_contact_sheets[sid] = {str(k): (str(v) if v is not None else None) for k, v in obj["contact_sheets"].items()}
 
         cal_items: list[Any] | None = None
         if isinstance(obj.get("cal12_all_arms"), list) and obj["cal12_all_arms"]:
@@ -1997,6 +2112,11 @@ def _build_and_write_h11_expanded_scan(
         "frozen_candidates": frozen_candidates,
         "val12_operating_points": val12_ops,
         "final36_operating_points": final36_ops,
+        "r5_sessions": h11_r5_sessions,
+        "scale_1024_records": h11_scale_1024,
+        "swap_spot_records": h11_swap_spot,
+        "paired_timing_3x": h11_paired_timing_3x,
+        "contact_sheets": h11_contact_sheets,
     }
 
     md_lines: list[str] = [
@@ -2013,8 +2133,8 @@ def _build_and_write_h11_expanded_scan(
             [
                 "## Cal12 All Arms (Blocks A–D)",
                 "",
-                "| Model | Block | Arm | N | Fresh/Within/Cross/Refresh | Skipped (Sites/Blocks/LateCFG) | H2D (B) | Bank RAM (B) | PSNR | LPIPS | CLIP-T | CLIP-I | MAC Spd | E2E Spd |",
-                "|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| Model | Block | Arm | N | Mech Valid | Fresh/Within/Cross/Refresh | Skipped (Sites/Blocks/LateCFG) | H2D (B) | Bank RAM (B) | PSNR | LPIPS | CLIP-T | CLIP-I | MAC Spd | E2E Spd |",
+                "|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for a in cal12_all_arms:
@@ -2027,7 +2147,8 @@ def _build_and_write_h11_expanded_scan(
                 for k in ("n_noisy_skipped_sites", "n_noisy_skipped_blocks", "n_late_cfg_skipped_steps")
             )
             md_lines.append(
-                f"| {a.get('model')} | {a.get('block', '')} | {a.get('arm')} | {a.get('n', '—')} | {steps_s} | {skip_s} | "
+                f"| {a.get('model')} | {a.get('block', '')} | {a.get('arm')} | {a.get('n', '—')} | "
+                f"{_fmt_matrix_value(a.get('mechanism_valid_rate'), 2)} | {steps_s} | {skip_s} | "
                 f"{_fmt_matrix_value(a.get('h2d_bytes'), 0)} | {_fmt_matrix_value(a.get('bank_ram_bytes'), 0)} | "
                 f"{_fmt_matrix_value(a.get('psnr'), 2)} | {_fmt_matrix_value(a.get('lpips'), 4)} | "
                 f"{_fmt_matrix_value(a.get('clip_t_cand'), 4)} | {_fmt_matrix_value(a.get('mean_ref_clip_i_cand'), 4)} | "
@@ -2042,8 +2163,8 @@ def _build_and_write_h11_expanded_scan(
             [
                 f"## {split_title} (Honest Naming: Safe <= 0.040, Fast <= 0.050)",
                 "",
-                "| Model | Arm | Target | Downgraded | N | LPIPS [95% CI] | <=0.04 | <=0.05 | Worst LPIPS (Cat) | Paired dLPIPS vs Aging [95% CI] | E2E Spd | E2E+ |",
-                "|---|---|---|---|---:|---|---:|---:|---|---|---:|---|",
+                "| Model | Arm | Target | Downgraded | Gate Status | Mech Valid | N | LPIPS [95% CI] | <=0.04 | <=0.05 | Worst LPIPS (Cat) | Paired dLPIPS vs Aging [95% CI] | E2E Spd | E2E+ |",
+                "|---|---|---|---|---|---:|---:|---|---:|---:|---|---|---:|---|",
             ]
         )
         for op in ops:
@@ -2056,11 +2177,91 @@ def _build_and_write_h11_expanded_scan(
             )
             md_lines.append(
                 f"| {op['model']} | {op['arm']} | {op.get('target_tier') or '—'} | {op.get('downgraded_label') or '—'} | "
+                f"{op.get('gate_status') or '—'} | {_fmt_matrix_value(op.get('mechanism_valid_rate'), 2)} | "
                 f"{op['n']} | {_fmt_ci(op.get('lpips_ci'), digits=4)} | {op.get('lpips_pass_04', '—')} | "
                 f"{op.get('lpips_pass_05', '—')} | {worst_s} | {p_ci_s} | "
                 f"{_fmt_matrix_value(op.get('e2e_speedup'), 3, 'x')} | {op.get('e2e_positive_delta')} |"
             )
         md_lines.append("")
+
+    if h11_r5_sessions:
+        md_lines.extend(
+            [
+                "## H11 R=5 Sessions (0R vs 1R / Handoff+1)",
+                "",
+                "| Model | Case | K | Arm | Base Arm | Variant | Cmp Type | Rounds | Mean LPIPS | Worst LPIPS | Amort Spd | MAC Spd | R0(s) | Bank(MiB) |",
+                "|---|---|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in h11_r5_sessions:
+            md_lines.append(
+                f"| {r.get('model')} | {r.get('case_id')} | {r.get('k_refs', '—')} | {r.get('arm')} | "
+                f"{r.get('r5_base_arm') or '—'} | {r.get('r5_variant') or '—'} | {r.get('r5_comparison_type') or '—'} | "
+                f"{r.get('rounds', '—')} | {_fmt_matrix_value(r.get('mean_lpips'), 4)} | {_fmt_matrix_value(r.get('worst_lpips'), 4)} | "
+                f"{_fmt_matrix_value(r.get('amortized_speedup'), 3, 'x')} | {_fmt_matrix_value(r.get('mac_speedup'), 3, 'x')} | "
+                f"{_fmt_matrix_value(r.get('r0_capture_s'), 2)} | {_fmt_matrix_value(r.get('bank_int8_mib'), 1)} |"
+            )
+        md_lines.append("")
+
+    if h11_scale_1024:
+        md_lines.extend(
+            [
+                "## H11 1024 K=3/4 Scaling (Base50 vs Expanded)",
+                "",
+                "| Model | Case | K | Arm | Status | LPIPS | PSNR | CLIP-T | CLIP-I | MAC Spd | E2E Spd | Bank(MiB) |",
+                "|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in h11_scale_1024:
+            md_lines.append(
+                f"| {r.get('model')} | {r.get('case_id')} | {r.get('k_refs', '—')} | {r.get('arm') or 'Scale1024-Base50'} | "
+                f"`{r.get('status', 'ok')}` | {_fmt_matrix_value(r.get('lpips'), 4)} | {_fmt_matrix_value(r.get('psnr'), 2)} | "
+                f"{_fmt_matrix_value(r.get('clip_t_cand'), 4)} | {_fmt_matrix_value(r.get('mean_ref_clip_i_cand'), 4)} | "
+                f"{_fmt_matrix_value(r.get('mac_speedup'), 3, 'x')} | {_fmt_matrix_value(r.get('e2e_speedup'), 3, 'x')} | "
+                f"{_fmt_matrix_value(r.get('bank_int8_mib'), 1)} |"
+            )
+        md_lines.append("")
+
+    if h11_swap_spot:
+        md_lines.extend(
+            [
+                "## H11 Dynamic Swap Spot Checks",
+                "",
+                "| Model | Swap ID | Dir | Arm | LPIPS | PSNR | Ghost dCLIP | NewRef dCLIP | E2E Spd |",
+                "|---|---|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in h11_swap_spot:
+            md_lines.append(
+                f"| {r.get('model')} | {r.get('swap_id') or r.get('case_id')} | {r.get('direction') or 'tail_swap'} | "
+                f"{r.get('arm')} | {_fmt_matrix_value(r.get('lpips'), 4)} | {_fmt_matrix_value(r.get('psnr'), 2)} | "
+                f"{_fmt_matrix_value(r.get('ghost_dclip'), 4)} | {_fmt_matrix_value(r.get('new_ref_dclip'), 4)} | "
+                f"{_fmt_matrix_value(r.get('e2e_speedup'), 3, 'x')} |"
+            )
+        md_lines.append("")
+
+    if h11_paired_timing_3x or h11_contact_sheets:
+        md_lines.extend(["## H11 3x Interleaved Paired Timing & Visual Contact Sheets", ""])
+        if h11_paired_timing_3x:
+            md_lines.extend(
+                [
+                    "| Model | Case | Repeat | Order | Arm | Total(s) | Denoise(s) | Native(s) | E2E Spd |",
+                    "|---|---|---:|---:|---|---:|---:|---:|---:|",
+                ]
+            )
+            for r in h11_paired_timing_3x:
+                md_lines.append(
+                    f"| {r.get('model')} | {r.get('case_id')} | {r.get('repeat_idx')} | {r.get('order_pos')} | "
+                    f"{r.get('arm')} | {_fmt_matrix_value(r.get('total_request_s'), 4)} | {_fmt_matrix_value(r.get('denoise_s'), 4)} | "
+                    f"{_fmt_matrix_value(r.get('nat_total_s'), 4)} | {_fmt_matrix_value(r.get('e2e_speedup'), 3, 'x')} |"
+                )
+            md_lines.append("")
+        if h11_contact_sheets:
+            md_lines.extend(["| Shard | Bucket | Path |", "|---|---|---|"])
+            for sid_cs, buckets_cs in sorted(h11_contact_sheets.items()):
+                for b_name, b_path in sorted(buckets_cs.items()):
+                    md_lines.append(f"| {sid_cs} | {b_name} | `{b_path or '—'}` |")
+            md_lines.append("")
 
     json_p = run_dir / "expanded_scan_summary.json"
     md_p = run_dir / "expanded_scan_report.md"
