@@ -2223,3 +2223,120 @@ def test_summarizer_h11_main_matrix_integration_and_extra_sections(tmp_path: Pat
     assert "## H11 Dynamic Swap Spot Checks" in exp_md
     assert "## H11 3x Interleaved Paired Timing & Visual Contact Sheets" in exp_md
     assert "Mech Valid" in exp_md and "Gate Status" in exp_md
+
+
+def test_qwen_lightning8_online_cachedit_and_teacache_few_step_skip_eligibility() -> None:
+    from types import SimpleNamespace
+    import torch.nn as nn
+    from h20_suite.naive_baselines import (
+        DBCacheConfig,
+        _build_qwen_online_force_steps,
+        install_qwen_cachedit,
+    )
+    from h20_suite.online_selector import OnlineSelectorConfig
+    from h20_suite.qwen_runtime import build_aging_handoff_qwen_schedule
+
+    cfg_ql = OnlineSelectorConfig(
+        model="qwen",
+        mode="cross",
+        probe_step=2,
+        reuse_start_cross=4,
+        within_anchor_step=3,
+        handoff_age=2,
+        qwen_fallback_mode="late25",
+    )
+    assert _build_qwen_online_force_steps(cfg_ql, 8, include_anchor_and_cross_start=False) == frozenset({2})
+    assert _build_qwen_online_force_steps(cfg_ql, 8, include_anchor_and_cross_start=True) == frozenset({2})
+
+    # Verify 28-step path keeps static expansion untouched
+    cfg_q28 = OnlineSelectorConfig(model="qwen", mode="cross", probe_step=4, reuse_start_cross=15, handoff_age=6)
+    fs_28 = _build_qwen_online_force_steps(cfg_q28, 28, include_anchor_and_cross_start=False)
+    assert {4, 14, 15, 21, 22}.issubset(fs_28)
+
+    mid_computed: list[int] = []
+
+    class _FakeBlock(nn.Module):
+        def __init__(self, idx: int, cur_step_ref: dict[str, int]) -> None:
+            super().__init__()
+            self.idx = idx
+            self.cur_step_ref = cur_step_ref
+
+        def forward(self, hidden_states, encoder_hidden_states, **_kwargs):
+            if self.idx == 1:
+                mid_computed.append(self.cur_step_ref["step"])
+            return encoder_hidden_states + 0.01, hidden_states + 0.1
+
+    def _run_with_schedule(sched: Any, handoff_age: int) -> tuple[list[int], int]:
+        mid_computed.clear()
+        cur = {"step": 0}
+        fake_tf = SimpleNamespace(
+            zero_cond_t=False,
+            img_in=lambda x: x,
+            txt_norm=lambda x: x,
+            txt_in=lambda x: x,
+            time_text_embed=lambda ts, hs, _add: ts,
+            pos_embed=lambda *_a, **_kw: None,
+            transformer_blocks=[_FakeBlock(i, cur) for i in range(3)],
+            norm_out=lambda hs, _t: hs,
+            proj_out=lambda hs: hs,
+        )
+        dc_cfg = DBCacheConfig(fn_blocks=1, bn_blocks=1, max_warmup_steps=2, max_continuous_cached_steps=3, residual_diff_threshold=1.5)
+        cfg_run = OnlineSelectorConfig(model="qwen", mode="cross", probe_step=2, reuse_start_cross=4, handoff_age=handoff_age)
+        force_steps = _build_qwen_online_force_steps(cfg_run, 8, include_anchor_and_cross_start=False)
+        fake_tf.forward = lambda **_kw: None
+
+        def _active_sig() -> Any:
+            s = cur["step"]
+            return (
+                sched.fresh_refs_for_call(s),
+                sched.retired_refs_for_call(s),
+                tuple((rk, kind) for rk, kind, _ in sched.cached_refs_for_call(s, 0)),
+            )
+
+        with install_qwen_cachedit(
+            fake_tf,
+            cfg_spec=dc_cfg,
+            num_steps=8,
+            cfg=False,
+            force_compute_steps=force_steps,
+            force_compute_fn=lambda: bool(sched.within_capture_refs_for_call(cur["step"])),
+            active_sig_fn=_active_sig,
+        ) as dc_stats:
+            hs = torch.ones((1, 8, 4))
+            enc = torch.ones((1, 4, 4))
+            enc_mask = torch.ones((1, 4), dtype=torch.bool)
+            for s in range(8):
+                cur["step"] = s
+                fake_tf.forward(
+                    hidden_states=hs,
+                    encoder_hidden_states=enc,
+                    encoder_hidden_states_mask=enc_mask,
+                    timestep=torch.tensor([float(8 - s) / 8.0]),
+                    img_shapes=[[(1, 2, 2), (1, 2, 2)]],
+                )
+        return list(mid_computed), int(dc_stats.skipped_calls)
+
+    # Case 1: h=2 (steps 4,5 within; 6,7 cross) -> anchor step 3 forced; step 5 eligible and skipped
+    sched_h2 = build_aging_handoff_qwen_schedule(
+        "ql_h2", 2, start_step=4, within_anchor_step=3, handoff_age_by_ref=[2, 2], steps=8, branches=1
+    )
+    assert sched_h2.within_capture_refs_for_call(3) == (0, 1)
+    comp_h2, skips_h2 = _run_with_schedule(sched_h2, handoff_age=2)
+    assert 3 in comp_h2 and 4 in comp_h2 and 6 in comp_h2
+    assert 5 not in comp_h2 and skips_h2 >= 1
+
+    # Case 2: h=1 (step 4 within; 5,6,7 cross) -> step 6 eligible and skipped
+    sched_h1 = build_aging_handoff_qwen_schedule(
+        "ql_h1", 2, start_step=4, within_anchor_step=3, handoff_age_by_ref=[1, 1], steps=8, branches=1
+    )
+    comp_h1, skips_h1 = _run_with_schedule(sched_h1, handoff_age=1)
+    assert 3 in comp_h1 and 5 in comp_h1
+    assert 6 not in comp_h1 and skips_h1 >= 1
+
+    # Case 3: late25 fallback capturing at step 5 -> step 5 MUST be forced compute
+    sched_fb = build_aging_handoff_qwen_schedule(
+        "ql_late25_fb", 2, start_step=6, within_anchor_step=5, handoff_age_by_ref=[2, 2], steps=8, branches=1
+    )
+    assert sched_fb.within_capture_refs_for_call(5) == (0, 1)
+    comp_fb, _ = _run_with_schedule(sched_fb, handoff_age=2)
+    assert 5 in comp_fb

@@ -212,6 +212,7 @@ def install_qwen_cachedit(
     num_steps: int | None = 28,
     cfg: bool = True,
     force_compute_steps: frozenset[int] = frozenset(),
+    force_compute_fn: Callable[[], bool] | None = None,
     active_sig_fn: Callable[[], Any] | None = None,
     noisy_token_count_fn: Callable[[], int | None] | None = None,
     on_skip_callback: Callable[[], None] | None = None,
@@ -308,7 +309,7 @@ def install_qwen_cachedit(
             and tuple(state.cached_mn_hs_res.shape) == tuple(hs.shape)
             and tuple(state.cached_mn_enc_res.shape) == tuple(enc.shape)
         )
-        if state.cnt in force_compute_steps:
+        if state.cnt in force_compute_steps or (force_compute_fn is not None and bool(force_compute_fn())):
             state.total_calls += 1
             state.continuous_cached = 0
             should_compute = True
@@ -2385,6 +2386,11 @@ def _build_qwen_online_force_steps(
     force_steps = {pstep}
     h_ages, refresh_steps = _collect_qwen_aging_and_refresh(cross_cfg, n_steps)
     force_steps.update(refresh_steps)
+    # On few-step distilled models (e.g. 8-step Lightning), static expansion of both
+    # primary and late25 fallback transitions starves CacheDiT/TeaCache of every step.
+    # Live anchor captures and regime transitions are enforced via force_compute_fn & active_sig_fn.
+    if n_steps <= 12:
+        return frozenset(force_steps)
 
     late25_s = 22 if n_steps == TOTAL_STEPS else max(pstep + 1, (3 * n_steps) // 4)
     cand_starts = [int(cross_cfg.reuse_start_cross), late25_s]
@@ -2501,12 +2507,19 @@ def run_qwen_online_plus_cachedit(
             )
             omitted_n2_macs["val"] += int(mn_blocks_q * int(cm["per_block_total"]))
 
+    def _needs_within_capture() -> bool:
+        ctx = getattr(rt, "_active_ctx", None)
+        if ctx is None or ctx.call < 0:
+            return False
+        return bool(ctx.schedule.within_capture_refs_for_call(ctx.call))
+
     with install_qwen_cachedit(
         rt.model,
         cfg_spec=dbcache_cfg,
         num_steps=int(num_steps),
         cfg=cfg_enabled,
         force_compute_steps=force_steps,
+        force_compute_fn=_needs_within_capture,
         active_sig_fn=_active_sig,
         noisy_token_count_fn=_noisy_tok,
         on_skip_callback=_on_skip,
@@ -2610,6 +2623,12 @@ def run_qwen_online_plus_teacache(
             )
             omitted_n2_macs["val"] += int(n_blocks_q * int(cm["per_block_total"]))
 
+    def _needs_within_capture() -> bool:
+        ctx = getattr(rt, "_active_ctx", None)
+        if ctx is None or ctx.call < 0:
+            return False
+        return bool(ctx.schedule.within_capture_refs_for_call(ctx.call))
+
     with install_qwen_teacache(
         rt.model,
         rel_l1_thresh=eff_thresh,
@@ -2637,7 +2656,7 @@ def run_qwen_online_plus_teacache(
                     state.prev_residual = None
                     state.accumulated_rel_l1 = 0.0
                 last_sig_by_branch[branch] = cur_sig
-            if state is not None and step_idx in force_steps:
+            if state is not None and (step_idx in force_steps or _needs_within_capture()):
                 state.prev_residual = None
                 state.accumulated_rel_l1 = 0.0
             prev_skipped = state.skipped_calls if state is not None else 0

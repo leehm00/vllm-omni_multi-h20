@@ -1833,22 +1833,36 @@ def _run_h11_smoke(cfg: dict[str, Any]) -> dict[str, Any]:
                 else:
                     dc_smoke = DBCacheConfig(
                         fn_blocks=1, bn_blocks=0, max_warmup_steps=(2 if meta.n_steps == 8 else 4),
-                        max_continuous_cached_steps=3, residual_diff_threshold=0.50,
+                        max_continuous_cached_steps=3,
+                        residual_diff_threshold=(1.50 if meta.n_steps == 8 else 0.50),
                     )
                     _, st_cd, _ = _execute_arm_on_shared_asset(
                         bundle, asset, arm_name=f"Smoke3-N2-CacheDiT-{model}",
                         arm_spec={"kind": "online_cond", "selector_cfg": base_sel_n2.to_dict(), "n2_kind": "cachedit", "cachedit_cfg": dc_smoke.to_dict()},
                         lpips_m=lpips_m, clip_m=clip_m, eval_id=f"smoke3_n2_cd_{model}",
                     )
-                    cd_skips = int((st_cd.get("cachedit_stats") or {}).get("skipped_calls", 0))
-                    assert cd_skips > 0, f"[{model}] Smoke 3 N2 CacheDiT skipped_calls == 0"
+                    cd_stats = st_cd.get("cachedit_stats") or {}
+                    cd_skips = int(cd_stats.get("skipped_calls", 0))
+                    assert cd_skips > 0, (
+                        f"[{model}] Smoke 3 N2 CacheDiT skipped_calls == 0: "
+                        f"cachedit_stats={cd_stats}, online_decision={st_cd.get('online_decision')}"
+                    )
                     _, st_tc, _ = _execute_arm_on_shared_asset(
                         bundle, asset, arm_name=f"Smoke3-N2-TeaCache-{model}",
-                        arm_spec={"kind": "online_cond", "selector_cfg": base_sel_n2.to_dict(), "n2_kind": "teacache", "teacache_thresh": 0.45},
+                        arm_spec={
+                            "kind": "online_cond",
+                            "selector_cfg": base_sel_n2.to_dict(),
+                            "n2_kind": "teacache",
+                            "teacache_thresh": (1.50 if meta.n_steps == 8 else 0.45),
+                        },
                         lpips_m=lpips_m, clip_m=clip_m, eval_id=f"smoke3_n2_tc_{model}",
                     )
-                    tc_skips = int((st_tc.get("teacache_stats") or {}).get("skipped_calls", 0))
-                    assert tc_skips > 0, f"[{model}] Smoke 3 N2 TeaCache skipped_calls == 0"
+                    tc_stats = st_tc.get("teacache_stats") or {}
+                    tc_skips = int(tc_stats.get("skipped_calls", 0))
+                    assert tc_skips > 0, (
+                        f"[{model}] Smoke 3 N2 TeaCache skipped_calls == 0: "
+                        f"teacache_stats={tc_stats}, online_decision={st_tc.get('online_decision')}"
+                    )
                     s3_info["n2_cachedit_skipped_calls"] = cd_skips
                     s3_info["n2_teacache_skipped_calls"] = tc_skips
 
@@ -2899,7 +2913,18 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                                 "mean_e2e_speedup": round(float(statistics.mean(float(r["e2e_speedup"]) for r in d2_rows)), 4),
                             }
                         )
-                    tc_threshs = (0.10, 0.20) if mode == "smoke" else (0.06, 0.10, 0.16, 0.24)
+                    if meta.n_steps == 8:
+                        tc_base = max(0.15, float(bundle.get("tc_cons", 0.30)))
+                        tc_threshs = tuple(
+                            sorted(
+                                {
+                                    round(tc_base * m, 4)
+                                    for m in ((0.8, 1.4) if mode == "smoke" else (0.6, 1.0, 1.4, 1.8))
+                                }
+                            )
+                        )
+                    else:
+                        tc_threshs = (0.10, 0.20) if mode == "smoke" else (0.06, 0.10, 0.16, 0.24)
                     for th in tc_threshs:
                         arm_lbl = f"D2-TeaCache-t{th}"
                         spec_tc = {"kind": "online_cond", "selector_cfg": base50_cfg.to_dict(), "n2_kind": "teacache", "teacache_thresh": th}
