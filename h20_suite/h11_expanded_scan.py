@@ -1487,7 +1487,7 @@ def _execute_arm_on_shared_asset(
                 if "noisy_skip_mode" in sig_p:
                     flux2_kw["noisy_skip_mode"] = str(arm_spec.get("flux2_noisy_skip_mode", "sliced_noisy_delta"))
                 if "assert_noisy_skip_executed" in sig_p:
-                    flux2_kw["assert_noisy_skip_executed"] = bool(arm_spec.get("assert_noisy_skip_executed", True))
+                    flux2_kw["assert_noisy_skip_executed"] = bool(arm_spec.get("assert_noisy_skip_executed", False))
             if nctrl is not None and "noisy_ffn_ctrl" in inspect.signature(run_flux2_request).parameters:
                 flux2_kw["noisy_ffn_ctrl"] = nctrl
             res = run_flux2_request(rt, **flux2_kw)
@@ -2831,7 +2831,7 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                             "flux2_noisy_reuse_steps": [3],
                             "flux2_record_step": 2,
                             "flux2_noisy_skip_mode": "whole_block_when_no_active_refs",
-                            "assert_noisy_skip_executed": True,
+                            "assert_noisy_skip_executed": False,
                         }
                         d2_rows = _eval_arm_all_cases(
                             arm_lbl, spec_f, block="D",
@@ -2860,7 +2860,7 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                         "flux2_noisy_reuse_steps": [3],
                         "flux2_record_step": 2,
                         "flux2_noisy_skip_mode": "sliced_noisy_delta",
-                        "assert_noisy_skip_executed": True,
+                        "assert_noisy_skip_executed": False,
                     }
                     qsim_rows = _eval_arm_all_cases(
                         qsim_lbl, qsim_spec, block="D",
@@ -3032,9 +3032,9 @@ def _run_h11_cal_scan(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
                     else:
                         c_sel = dict(c_spec["selector_cfg"])
 
-                    # Joint: Cond + D2
+                    # Joint: Cond + D2 (never inherit hard per-case assert_noisy_skip_executed into multi-case online eval)
                     d2_spec = dict(winning_d2["arm_spec"])
-                    joint_d2_spec = {**d2_spec, "selector_cfg": c_sel}
+                    joint_d2_spec = {**d2_spec, "selector_cfg": c_sel, "assert_noisy_skip_executed": False}
                     j_lbl = f"D4-{c_tag}+D2"
                     j_rows = _eval_arm_all_cases(
                         j_lbl, joint_d2_spec, block="D",
@@ -3732,7 +3732,6 @@ def _derive_minimal_ablations(
                 "flux2_noisy_reuse_steps",
                 "flux2_record_step",
                 "flux2_noisy_skip_mode",
-                "assert_noisy_skip_executed",
             ):
                 if nk in spec:
                     noisy_only_spec[nk] = spec[nk]

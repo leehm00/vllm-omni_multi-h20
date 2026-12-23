@@ -2340,3 +2340,107 @@ def test_qwen_lightning8_online_cachedit_and_teacache_few_step_skip_eligibility(
     assert sched_fb.within_capture_refs_for_call(5) == (0, 1)
     comp_fb, _ = _run_with_schedule(sched_fb, handoff_age=2)
     assert 5 in comp_fb
+
+
+def test_h11_flux2_execute_arm_defaults_non_crashing_on_active_refs_blocked(monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+    import h20_suite.h11_expanded_scan as h11
+    from h20_suite.metrics import OfflineClipImageMetric, OfflineLpipsMetric
+    from h20_suite.online_selector import OnlineSelectorConfig
+
+    seen_flags: list[bool] = []
+
+    def _fake_flux2_request(
+        _rt: Any,
+        *,
+        noisy_skip_mode: str = "sliced_noisy_delta",
+        assert_noisy_skip_executed: bool = False,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        seen_flags.append(bool(assert_noisy_skip_executed))
+        audit = {
+            "noisy_skip_mode": noisy_skip_mode,
+            "compute_skip_executed": False,
+            "active_refs_blocked_skips": 8,
+            "executed_block_skips": 0,
+            "executed_ffn_skips": 0,
+        }
+        return {
+            "image": Image.new("RGB", (8, 8)),
+            "timings": {"total_request_s": 1.0, "denoise_s": 0.9},
+            "theoretical_macs_speedup": 1.2,
+            "noisy_skip_audit": audit,
+            "action_audit": {"noisy_skip_audit": audit},
+            "online_decision": {"fallback_mode": "none", "reuse_refs": [0], "fresh_refs": [1]},
+        }
+
+    monkeypatch.setattr(h11, "run_flux2_request", _fake_flux2_request)
+    monkeypatch.setattr(h11, "make_gpu_observer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(h11, "clean_cuda", lambda *_a, **_kw: None)
+
+    meta = h11._model_meta("flux2", 20)
+    sel_cfg = OnlineSelectorConfig(
+        model="flux2", mode="cross", probe_step=meta.default_probe_step, probe_layers=meta.probe_layers,
+        reuse_start_cross=meta.base_s0, within_anchor_step=max(0, meta.base_s0 - 1), handoff_age=1,
+    )
+    bundle = {
+        "model": "flux2",
+        "meta": meta,
+        "rt": SimpleNamespace(transformer=SimpleNamespace(single_transformer_blocks=[object()] * 20)),
+        "dev": torch.device("cpu"),
+        "h_cal": 1,
+        "cross_cfg": sel_cfg,
+    }
+    asset = {
+        "case": {"id": "c0", "category": "multi_object", "reference_count": 2},
+        "imgs": [Image.new("RGB", (8, 8)), Image.new("RGB", (8, 8))],
+        "hashes": ["h0", "h1"],
+        "k_refs": 2,
+        "fe": None,
+        "bank": None,
+        "sketches": {meta.default_probe_step: None},
+        "prompt": "test prompt",
+        "seed": 1,
+        "ch": 8,
+        "cw": 8,
+        "nat_im": Image.new("RGB", (8, 8)),
+        "nat_tot": 1.2,
+        "nat_den": 1.1,
+        "nat_ct": None,
+        "nat_ci": None,
+    }
+    lpips_m = OfflineLpipsMetric(enabled=False)
+    clip_m = OfflineClipImageMetric(None)
+
+    base_spec = {
+        "kind": "online_cond",
+        "selector_cfg": sel_cfg.to_dict(),
+        "flux2_noisy_skip_blocks": list(range(12, 20)),
+        "flux2_noisy_reuse_steps": [3],
+        "flux2_record_step": 2,
+        "flux2_noisy_skip_mode": "whole_block_when_no_active_refs",
+    }
+    # 1. Default omitted -> False (no crash), row records mechanism_valid=False
+    _, _, row = h11._execute_arm_on_shared_asset(
+        bundle, asset, arm_name="D4-CondSafe+D2", arm_spec=base_spec,
+        lpips_m=lpips_m, clip_m=clip_m, eval_id="c0_r1",
+    )
+    assert seen_flags[-1] is False
+    assert row["mechanism_valid"] is False
+    assert row["mechanism_invalid_reason"] == "n2_flux2_zero_compute_skips"
+
+    # 2. Explicit True (Smoke 3) -> forwarded as True
+    h11._execute_arm_on_shared_asset(
+        bundle, asset, arm_name="Smoke3-N2-flux2",
+        arm_spec={**base_spec, "assert_noisy_skip_executed": True},
+        lpips_m=lpips_m, clip_m=clip_m, eval_id="smoke3_n2_flux2",
+    )
+    assert seen_flags[-1] is True
+
+    # 3. _derive_minimal_ablations never propagates assert_noisy_skip_executed
+    abls = h11._derive_minimal_ablations(
+        bundle,
+        [{"target_label": "Expanded-Fast", "arm_spec": {**base_spec, "assert_noisy_skip_executed": True}}],
+    )
+    noisy_abl = next(spec for name, spec in abls if "NoisyOnly" in name)
+    assert "assert_noisy_skip_executed" not in noisy_abl
