@@ -3691,7 +3691,7 @@ def _run_h11_val_gate(cfg: dict[str, Any], *, model: str) -> dict[str, Any]:
             )
     assert len(cal_cands) <= 3
 
-    val_all = load_multiref_bundle("multiref_val12")["cases"]
+    val_all = load_multiref_bundle("multiref_holdout12")["cases"]
     val_cases = _select_stratified_cal_cases(val_all, mode="smoke", n_formal=2) if mode == "smoke" else list(val_all)
     n_p = 1 if mode == "smoke" else 2
     lpips_m = OfflineLpipsMetric(enabled=True)

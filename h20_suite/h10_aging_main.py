@@ -632,7 +632,7 @@ def _run_qwen_like_aging(
     h_cal_disk, h_src, h_sel = resolve_frozen_handoff_age(model_tag, cfg, out_dir)
 
     cal_all = load_multiref_bundle("multiref_cal12")["cases"]
-    val_all = load_multiref_bundle("multiref_val12")["cases"]
+    val_all = load_multiref_bundle("multiref_holdout12")["cases"]
     f36_all = load_multiref_bundle("multiref_final36")["cases"]
     f36_cases = _slice_cases(f36_all, cfg.get("f36_slice"), mode=mode, smoke_limit=2)
     val_cases = _slice_cases(val_all, cfg.get("val_slice"), mode=mode, smoke_limit=1)
@@ -1014,7 +1014,7 @@ def _run_omnigen2_aging(cfg: dict[str, Any]) -> dict[str, Any]:
 
     h_cal_disk, h_src, h_sel = resolve_frozen_handoff_age("omnigen2", cfg, out_dir)
     cal_all = load_multiref_bundle("multiref_cal12")["cases"]
-    val_all = load_multiref_bundle("multiref_val12")["cases"]
+    val_all = load_multiref_bundle("multiref_holdout12")["cases"]
     f36_all = load_multiref_bundle("multiref_final36")["cases"]
     f36_cases = _slice_cases(f36_all, cfg.get("f36_slice"), mode=mode, smoke_limit=2)
     val_cases = _slice_cases(val_all, cfg.get("val_slice"), mode=mode, smoke_limit=1)
@@ -1385,7 +1385,7 @@ def _run_flux2_aging(cfg: dict[str, Any]) -> dict[str, Any]:
     h_cal_disk, h_src, h_sel = resolve_frozen_handoff_age("flux2", cfg, out_dir)
 
     cal_all = load_multiref_bundle("multiref_cal12")["cases"]
-    val_all = load_multiref_bundle("multiref_val12")["cases"]
+    val_all = load_multiref_bundle("multiref_holdout12")["cases"]
     f36_all = load_multiref_bundle("multiref_final36")["cases"]
     f36_cases = _slice_cases(f36_all, cfg.get("f36_slice"), mode=mode, smoke_limit=2)
     val_cases = _slice_cases(val_all, cfg.get("val_slice"), mode=mode, smoke_limit=1)

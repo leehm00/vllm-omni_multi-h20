@@ -2537,3 +2537,18 @@ def test_pinned_alloc_oom_fallback_and_streaming_case_bank_lifecycle(monkeypatch
             raise ValueError("boom")
     assert asset["bank"] is None
     assert created_banks[1].entries == {}
+
+
+def test_val12_bundle_name_and_holdout12_alias() -> None:
+    from h20_suite.common import load_multiref_bundle
+
+    h12 = load_multiref_bundle("multiref_holdout12")["cases"]
+    v12_alias = load_multiref_bundle("multiref_val12")["cases"]
+    assert len(h12) == 12 and len(v12_alias) == 12
+    assert [c["id"] for c in h12] == [c["id"] for c in v12_alias]
+    for c in h12:
+        assert c.get("p1_prompt") and c.get("s1_prompt") and c.get("s2_prompt")
+
+    for rel in ("h20_suite/h11_expanded_scan.py", "h20_suite/h10_aging_main.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert '"multiref_val12"' not in src, f"Unexpected stale multiref_val12 reference in {rel}"

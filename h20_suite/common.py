@@ -61,6 +61,8 @@ def open_rgb(path: Path) -> Image.Image:
 def load_multiref_bundle(bundle_name: str, *, assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
     """Load ``multiref_dev6`` or ``multiref_holdout12`` with opened RGB images & SHA-256."""
     root = assets_root / bundle_name
+    if bundle_name == "multiref_val12" and not root.exists():
+        root = assets_root / "multiref_holdout12"
     reg = json.loads((root / "REGISTRATION.json").read_text(encoding="utf-8"))
     cases: list[dict[str, Any]] = []
     for raw_c in reg["cases"]:
