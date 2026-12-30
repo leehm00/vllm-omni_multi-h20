@@ -91,6 +91,27 @@ SHARD_SPECS: dict[str, tuple[str, dict[str, Any]]] = {
     "H11QL_f36_a": ("h20_suite.h11_expanded_scan", {"model": "qwen_lightning8", "phase": "final36", "case_slice": [0, 18], "run_extras": True}),
     "H11QL_f36_b": ("h20_suite.h11_expanded_scan", {"model": "qwen_lightning8", "phase": "final36", "case_slice": [18, 36], "run_extras": False}),
     "H11F_f36": ("h20_suite.h11_expanded_scan", {"model": "flux2", "phase": "final36", "case_slice": [0, 36], "run_extras": True}),
+    # v2.9 External Multi-Ref Baselines & Native-Resolution Suite (H12)
+    "H12_smoke": ("h20_suite.h12_multiref_baselines", {"phase": "smoke"}),
+    "H12Q_refadapt_cal": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "refadapt", "phase": "cal"}),
+    "H12QL_refadapt_cal": ("h20_suite.h12_multiref_baselines", {"model": "qwen_lightning8", "method": "refadapt", "phase": "cal"}),
+    "H12F_topi_cal": ("h20_suite.h12_multiref_baselines", {"model": "flux2", "method": "topi", "phase": "cal"}),
+    "H12Q_topi_cal": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "topi", "phase": "cal"}),
+    "H12QL_topi_cal": ("h20_suite.h12_multiref_baselines", {"model": "qwen_lightning8", "method": "topi", "phase": "cal"}),
+    "H12Q_cacheedit_cal": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "cacheedit", "phase": "cal"}),
+    "H12Q_refadapt_val": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "refadapt", "phase": "val"}),
+    "H12Q_refadapt_f36_a": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "refadapt", "phase": "f36", "case_slice": [0, 18]}),
+    "H12Q_refadapt_f36_b": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "refadapt", "phase": "f36", "case_slice": [18, 36]}),
+    "H12QL_refadapt_eval": ("h20_suite.h12_multiref_baselines", {"model": "qwen_lightning8", "method": "refadapt", "phase": "eval"}),
+    "H12F_topi_eval": ("h20_suite.h12_multiref_baselines", {"model": "flux2", "method": "topi", "phase": "eval"}),
+    "H12Q_topi_val": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "topi", "phase": "val"}),
+    "H12Q_topi_f36_a": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "topi", "phase": "f36", "case_slice": [0, 18]}),
+    "H12Q_topi_f36_b": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "topi", "phase": "f36", "case_slice": [18, 36]}),
+    "H12QL_topi_eval": ("h20_suite.h12_multiref_baselines", {"model": "qwen_lightning8", "method": "topi", "phase": "eval"}),
+    "H12Q_cacheedit_val": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "cacheedit", "phase": "val"}),
+    "H12Q_cacheedit_f36_a": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "cacheedit", "phase": "f36", "case_slice": [0, 18]}),
+    "H12Q_cacheedit_f36_b": ("h20_suite.h12_multiref_baselines", {"model": "qwen", "method": "cacheedit", "phase": "f36", "case_slice": [18, 36]}),
+    "H12Q21_native_kv": ("h20_suite.h12_multiref_baselines", {"model": "qwen21", "method": "qwen21", "phase": "eval"}),
 }
 
 

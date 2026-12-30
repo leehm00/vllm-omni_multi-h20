@@ -1049,6 +1049,7 @@ def _write_supplementary_tables(
     s2_rows: list[list[Any]] = []
     s2_alignment_mismatches: list[dict[str, Any]] = []
     cmp_baselines = (
+        "Aging-Base50",
         "Cross-WholeBundle",
         "TeaCache-Safe",
         "TeaCache-Conservative",
@@ -1087,7 +1088,7 @@ def _write_supplementary_tables(
             elif ours == "Combined-Online-Aging+CacheDiT":
                 eff_bases = ("Combined-Online+CacheDiT", *cmp_baselines)
             elif ours.startswith(("Expanded-Safe", "Expanded-Fast")):
-                eff_bases = ("Online-PerRef-Aging", "Online-PerRef-FullSystem", "Aging-Base50")
+                eff_bases = tuple(dict.fromkeys(("Online-PerRef-Aging", "Online-PerRef-FullSystem", "Aging-Base50", *cmp_baselines)))
             else:
                 eff_bases = cmp_baselines
             for base in eff_bases:
@@ -1101,16 +1102,17 @@ def _write_supplementary_tables(
                     rb = by_pt_arm.get((pt, base))
                     if ro is None or rb is None:
                         continue
-                    ro_align = (str(ro.get("case_id", "")), _infer_round_idx(ro), ro.get("seed"))
-                    rb_align = (str(rb.get("case_id", "")), _infer_round_idx(rb), rb.get("seed"))
-                    if ro_align != rb_align:
+                    ro_cid, ro_r, ro_s = str(ro.get("case_id", "")), _infer_round_idx(ro), ro.get("seed")
+                    rb_cid, rb_r, rb_s = str(rb.get("case_id", "")), _infer_round_idx(rb), rb.get("seed")
+                    seed_ok = (ro_s is None) or (rb_s is None) or (ro_s == rb_s)
+                    if (ro_cid, ro_r) != (rb_cid, rb_r) or not seed_ok:
                         s2_alignment_mismatches.append(
                             {
                                 "model": model,
                                 "comparison": f"{ours} vs {base}",
                                 "eval_id": str(pt),
-                                "ours_key": [ro_align[0], ro_align[1], ro_align[2]],
-                                "base_key": [rb_align[0], rb_align[1], rb_align[2]],
+                                "ours_key": [ro_cid, ro_r, ro_s],
+                                "base_key": [rb_cid, rb_r, rb_s],
                             }
                         )
                         continue
@@ -1623,6 +1625,9 @@ def _normalise_model_name(model: Any) -> str:
         "qwen": "Qwen-Image-Edit-2509",
         "qwen-lightning8": "Qwen-Image-Edit-2509-Lightning-8Step",
         "qwen_lightning8": "Qwen-Image-Edit-2509-Lightning-8Step",
+        "qwen-2509-lightning-8step": "Qwen-Image-Edit-2509-Lightning-8Step",
+        "qwen-image-2.1": "Qwen-Image-2.1",
+        "qwen21": "Qwen-Image-2.1",
         "flux2-klein-4b": "FLUX.2-klein-4B",
         "flux2": "FLUX.2-klein-4B",
         "omnigen2": "OmniGen2",
@@ -1631,6 +1636,10 @@ def _normalise_model_name(model: Any) -> str:
 
 def _is_h11_shard(sid: str) -> bool:
     return sid.startswith(("H11_", "H11Q_", "H11O_", "H11QL_", "H11F_"))
+
+
+def _is_h12_shard(sid: str) -> bool:
+    return sid.startswith("H12")
 
 
 def _discover_and_load_shards(
@@ -1662,17 +1671,21 @@ def _discover_and_load_shards(
         *V2_7_AGING_MAIN_SHARDS,
     ]
     h11_sids_set: set[str] = set()
+    h12_sids_set: set[str] = set()
     for d in search_dirs:
         if not d.is_dir():
             continue
         try:
             for sub in d.iterdir():
-                if sub.is_dir() and _is_h11_shard(sub.name) and (sub / "result.json").is_file():
-                    h11_sids_set.add(sub.name)
+                if sub.is_dir() and (sub / "result.json").is_file():
+                    if _is_h11_shard(sub.name):
+                        h11_sids_set.add(sub.name)
+                    elif _is_h12_shard(sub.name):
+                        h12_sids_set.add(sub.name)
         except OSError:
             continue
 
-    all_sids = [*known_sids, *sorted(h11_sids_set)]
+    all_sids = [*known_sids, *sorted(h11_sids_set), *sorted(h12_sids_set)]
     shards: dict[str, dict[str, Any]] = {}
     provenance: dict[str, str] = {}
     for sid in all_sids:
@@ -1901,6 +1914,7 @@ def _summarize_h11_operating_points(
         for base_arm in ("Online-PerRef-Aging", "Aging-Base50"):
             dlp_c: dict[str, list[float]] = {}
             dsp_c: dict[str, list[float]] = {}
+            seed_missing_paired = 0
             for r in items:
                 pt = r.get("eval_id")
                 if pt is None:
@@ -1908,10 +1922,13 @@ def _summarize_h11_operating_points(
                 rb = by_pt_arm.get((pt, base_arm))
                 if rb is None:
                     continue
-                r_align = (str(r.get("case_id", "")), _infer_round_idx(r), r.get("seed"))
-                rb_align = (str(rb.get("case_id", "")), _infer_round_idx(rb), rb.get("seed"))
-                if r_align != rb_align:
+                r_cid, r_r, r_s = str(r.get("case_id", "")), _infer_round_idx(r), r.get("seed")
+                rb_cid, rb_r, rb_s = str(rb.get("case_id", "")), _infer_round_idx(rb), rb.get("seed")
+                seed_ok = (r_s is None) or (rb_s is None) or (r_s == rb_s)
+                if (r_cid, r_r) != (rb_cid, rb_r) or not seed_ok:
                     continue
+                if (r_s is None) != (rb_s is None):
+                    seed_missing_paired += 1
                 cid = str(r.get("case_id", pt))
                 lo, lb = _numeric(r, "lpips", "mean_lpips"), _numeric(rb, "lpips", "mean_lpips")
                 if lo is not None and lb is not None:
@@ -1923,11 +1940,13 @@ def _summarize_h11_operating_points(
                 paired_dlpip_vs_aging = {
                     "baseline_arm": base_arm,
                     "n": sum(len(v) for v in dlp_c.values()),
+                    "seed_missing_paired_count": seed_missing_paired,
                     "ci": cluster_bootstrap_ci(dlp_c),
                 }
                 paired_de2e_vs_aging = {
                     "baseline_arm": base_arm,
                     "n": sum(len(v) for v in dsp_c.values()),
+                    "seed_missing_paired_count": seed_missing_paired,
                     "ci": cluster_bootstrap_ci(dsp_c),
                 }
                 break
@@ -1937,9 +1956,21 @@ def _summarize_h11_operating_points(
         else:
             e2e_positive_delta = bool(mean_e2e is not None and float(mean_e2e) > 1.0)
 
-        gate_status = next((str(r["gate_status"]) for r in items if r.get("gate_status")), None)
         mv_flags = [bool(r.get("mechanism_valid", True)) for r in items]
         mv_rate = (sum(1 for ok in mv_flags if ok) / len(mv_flags)) if mv_flags else None
+        gate_status = next((str(r["gate_status"]) for r in items if r.get("gate_status")), None)
+        if not gate_status:
+            is_safe_target = "safe" in str(target_tier or arm).lower()
+            if mv_rate is not None and mv_rate <= 0.0:
+                gate_status = "failed_mechanism_invalid"
+            elif mean_lpips is None or not math.isfinite(float(mean_lpips)):
+                gate_status = "unscored"
+            elif float(mean_lpips) <= 0.040 and is_safe_target:
+                gate_status = "passed_safe"
+            elif float(mean_lpips) <= 0.050:
+                gate_status = "passed_fast"
+            else:
+                gate_status = "failed_overcap_diagnostic"
         out.append(
             {
                 "model": m,
@@ -2300,6 +2331,11 @@ def summarize_v2_run_directory(
     expanded_res = _build_and_write_h11_expanded_scan(
         run_dir, shards, final_by_model, val_by_model, provenance=merged_shard_provenance
     )
+    h12_res: dict[str, Any] | None = None
+    if any(_is_h12_shard(s) for s in shards):
+        from h20_suite.h12_multiref_baselines import summarize_h12_run_directory
+
+        h12_res = summarize_h12_run_directory(run_dir)
 
     show_sids = (
         list(ALL_V2_SHARDS)
@@ -2311,6 +2347,7 @@ def summarize_v2_run_directory(
         + (list(ALL_V2_6_SHARDS) if any(s in shards for s in ALL_V2_6_SHARDS) else [])
         + (list(V2_7_AGING_MAIN_SHARDS) if any(s in shards for s in V2_7_AGING_MAIN_SHARDS) else [])
         + sorted(s for s in shards if _is_h11_shard(s))
+        + sorted(s for s in shards if _is_h12_shard(s))
     )
 
     md: list[str] = [
@@ -3109,6 +3146,16 @@ def summarize_v2_run_directory(
             ]
         )
 
+    if h12_res is not None:
+        md.extend(
+            [
+                "## H12: External Multi-Ref Baselines & Native-Resolution Summary",
+                "",
+                f"The H12 baselines report is available in [`H12_BASELINES_SUMMARY.md`](H12_BASELINES_SUMMARY.md) and [`H12_BASELINES_SUMMARY.json`](H12_BASELINES_SUMMARY.json). Shards loaded: `{h12_res.get('shards_loaded', 0)}`.",
+                "",
+            ]
+        )
+
     summary_json = {
         "run_dir": str(run_dir),
         "extra_run_dirs": [str(d) for d in resolved_extras],
@@ -3120,6 +3167,7 @@ def summarize_v2_run_directory(
         "main_matrix": main_matrix,
         "supplementary_tables": supp_tables,
         "expanded_scan": (expanded_res[0] if expanded_res is not None else None),
+        "h12_baselines": h12_res,
     }
     json_path = run_dir / "h20_v2_summary.json"
     md_path = run_dir / "h20_v2_summary.md"
@@ -3140,6 +3188,9 @@ def summarize_v2_run_directory(
     if expanded_res is not None:
         out_paths["expanded_scan_report_md"] = exp_md_p
         out_paths["expanded_scan_summary_json"] = exp_json_p
+    if h12_res is not None:
+        out_paths["h12_summary_md"] = Path(h12_res["summary_md"])
+        out_paths["h12_summary_json"] = Path(h12_res["summary_json"])
     return out_paths
 
 

@@ -13,7 +13,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -297,6 +297,150 @@ def find_imgedit_dataset(override: str | Path | None = None) -> Path | None:
     return _first_existing_dataset_dir(candidates)
 
 
+def find_qwen21_model(override: str | Path | None = None) -> Path | None:
+    """Locate standalone Qwen-Image-2.1 weights offline (requires model_index.json + transformer/config.json)."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_QWEN21_MODEL"),
+        "/data7/homie/models/Qwen-Image-2.1",
+        "/data7/homie/models/Qwen/Qwen-Image-2.1",
+        "/mnt/sda1/models/Qwen-Image-2.1",
+        "/mnt/sdb/models/Qwen-Image-2.1",
+        "/mnt/sdb/homie/models/Qwen/Qwen-Image-2.1",
+    ]
+    for pattern in (
+        "/data7/homie/models/*Qwen-Image-2.1*",
+        "/data7/homie/models/*/*Qwen-Image-2.1*",
+        "/data7/homie/.cache/huggingface/hub/models--*Qwen-Image-2.1*/snapshots/*",
+        "/home/hongmin/.cache/huggingface/hub/models--*Qwen-Image-2.1*/snapshots/*",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(str(item)).expanduser()
+        if p.is_dir() and (p / "model_index.json").is_file() and (p / "transformer" / "config.json").is_file():
+            return p.resolve()
+    return None
+
+
+def find_omnicontext_dataset(override: str | Path | None = None) -> Path | None:
+    """Locate offline OmniContext Arrow dataset directory for native-resolution hydration."""
+    candidates: list[str | Path | None] = [
+        override,
+        os.environ.get("MULTIH20_OMNICONTEXT_DIR"),
+        "/data7/homie/datasets/OmniContext",
+        "/data7/homie/datasets/omnicontext",
+        "/mnt/sda1/datasets/OmniContext",
+        "/home/hongmin/datasets/OmniContext",
+    ]
+    for pattern in (
+        "/data7/homie/datasets/*OmniContext*",
+        "/data7/homie/datasets/*omnicontext*",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(str(item)).expanduser()
+        if not p.is_dir():
+            continue
+        if (p / "data-00000-of-00002.arrow").is_file() or any(p.glob("*.arrow")):
+            return p.resolve()
+    return None
+
+
+def _native_diffusers_qwen21() -> tuple[bool, str, str]:
+    """Read-only check for native ``diffusers.QwenImage21Pipeline`` (returns ``(ok, diffusers_ver, detail)``)."""
+    try:
+        import diffusers
+
+        version = str(getattr(diffusers, "__version__", "unknown"))
+    except Exception as exc:
+        return (False, "unknown", f"diffusers import failed: {exc}")
+    try:
+        from .official_qwen21 import is_official_qwen21_fallback_registered
+
+        if is_official_qwen21_fallback_registered():
+            return (
+                False,
+                version,
+                f"vendored official_qwen21 fallback already registered (diffusers=={version})",
+            )
+    except Exception:
+        pass
+    if hasattr(diffusers, "QwenImage21Pipeline"):
+        return (True, version, f"diffusers=={version} exposes QwenImage21Pipeline")
+    try:
+        from diffusers import QwenImage21Pipeline  # noqa: F401
+
+        return (True, version, f"diffusers=={version} exposes QwenImage21Pipeline")
+    except Exception as exc:
+        return (False, version, f"diffusers=={version} lacks QwenImage21Pipeline ({exc})")
+
+
+def has_diffusers_qwen21() -> tuple[bool, str]:
+    """Read-only check whether native ``diffusers`` OR vendored ``official_qwen21`` fallback is ready."""
+    native_ok, diff_ver, native_msg = _native_diffusers_qwen21()
+    if native_ok:
+        return (True, native_msg)
+    if diff_ver == "unknown":
+        return (False, native_msg)
+    try:
+        from .official_qwen21 import has_transformers_qwen3vl, verify_official_qwen21_manifest
+    except Exception as exc:
+        return (False, f"{native_msg}; official_qwen21 import failed: {exc}")
+    tf_ok, tf_msg = has_transformers_qwen3vl()
+    if not tf_ok:
+        return (False, f"{native_msg}; fallback unavailable: {tf_msg}")
+    try:
+        man_ok, man_msg = verify_official_qwen21_manifest()
+    except Exception as exc:
+        return (False, f"{native_msg}; fallback manifest check failed: {exc}")
+    if not man_ok:
+        return (False, f"{native_msg}; fallback unavailable: {man_msg}")
+    return (
+        True,
+        f"vendored official_qwen21 fallback available (diffusers=={diff_ver}, {tf_msg}, {man_msg})",
+    )
+
+
+def ensure_diffusers_qwen21() -> tuple[bool, str]:
+    """Ensure ``diffusers.QwenImage21Pipeline`` is importable, registering vendored fallback if needed."""
+    native_ok, diff_ver, native_msg = _native_diffusers_qwen21()
+    if native_ok:
+        return (True, native_msg)
+    if diff_ver == "unknown":
+        return (False, native_msg)
+    try:
+        from .official_qwen21 import has_transformers_qwen3vl, load_official_qwen21, verify_official_qwen21_manifest
+    except Exception as exc:
+        return (False, f"{native_msg}; official_qwen21 import failed: {exc}")
+    tf_ok, tf_msg = has_transformers_qwen3vl()
+    if not tf_ok:
+        return (False, f"{native_msg}; fallback unavailable: {tf_msg}")
+    try:
+        man_ok, man_msg = verify_official_qwen21_manifest()
+    except Exception as exc:
+        return (False, f"{native_msg}; fallback manifest check failed: {exc}")
+    if not man_ok:
+        return (False, f"{native_msg}; fallback unavailable: {man_msg}")
+    try:
+        load_official_qwen21(skip_checks=True)
+    except Exception as exc:
+        return (False, f"{native_msg}; failed to register official_qwen21 fallback: {exc}")
+    try:
+        import transformers
+
+        tf_ver = str(getattr(transformers, "__version__", "unknown"))
+    except Exception:
+        tf_ver = "unknown"
+    return (
+        True,
+        f"registered vendored official_qwen21 fallback (diffusers=={diff_ver}, transformers=={tf_ver})",
+    )
+
+
 def default_results_root(override: str | Path | None = None) -> Path:
     """Choose default output directory (/data7/homie/data/vllm-omni-multi-h20 on H20, else ./results)."""
     if override:
@@ -314,16 +458,20 @@ def discover_environment(
     *,
     qwen_override: str | Path | None = None,
     qwen_lightning_lora_override: str | Path | None = None,
+    qwen21_override: str | Path | None = None,
     flux2_override: str | Path | None = None,
     omnigen2_override: str | Path | None = None,
     clip_override: str | Path | None = None,
     vlm_judge_override: str | Path | None = None,
     magicbrush_override: str | Path | None = None,
     imgedit_override: str | Path | None = None,
+    omnicontext_override: str | Path | None = None,
     out_override: str | Path | None = None,
 ) -> dict[str, Any]:
     qwen = find_qwen_model(qwen_override)
     ql = find_qwen_lightning_lora(qwen_lightning_lora_override, qwen_model_path=qwen)
+    qwen21 = find_qwen21_model(qwen21_override)
+    qwen21_ok, qwen21_msg = has_diffusers_qwen21()
     flux2 = find_flux2_model(flux2_override)
     omnigen2 = find_omnigen2_model(omnigen2_override)
     clip = find_clip_model(clip_override)
@@ -331,6 +479,7 @@ def discover_environment(
     vlm_judge = find_vlm_judge_model(vlm_judge_override)
     magicbrush = find_magicbrush_dataset(magicbrush_override)
     imgedit = find_imgedit_dataset(imgedit_override)
+    omnicontext = find_omnicontext_dataset(omnicontext_override)
     out_root = default_results_root(out_override)
     ql_check: dict[str, Any] | None = None
     if ql is not None:
@@ -342,6 +491,9 @@ def discover_environment(
         "results_root": str(out_root),
         "qwen_model": str(qwen) if qwen is not None else None,
         "qwen_lightning_lora": str(ql) if ql else None,
+        "qwen21_model": str(qwen21) if qwen21 is not None else None,
+        "diffusers_qwen21_available": bool(qwen21_ok),
+        "diffusers_qwen21_detail": str(qwen21_msg),
         "check_safetensors": {"qwen_lightning_lora": ql_check},
         "flux2_model": str(flux2) if flux2 is not None else None,
         "omnigen2_model": str(omnigen2) if omnigen2 is not None else None,
@@ -350,6 +502,7 @@ def discover_environment(
         "vlm_judge_model": str(vlm_judge) if vlm_judge is not None else None,
         "magicbrush_dataset": str(magicbrush) if magicbrush is not None else None,
         "imgedit_dataset": str(imgedit) if imgedit is not None else None,
+        "omnicontext_dataset": str(omnicontext) if omnicontext is not None else None,
     }
 
 
@@ -486,6 +639,46 @@ def verify_v2_assets(
         "disjoint_keys": len(seen_keys),
         "disjoint_hashes": len(seen_orig_shas),
         "check_safetensors": check_safetensors,
+    }
+
+
+def verify_native_assets(
+    assets_root: Path = ASSETS_ROOT,
+    splits: Sequence[str] = ("multiref_cal12_native", "multiref_holdout12_native", "multiref_final36_native"),
+) -> dict[str, Any]:
+    """Verify SHA-256 of any materialized ``*_native`` bundles without failing if absent."""
+    details: dict[str, Any] = {}
+    all_available = True
+    total_verified = 0
+    for bname in splits:
+        root = assets_root / bname
+        reg_path = root / "REGISTRATION.json"
+        if not reg_path.is_file():
+            all_available = False
+            details[bname] = {"available": False, "cases": 0, "files_verified": 0}
+            continue
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        n_files = 0
+        for case in reg["cases"]:
+            for rec in case["images"]:
+                img_path = root / rec["path"]
+                if not img_path.is_file():
+                    raise FileNotFoundError(f"Missing native asset: {img_path}")
+                digest = _file_sha256(img_path)
+                if digest != rec["sha256"]:
+                    raise ValueError(f"SHA256 mismatch for {img_path}: {digest} != {rec['sha256']}")
+                n_files += 1
+        total_verified += n_files
+        details[bname] = {
+            "available": True,
+            "cases": len(reg["cases"]),
+            "files_verified": n_files,
+            "resolution_mode": reg.get("resolution_mode"),
+        }
+    return {
+        "all_available": bool(all_available),
+        "verified_files": total_verified,
+        "bundles": details,
     }
 
 

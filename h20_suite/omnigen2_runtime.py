@@ -1259,7 +1259,7 @@ class PerRefOmniGen2SCARuntime:
         out: list[torch.Tensor] = []
         with torch.no_grad():
             for im, sha in zip(images, image_hashes):
-                key = (str(sha), self.height, self.width)
+                key = (str(sha), int(im.size[1]), int(im.size[0]))
                 if use_c1_cache and frontend_cache is not None and key in frontend_cache.c1_vae:
                     frontend_cache.c1_hits += 1
                     out.append(frontend_cache.c1_vae[key].to(dev))
@@ -1286,19 +1286,25 @@ class PerRefOmniGen2SCARuntime:
         frontend_cache: OmniGen2ZeroDriftFrontendCache | None,
         use_c2_vit_cache: bool,
         populate_frontend_cache: bool,
+        target_height: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
         t0 = time.perf_counter()
         dev = self.pipe.device
         proc = self.pipe.processor
         mllm = self.pipe.mllm
         max_axis0 = int(self.model.config.axes_lens[0])
-        noisy_h_tok = self.height // (8 * int(self.model.config.patch_size))
+        patch_sz = int(self.model.config.patch_size)
+        eff_h = int(target_height) if target_height is not None else int(self.height)
+        noisy_h_tok = eff_h // (8 * patch_sz)
         n_refs = len(ref_images) if ref_images else 0
-        # Leave generous headroom for RoPE axis-0: max_mllm <= 1024 - (n_refs + 1) * noisy_h_tok - 16
-        budget_tok = max(128, max_axis0 - (n_refs + 1) * max(noisy_h_tok, 64) - 24)
+        ref_h_tok_sum = (
+            sum(max(1, int(im.size[1]) // (8 * patch_sz)) for im in ref_images) if ref_images else 0
+        )
+        # Leave generous headroom for RoPE axis-0 across actual target + per-ref height tokens
+        budget_tok = max(128, max_axis0 - (ref_h_tok_sum + max(noisy_h_tok, 64)) - 24)
         thumb_side = 224 if (n_refs * 66 + 96 <= budget_tok) else 168
 
-        max_allowed_cap = max(16, max_axis0 - (n_refs + 1) * noisy_h_tok - 2)
+        max_allowed_cap = max(16, max_axis0 - (ref_h_tok_sum + noisy_h_tok) - 2)
         if ref_images and len(ref_images) > 0:
             for cand_side in (thumb_side, 112, 56):
                 thumbs = [im.resize((cand_side, cand_side), Image.Resampling.LANCZOS) for im in ref_images]
@@ -2002,13 +2008,31 @@ class PerRefOmniGen2SCARuntime:
         late_cfg_cfg: LateCFGExtrapolationConfig | None = None,
         seed: int = 0,
         uninstrumented: bool = False,
+        height: int | None = None,
+        width: int | None = None,
+        preserve_native_ref_res: bool = False,
     ) -> tuple[Image.Image | None, PreRopeOmniGen2KVBank | None, dict[str, Any]]:
+        from .native_resolution import align_native_wh, resolve_native_canvas
+
         req_t0 = time.perf_counter()
         dev = self.pipe.device
         if dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats(dev)
 
-        proc_imgs = [self._ensure_div16_rgb(im, self.width, self.height) for im in images]
+        if preserve_native_ref_res:
+            nat_w, nat_h = resolve_native_canvas(images, multiple_of=16, max_area=None)
+            out_w = int(width) if width is not None else int(nat_w)
+            out_h = int(height) if height is not None else int(nat_h)
+            out_w = max(16, (out_w // 16) * 16)
+            out_h = max(16, (out_h // 16) * 16)
+            proc_imgs = [
+                self._ensure_div16_rgb(im, *align_native_wh(im.size[0], im.size[1], multiple_of=16, max_area=None))
+                for im in images
+            ]
+        else:
+            out_w = int(width) if width is not None else int(self.width)
+            out_h = int(height) if height is not None else int(self.height)
+            proc_imgs = [self._ensure_div16_rgb(im, out_w, out_h) for im in images]
         hashes = image_hashes if image_hashes is not None else [rgb_sha256(im) for im in proc_imgs]
         k_refs = len(proc_imgs)
         eff_sched = schedule if schedule is not None else build_omnigen2_schedule("Native", k_refs, steps=num_inference_steps)
@@ -2027,6 +2051,7 @@ class PerRefOmniGen2SCARuntime:
             frontend_cache=frontend_cache,
             use_c2_vit_cache=use_c2_vit_cache,
             populate_frontend_cache=populate_frontend_cache,
+            target_height=out_h,
         )
         # Negative prompt is pure-text (kept separate from C2 ViT hash cache)
         neg_key = str(negative_prompt)
@@ -2042,6 +2067,7 @@ class PerRefOmniGen2SCARuntime:
                 frontend_cache=None,
                 use_c2_vit_cache=False,
                 populate_frontend_cache=False,
+                target_height=out_h,
             )
             if (use_c2_vit_cache or populate_frontend_cache) and frontend_cache is not None:
                 frontend_cache._neg_embeds[neg_key] = neg_embeds.detach()
@@ -2050,12 +2076,12 @@ class PerRefOmniGen2SCARuntime:
         frontend_s = time.perf_counter() - req_t0
 
         p = int(self.model.config.patch_size)
-        n_tok_gen = (self.height // (8 * p)) * (self.width // (8 * p))
+        n_tok_gen = (out_h // (8 * p)) * (out_w // (8 * p))
         self.pipe.scheduler.set_timesteps(num_inference_steps, device=dev, num_tokens=n_tok_gen)
         timesteps = self.pipe.scheduler.timesteps
 
         gen = torch.Generator(device=dev).manual_seed(int(seed))
-        latents = torch.randn((1, 16, self.height // 8, self.width // 8), generator=gen, device=dev, dtype=torch.bfloat16)
+        latents = torch.randn((1, 16, out_h // 8, out_w // 8), generator=gen, device=dev, dtype=torch.bfloat16)
 
         cap_set = frozenset(int(c) for c in capture_cross_calls)
         capture_bank = (
@@ -2571,6 +2597,11 @@ class PerRefOmniGen2SCARuntime:
                 "n_out_tokens": n_tok_gen,
                 "per_ref_tokens": ref_tok_list,
                 "n_ref_tokens": sum(ref_tok_list),
+            },
+            "geometry": {
+                "resolution_mode": "native" if preserve_native_ref_res else str(out_h),
+                "target_hw": [int(out_h), int(out_w)],
+                "ref_sizes_wh": [list(im.size) for im in proc_imgs],
             },
             "theoretical_native_macs": th_nat,
             "theoretical_method_macs": eff_th_meth,

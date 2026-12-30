@@ -1765,9 +1765,11 @@ def run_flux2_request(
     dbcache_stats: Any = None,
     dbcache_force_steps: frozenset[int] = frozenset(),
     uninstrumented: bool = False,
+    preserve_native_ref_res: bool = False,
 ) -> dict[str, Any]:
     """Execute one zero-offload FLUX.2-klein-4B request with selective capture & 4-tier C3 supply."""
     from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu, retrieve_timesteps
+    from .native_resolution import align_native_wh
 
     dev = pipe._execution_device
     if dev.type == "cuda":
@@ -1786,13 +1788,18 @@ def run_flux2_request(
     multiple_of = pipe.vae_scale_factor * 2
     for idx, img in enumerate(images):
         iw, ih = img.size
-        if iw * ih > 1024 * 1024:
-            img_r = pipe.image_processor._resize_to_target_area(img, 1024 * 1024)
-            iw, ih = img_r.size
+        if preserve_native_ref_res:
+            nw, nh = align_native_wh(iw, ih, multiple_of=multiple_of, max_area=None)
+            img_r = img if (nw, nh) == (iw, ih) else img.resize((nw, nh), Image.Resampling.LANCZOS)
+            iw, ih = nw, nh
         else:
-            img_r = img
-        iw = (iw // multiple_of) * multiple_of
-        ih = (ih // multiple_of) * multiple_of
+            if iw * ih > 1024 * 1024:
+                img_r = pipe.image_processor._resize_to_target_area(img, 1024 * 1024)
+                iw, ih = img_r.size
+            else:
+                img_r = img
+            iw = (iw // multiple_of) * multiple_of
+            ih = (ih // multiple_of) * multiple_of
         target_dims.append((ih, iw))
         imgs_to_preprocess.append((idx, img_r, ih, iw))
 
@@ -2408,6 +2415,11 @@ def run_flux2_request(
             "per_ref_tokens": ref_tok_list,
             "n_txt_tokens": int(prompt_embeds.shape[1]),
             "n_out_tokens": image_seq_len,
+        },
+        "geometry": {
+            "resolution_mode": "native" if preserve_native_ref_res else str(height),
+            "target_hw": [int(height), int(width)],
+            "ref_dims_hw": [list(d) for d in target_dims],
         },
         "theoretical_native_macs": mac_nat,
         "theoretical_method_macs": eff_mac_meth,

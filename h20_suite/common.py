@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import gc
+import io
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from typing import Any
 import torch
 from PIL import Image
 
-from .env_paths import ASSETS_ROOT
+from .env_paths import ASSETS_ROOT, find_omnicontext_dataset
 from .metrics import rgb_sha256
 
 
@@ -58,13 +59,127 @@ def open_rgb(path: Path) -> Image.Image:
         return handle.convert("RGB")
 
 
-def load_multiref_bundle(bundle_name: str, *, assets_root: Path = ASSETS_ROOT) -> dict[str, Any]:
-    """Load ``multiref_dev6`` or ``multiref_holdout12`` with opened RGB images & SHA-256."""
+def load_multiref_bundle(
+    bundle_name: str,
+    *,
+    assets_root: Path = ASSETS_ROOT,
+    resolution_mode: str = "512",
+    omnicontext_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load a multiref bundle with opened RGB images & SHA-256.
+
+    When ``resolution_mode == "native"``, loads untouched original images from
+    ``<bundle>_native/`` if present, otherwise hydrates directly from offline
+    OmniContext Arrow files verifying ``original_size`` and ``original_rgb_sha256``.
+    Never silently falls back to downscaled 512^2 assets.
+    """
+    canonical = "multiref_holdout12" if bundle_name == "multiref_val12" else str(bundle_name)
+    mode = str(resolution_mode).strip().lower()
+    if mode not in ("native", "512", "1024"):
+        raise ValueError(f"Invalid resolution_mode {resolution_mode!r}; expected 'native', '512', or '1024'")
+
+    if mode == "native":
+        native_root = assets_root / f"{canonical}_native"
+        if (native_root / "REGISTRATION.json").is_file():
+            reg = json.loads((native_root / "REGISTRATION.json").read_text(encoding="utf-8"))
+            cases: list[dict[str, Any]] = []
+            for raw_c in reg["cases"]:
+                imgs = []
+                for rec in raw_c["images"]:
+                    img_path = native_root / rec["path"]
+                    img = open_rgb(img_path)
+                    if rec.get("original_size") and list(img.size) != list(rec["original_size"]):
+                        raise ValueError(
+                            f"Native size mismatch for {img_path}: {list(img.size)} != {rec['original_size']}"
+                        )
+                    rsha = rgb_sha256(img)
+                    if rec.get("original_rgb_sha256") and rsha != str(rec["original_rgb_sha256"]):
+                        raise ValueError(
+                            f"Native original_rgb_sha256 mismatch for {img_path}: "
+                            f"{rsha} != {rec['original_rgb_sha256']}"
+                        )
+                    imgs.append({**rec, "abs_path": str(img_path), "image": img, "rgb_sha": rsha})
+                cases.append({**raw_c, "images": imgs, "native_resolution_source": "native_assets_dir"})
+            return {
+                "schema": reg.get("schema"),
+                "split": reg.get("split"),
+                "root": str(native_root),
+                "resolution_mode": "native",
+                "native_resolution_source": "native_assets_dir",
+                "cases": cases,
+            }
+
+        omni_dir = find_omnicontext_dataset(omnicontext_dir)
+        src_root = assets_root / canonical
+        if not (src_root / "REGISTRATION.json").is_file():
+            raise FileNotFoundError(f"Missing frozen registration for {canonical}: {src_root / 'REGISTRATION.json'}")
+        if omni_dir is None:
+            raise FileNotFoundError(
+                f"Native-resolution bundle '{canonical}_native' not found under {assets_root} and "
+                "OmniContext Arrow dataset was not found. Either (a) set MULTIH20_OMNICONTEXT_DIR to "
+                "your offline OmniContext directory on H20, or (b) run "
+                "`python scripts/build_native_assets.py --splits cal12,holdout12,final36` where "
+                "OmniContext is mounted and sync assets/multiref_*_native/. Refusing to fall back to 512^2."
+            )
+
+        import pyarrow.ipc as ipc
+
+        reg = json.loads((src_root / "REGISTRATION.json").read_text(encoding="utf-8"))
+        rows_by_arrow: dict[str, set[int]] = {}
+        for raw_c in reg["cases"]:
+            rows_by_arrow.setdefault(str(raw_c["arrow_file"]), set()).add(int(raw_c["row_idx"]))
+        arrow_rows: dict[str, dict[int, tuple[str, list[dict[str, Any]]]]] = {}
+        for af, rset in sorted(rows_by_arrow.items()):
+            ap = omni_dir / af
+            if not ap.is_file():
+                raise FileNotFoundError(f"Missing OmniContext Arrow shard: {ap}")
+            with ap.open("rb") as fh:
+                tbl = ipc.open_stream(fh).read_all()
+            keys = tbl["key"].to_pylist()
+            imgs_col = tbl["input_images"].to_pylist()
+            arrow_rows[af] = {int(ri): (str(keys[ri]), imgs_col[ri]) for ri in rset}
+
+        cases = []
+        for raw_c in reg["cases"]:
+            af = str(raw_c["arrow_file"])
+            ridx = int(raw_c["row_idx"])
+            row_key, raw_imgs = arrow_rows[af][ridx]
+            if row_key != str(raw_c["key"]):
+                raise ValueError(f"OmniContext key mismatch for {raw_c['id']}: {row_key!r} != {raw_c['key']!r}")
+            if len(raw_imgs) != len(raw_c["images"]):
+                raise ValueError(
+                    f"OmniContext image count mismatch for {raw_c['id']}: {len(raw_imgs)} != {len(raw_c['images'])}"
+                )
+            imgs = []
+            for rec, im_rec in zip(raw_c["images"], raw_imgs):
+                pil_orig = Image.open(io.BytesIO(im_rec["bytes"])).convert("RGB")
+                if rec.get("original_size") and list(pil_orig.size) != list(rec["original_size"]):
+                    raise ValueError(
+                        f"OmniContext original_size mismatch for {raw_c['id']} ref {rec['ref_idx']}: "
+                        f"{list(pil_orig.size)} != {rec['original_size']}"
+                    )
+                rsha = rgb_sha256(pil_orig)
+                if rec.get("original_rgb_sha256") and rsha != str(rec["original_rgb_sha256"]):
+                    raise ValueError(
+                        f"OmniContext original_rgb_sha256 mismatch for {raw_c['id']} ref {rec['ref_idx']}: "
+                        f"{rsha} != {rec['original_rgb_sha256']}"
+                    )
+                imgs.append({**rec, "abs_path": str(omni_dir / af), "image": pil_orig, "rgb_sha": rsha})
+            cases.append({**raw_c, "images": imgs, "native_resolution_source": "omnicontext_arrow_direct"})
+        return {
+            "schema": reg.get("schema"),
+            "split": reg.get("split"),
+            "root": str(omni_dir),
+            "resolution_mode": "native",
+            "native_resolution_source": "omnicontext_arrow_direct",
+            "cases": cases,
+        }
+
     root = assets_root / bundle_name
     if bundle_name == "multiref_val12" and not root.exists():
         root = assets_root / "multiref_holdout12"
     reg = json.loads((root / "REGISTRATION.json").read_text(encoding="utf-8"))
-    cases: list[dict[str, Any]] = []
+    cases = []
     for raw_c in reg["cases"]:
         imgs = []
         for rec in raw_c["images"]:

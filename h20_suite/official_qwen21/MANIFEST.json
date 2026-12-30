@@ -1,0 +1,20 @@
+[
+  {
+    "path": "research_runs/crossmodel_noisy_design_20261106_v1/official_qwen21/autoencoder_kl_qwenimage21.py",
+    "url": "https://raw.githubusercontent.com/huggingface/diffusers/8d3c30bfda9b511c00992f40cff4170a5502814d/src/diffusers/models/autoencoders/autoencoder_kl_qwenimage21.py",
+    "sha256": "afb341db5e9d081e568ae4703119d1141d124aaf2fa9c061b3d4eb80ce73c15b",
+    "bytes": 58214
+  },
+  {
+    "path": "research_runs/crossmodel_noisy_design_20261106_v1/official_qwen21/transformer_qwenimage21.py",
+    "url": "https://raw.githubusercontent.com/huggingface/diffusers/8d3c30bfda9b511c00992f40cff4170a5502814d/src/diffusers/models/transformers/transformer_qwenimage21.py",
+    "sha256": "0eb0555e21ca93195e1fe9389113cafbf0e8822f6454c3001cebb3d21521ebd7",
+    "bytes": 47103
+  },
+  {
+    "path": "research_runs/crossmodel_noisy_design_20261106_v1/official_qwen21/pipeline_qwenimage21.py",
+    "url": "https://raw.githubusercontent.com/huggingface/diffusers/8d3c30bfda9b511c00992f40cff4170a5502814d/src/diffusers/pipelines/qwenimage21/pipeline_qwenimage21.py",
+    "sha256": "6985b2f1f25e8dd09ef85c867ebcad184b981f10c0b4f80757ca9cc135b8fa5e",
+    "bytes": 42067
+  }
+]

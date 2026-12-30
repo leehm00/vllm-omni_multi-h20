@@ -110,3 +110,31 @@ bash scripts/run_h20_qwen_lightning8.sh --mode smoke
 # 3. Full formal H9QL matrix
 bash scripts/run_h20_qwen_lightning8.sh --mode formal
 ```
+
+## H12 External Multi-Ref Baselines & Native-Resolution Suite (`RefAdapt-DiT`, `ToPi`, `CacheEdit`, `Qwen-Image-2.1`)
+
+Evaluates modern multi-reference external baselines at untouched **native resolution** (`--resolution-mode native`, hydrating from `assets/multiref_*_native` or `MULTIH20_OMNICONTEXT_DIR` without downscaling to `512^2`):
+- **RefAdapt-DiT** (`RefAdapt-Within` & `RefAdapt-Within+Cross`) on `Qwen-Image-Edit-2509` and `Qwen-Image-Edit-2509-Lightning-8Step`.
+- **ToPi** (`ToPi` vs matched-budget `Uniform-Downsample`) on `FLUX.2-klein-4B`, `Qwen-Image-Edit-2509`, and `Qwen-Image-Edit-2509-Lightning-8Step`.
+- **CacheEdit** (`R1 -> R2` single-ref sanity + multi-ref local/scene-change) on `Qwen-Image-Edit-2509`.
+- **Qwen-Image-2.1 Native KV** (`Qwen21-NoKV`, `Qwen21-NativeKV`, `Qwen21-CrossRoundPrefixKV`, and head vs tail swap-prefix probe) with graceful skip if weights or `diffusers.QwenImage21Pipeline` are unavailable.
+
+```bash
+# 0. Optional: materialize native-resolution asset bundles from OmniContext Arrow shards
+python scripts/build_native_assets.py --splits cal12,holdout12,final36
+
+# 1. CPU preflight check (verifies frozen/native assets, OmniContext, Qwen-2.1 availability, and idle GPUs)
+bash scripts/run_h20_h12_baselines.sh --dry-run --check-inputs
+
+# 2. Fast 1-case native-resolution GPU smoke
+bash scripts/run_h20_h12_baselines.sh --mode smoke
+
+# 3. Full formal H12 suite (20 shards: H12_smoke -> Stage 1 Cal12 including H12QL_topi_cal -> Stage 2 Val12 / Final36 / Qwen21; auto-resumable via --resume <run_dir>)
+bash scripts/run_h20_h12_baselines.sh --mode all
+
+# 4. Run Qwen-Image-2.1 Native KV shard using a separate diffusers environment
+bash scripts/run_h20_h12_baselines.sh --mode qwen21 --qwen21-python /path/to/qwen21-env/bin/python
+```
+
+After completion, inspect `<run_dir>/H12_BASELINES_SUMMARY.md` and `<run_dir>/H12_BASELINES_SUMMARY.json`.
+

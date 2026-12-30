@@ -460,7 +460,7 @@ class QwenZeroDriftFrontendCache:
 
     def __init__(self, *, store_on_device: str | torch.device | None = None) -> None:
         self.store_on_device = torch.device(store_on_device) if store_on_device is not None else None
-        self._c1: dict[tuple[str, int], torch.Tensor] = {}
+        self._c1: dict[tuple[str, Any], torch.Tensor] = {}
         self._vit: dict[tuple[Any, ...], Any] = {}
         self.c1_hits = 0
         self.c1_misses = 0
@@ -475,21 +475,23 @@ class QwenZeroDriftFrontendCache:
         self.vit_misses = 0
         self.vit_partial_bypasses = 0
 
-    def get_c1(self, ref_sha256: str, vae_area: int) -> torch.Tensor | None:
-        val = self._c1.get((str(ref_sha256), int(vae_area)))
+    def get_c1(self, ref_sha256: str, vae_area: int | tuple[Any, ...]) -> torch.Tensor | None:
+        key_part: Any = vae_area if isinstance(vae_area, tuple) else int(vae_area)
+        val = self._c1.get((str(ref_sha256), key_part))
         if val is None:
             self.c1_misses += 1
         else:
             self.c1_hits += 1
         return val
 
-    def put_c1(self, ref_sha256: str, vae_area: int, packed_latent: torch.Tensor) -> None:
+    def put_c1(self, ref_sha256: str, vae_area: int | tuple[Any, ...], packed_latent: torch.Tensor) -> None:
         t = packed_latent.detach().contiguous()
         if self.store_on_device is not None:
             t = t.to(device=self.store_on_device)
         else:
             t = t.to(device="cpu")
-        self._c1[(str(ref_sha256), int(vae_area))] = t
+        key_part: Any = vae_area if isinstance(vae_area, tuple) else int(vae_area)
+        self._c1[(str(ref_sha256), key_part)] = t
 
     def peek_vit(self, image_key: str, thw: tuple[int, int, int], *, variant: tuple[Any, ...] | None = None) -> Any:
         """Look up a cached ViT entry without mutating hit/miss counters."""
@@ -2482,10 +2484,14 @@ class PerRefQwenSCARuntime:
         uninstrumented: bool = False,
         noisy_ffn_ctrl: WholeSiteNoisyFFNController | None = None,
         late_cfg_cfg: LateCFGExtrapolationConfig | None = None,
+        height: int | None = None,
+        width: int | None = None,
+        preserve_native_ref_res: bool = False,
     ) -> tuple[Image.Image | None, PreRopeQwenKVBank | None, dict[str, Any]]:
         """Execute one full zero-offload Qwen request with stage timing, C1+C2-ViT, and C3 Pre-RoPE supply."""
         from diffusers.pipelines.qwenimage import pipeline_qwenimage_edit_plus as qwen_mod
         from diffusers.utils.torch_utils import randn_tensor
+        from .native_resolution import align_native_wh, resolve_native_canvas
 
         dev = self.pipe._execution_device
         if dev.type == "cuda":
@@ -2495,8 +2501,20 @@ class PerRefQwenSCARuntime:
         hashes = list(image_hashes) if image_hashes is not None else [rgb_sha256(im) for im in images]
         vae_area = self.height * self.width
         multiple_of = self.pipe.vae_scale_factor * 2
-        width = self.width // multiple_of * multiple_of
-        height = self.height // multiple_of * multiple_of
+        if preserve_native_ref_res:
+            nat_w, nat_h = resolve_native_canvas(images, multiple_of=32, max_area=None)
+            eff_w = int(width) if width is not None else int(nat_w)
+            eff_h = int(height) if height is not None else int(nat_h)
+            width_aligned = max(multiple_of, (eff_w // multiple_of) * multiple_of)
+            height_aligned = max(multiple_of, (eff_h // multiple_of) * multiple_of)
+        else:
+            eff_w = int(width) if width is not None else int(self.width)
+            eff_h = int(height) if height is not None else int(self.height)
+            width_aligned = eff_w // multiple_of * multiple_of
+            height_aligned = eff_h // multiple_of * multiple_of
+            vae_area = eff_h * eff_w
+        width = width_aligned
+        height = height_aligned
 
         req_t0 = time.perf_counter()
 
@@ -2504,14 +2522,21 @@ class PerRefQwenSCARuntime:
         t_pre0 = time.perf_counter()
         condition_images: list[Image.Image] = []
         vae_image_sizes: list[tuple[int, int]] = []
+        vae_c1_keys: list[int | tuple[Any, ...]] = []
         vae_tensors_to_encode: list[tuple[int, torch.Tensor]] = []
         for idx, img in enumerate(images):
             iw, ih = img.size
             cw, ch = _calculate_dimensions(qwen_mod.CONDITION_IMAGE_SIZE, iw / ih)
-            vw, vh = _calculate_dimensions(vae_area, iw / ih)
+            if preserve_native_ref_res:
+                vw, vh = align_native_wh(iw, ih, multiple_of=32, max_area=None)
+                c1_key: int | tuple[Any, ...] = ("native", int(vw), int(vh))
+            else:
+                vw, vh = _calculate_dimensions(vae_area, iw / ih)
+                c1_key = int(vae_area)
             condition_images.append(self.pipe.image_processor.resize(img, ch, cw))
             vae_image_sizes.append((vw, vh))
-            if not (use_c1_cache and frontend_cache is not None and frontend_cache.get_c1(hashes[idx], vae_area) is not None):
+            vae_c1_keys.append(c1_key)
+            if not (use_c1_cache and frontend_cache is not None and frontend_cache.get_c1(hashes[idx], c1_key) is not None):
                 vae_tensors_to_encode.append((idx, self.pipe.image_processor.preprocess(img, vh, vw).unsqueeze(2)))
         preprocess_s = time.perf_counter() - t_pre0
 
@@ -2597,14 +2622,15 @@ class PerRefQwenSCARuntime:
                 ih, iw = lat.shape[3:]
                 packed = self.pipe._pack_latents(lat, batch_size, num_channels_latents, ih, iw)
                 if populate_frontend_cache:
-                    frontend_cache.put_c1(hashes[idx], vae_area, packed)
+                    frontend_cache.put_c1(hashes[idx], vae_c1_keys[idx], packed)
                 encoded_map[idx] = packed
             all_packed: list[torch.Tensor] = []
             for idx in range(len(images)):
                 if idx in encoded_map:
                     all_packed.append(encoded_map[idx])
                 else:
-                    cached_lat = frontend_cache._c1[(hashes[idx], int(vae_area))]
+                    c1_kp: Any = vae_c1_keys[idx] if isinstance(vae_c1_keys[idx], tuple) else int(vae_c1_keys[idx])
+                    cached_lat = frontend_cache._c1[(hashes[idx], c1_kp)]
                     all_packed.append(cached_lat.to(device=dev, dtype=dtype, non_blocking=True))
             image_latents = torch.cat(all_packed, dim=1)
             lat_h = 2 * (int(height) // (self.pipe.vae_scale_factor * 2))
@@ -2622,7 +2648,7 @@ class PerRefQwenSCARuntime:
                 offset = 0
                 for idx, (vw, vh) in enumerate(vae_image_sizes):
                     ntok = (vw // 16) * (vh // 16)
-                    frontend_cache.put_c1(hashes[idx], vae_area, image_latents[:, offset : offset + ntok, :])
+                    frontend_cache.put_c1(hashes[idx], vae_c1_keys[idx], image_latents[:, offset : offset + ntok, :])
                     offset += ntok
 
         vae_encode_cuda_s = 0.0
@@ -3071,6 +3097,11 @@ class PerRefQwenSCARuntime:
             "resident_staging_excluded_s": float(ctx.resident_staging_excluded_s),
             "resident_compute_s": float(resident_compute_s),
             "group_sizes": list(ctx.group_sizes or []),
+            "geometry": {
+                "resolution_mode": "native" if preserve_native_ref_res else str(height),
+                "target_hw": [int(height), int(width)],
+                "vae_image_sizes": [list(sz) for sz in vae_image_sizes],
+            },
             "n_text": ctx.n_text,
             "theoretical_native_macs": ctx.theoretical_native,
             "theoretical_method_macs": eff_theoretical_method,

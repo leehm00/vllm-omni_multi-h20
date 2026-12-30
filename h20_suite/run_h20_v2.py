@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from ._worker_v2 import SHARD_SPECS
 from .common import clear_stale_shard_markers, is_completed_shard_result
-from .env_paths import REPO_ROOT, default_results_root, discover_environment, list_gpus, select_idle_gpus, utc_now, verify_v2_assets, wait_gpu_idle
+from .env_paths import REPO_ROOT, default_results_root, discover_environment, list_gpus, select_idle_gpus, utc_now, verify_native_assets, verify_v2_assets, wait_gpu_idle
 
 STAGE1_SHARDS = ("H1Q_cal", "H1F_cal", "H0")
 STAGE2_SHARDS = ("H3FQ_a", "H3FQ_b", "H2Q", "H1Q", "H3FF", "H3S", "H2F", "H1F")
@@ -82,6 +82,35 @@ ALL_V2_8_SHARDS = (
     *V2_8_EXPANDED_SCAN_STAGE2_SHARDS,
     *V2_8_EXPANDED_SCAN_STAGE3_SHARDS,
 )
+V2_9_H12_SMOKE_SHARDS = ("H12_smoke",)
+V2_9_H12_STAGE1_SHARDS = (
+    "H12Q_refadapt_cal",
+    "H12QL_refadapt_cal",
+    "H12F_topi_cal",
+    "H12Q_topi_cal",
+    "H12QL_topi_cal",
+    "H12Q_cacheedit_cal",
+)
+V2_9_H12_STAGE2_SHARDS = (
+    "H12Q_refadapt_val",
+    "H12Q_refadapt_f36_a",
+    "H12Q_refadapt_f36_b",
+    "H12QL_refadapt_eval",
+    "H12F_topi_eval",
+    "H12Q_topi_val",
+    "H12Q_topi_f36_a",
+    "H12Q_topi_f36_b",
+    "H12QL_topi_eval",
+    "H12Q_cacheedit_val",
+    "H12Q_cacheedit_f36_a",
+    "H12Q_cacheedit_f36_b",
+    "H12Q21_native_kv",
+)
+ALL_V2_9_SHARDS = (
+    *V2_9_H12_SMOKE_SHARDS,
+    *V2_9_H12_STAGE1_SHARDS,
+    *V2_9_H12_STAGE2_SHARDS,
+)
 
 SHARD_DEPS: dict[str, tuple[str, ...]] = {
     **{sid: () for sid in V2_5_P0_GATE_SHARDS},
@@ -101,6 +130,21 @@ SHARD_DEPS: dict[str, tuple[str, ...]] = {
     "H11QL_f36_a": ("H11QL_val_gate",),
     "H11QL_f36_b": ("H11QL_val_gate",),
     "H11F_f36": ("H11F_val_gate",),
+    "H12_smoke": (),
+    **{sid: () for sid in V2_9_H12_STAGE1_SHARDS},
+    "H12Q_refadapt_val": ("H12Q_refadapt_cal",),
+    "H12Q_refadapt_f36_a": ("H12Q_refadapt_cal",),
+    "H12Q_refadapt_f36_b": ("H12Q_refadapt_cal",),
+    "H12QL_refadapt_eval": ("H12QL_refadapt_cal",),
+    "H12F_topi_eval": ("H12F_topi_cal",),
+    "H12Q_topi_val": ("H12Q_topi_cal",),
+    "H12Q_topi_f36_a": ("H12Q_topi_cal",),
+    "H12Q_topi_f36_b": ("H12Q_topi_cal",),
+    "H12QL_topi_eval": ("H12QL_topi_cal",),
+    "H12Q_cacheedit_val": ("H12Q_cacheedit_cal",),
+    "H12Q_cacheedit_f36_a": ("H12Q_cacheedit_cal",),
+    "H12Q_cacheedit_f36_b": ("H12Q_cacheedit_cal",),
+    "H12Q21_native_kv": (),
 }
 SHARD_EST_MINUTES: dict[str, int] = {
     "H8O_p0_val_guard": 35,
@@ -137,6 +181,26 @@ SHARD_EST_MINUTES: dict[str, int] = {
     "H11QL_f36_a": 15,
     "H11QL_f36_b": 15,
     "H11F_f36": 8,
+    "H12_smoke": 12,
+    "H12Q_refadapt_cal": 25,
+    "H12QL_refadapt_cal": 10,
+    "H12F_topi_cal": 8,
+    "H12Q_topi_cal": 25,
+    "H12QL_topi_cal": 10,
+    "H12Q_cacheedit_cal": 25,
+    "H12Q_refadapt_val": 40,
+    "H12Q_refadapt_f36_a": 60,
+    "H12Q_refadapt_f36_b": 60,
+    "H12QL_refadapt_eval": 45,
+    "H12F_topi_eval": 25,
+    "H12Q_topi_val": 40,
+    "H12Q_topi_f36_a": 60,
+    "H12Q_topi_f36_b": 60,
+    "H12QL_topi_eval": 45,
+    "H12Q_cacheedit_val": 45,
+    "H12Q_cacheedit_f36_a": 70,
+    "H12Q_cacheedit_f36_b": 70,
+    "H12Q21_native_kv": 35,
 }
 SHARD_PREF_GPU: dict[str, str] = {
     "H8O_p0_val_guard": "any_idle",
@@ -167,6 +231,26 @@ SHARD_PREF_GPU: dict[str, str] = {
     "H11QL_f36_a": "h20_96gb",
     "H11QL_f36_b": "h20_96gb",
     "H11F_f36": "any_idle",
+    "H12_smoke": "h20_96gb",
+    "H12Q_refadapt_cal": "h20_96gb",
+    "H12QL_refadapt_cal": "h20_96gb",
+    "H12F_topi_cal": "any_idle",
+    "H12Q_topi_cal": "h20_96gb",
+    "H12QL_topi_cal": "h20_96gb",
+    "H12Q_cacheedit_cal": "h20_96gb",
+    "H12Q_refadapt_val": "h20_96gb",
+    "H12Q_refadapt_f36_a": "h20_96gb",
+    "H12Q_refadapt_f36_b": "h20_96gb",
+    "H12QL_refadapt_eval": "h20_96gb",
+    "H12F_topi_eval": "any_idle",
+    "H12Q_topi_val": "h20_96gb",
+    "H12Q_topi_f36_a": "h20_96gb",
+    "H12Q_topi_f36_b": "h20_96gb",
+    "H12QL_topi_eval": "h20_96gb",
+    "H12Q_cacheedit_val": "h20_96gb",
+    "H12Q_cacheedit_f36_a": "h20_96gb",
+    "H12Q_cacheedit_f36_b": "h20_96gb",
+    "H12Q21_native_kv": "h20_96gb",
 }
 SHARD_MODEL_NEEDS: dict[str, tuple[str, ...]] = {
     "H8O_p0_val_guard": ("omnigen2",),
@@ -197,6 +281,26 @@ SHARD_MODEL_NEEDS: dict[str, tuple[str, ...]] = {
     "H11QL_f36_a": ("qwen", "qwen_lightning_lora"),
     "H11QL_f36_b": ("qwen", "qwen_lightning_lora"),
     "H11F_f36": ("flux2",),
+    "H12_smoke": ("qwen", "flux2"),
+    "H12Q_refadapt_cal": ("qwen",),
+    "H12QL_refadapt_cal": ("qwen", "qwen_lightning_lora"),
+    "H12F_topi_cal": ("flux2",),
+    "H12Q_topi_cal": ("qwen",),
+    "H12QL_topi_cal": ("qwen", "qwen_lightning_lora"),
+    "H12Q_cacheedit_cal": ("qwen",),
+    "H12Q_refadapt_val": ("qwen",),
+    "H12Q_refadapt_f36_a": ("qwen",),
+    "H12Q_refadapt_f36_b": ("qwen",),
+    "H12QL_refadapt_eval": ("qwen", "qwen_lightning_lora"),
+    "H12F_topi_eval": ("flux2",),
+    "H12Q_topi_val": ("qwen",),
+    "H12Q_topi_f36_a": ("qwen",),
+    "H12Q_topi_f36_b": ("qwen",),
+    "H12QL_topi_eval": ("qwen", "qwen_lightning_lora"),
+    "H12Q_cacheedit_val": ("qwen",),
+    "H12Q_cacheedit_f36_a": ("qwen",),
+    "H12Q_cacheedit_f36_b": ("qwen",),
+    "H12Q21_native_kv": ("qwen21",),
 }
 
 STAGE2_LPT_WEIGHT: dict[str, int] = {
@@ -258,6 +362,19 @@ STAGE2_LPT_WEIGHT: dict[str, int] = {
     "H2F": 15,
     "H1F": 15,
     "H4DF": 15,
+    "H12Q_cacheedit_f36_a": 92,
+    "H12Q_cacheedit_f36_b": 92,
+    "H12Q_refadapt_f36_a": 84,
+    "H12Q_refadapt_f36_b": 84,
+    "H12Q_topi_f36_a": 84,
+    "H12Q_topi_f36_b": 84,
+    "H12Q_cacheedit_val": 64,
+    "H12Q_refadapt_val": 60,
+    "H12Q_topi_val": 60,
+    "H12QL_refadapt_eval": 56,
+    "H12QL_topi_eval": 56,
+    "H12Q21_native_kv": 48,
+    "H12F_topi_eval": 32,
 }
 
 
@@ -265,6 +382,60 @@ def _parse_h11_models_arg(raw: str) -> tuple[str, ...]:
     from .h11_expanded_scan import parse_h11_models
 
     return parse_h11_models(raw)
+
+
+def _parse_h12_methods_arg(raw: str) -> tuple[str, ...]:
+    from .h12_multiref_baselines import parse_h12_methods
+
+    return parse_h12_methods(raw)
+
+
+def _parse_h12_models_arg(raw: str) -> tuple[str, ...]:
+    from .h12_multiref_baselines import parse_h12_models
+
+    return parse_h12_models(raw)
+
+
+def _filter_h12_shards(
+    shards: list[str],
+    h12_methods: tuple[str, ...],
+    h12_models: tuple[str, ...],
+) -> list[str]:
+    method_set = set(h12_methods)
+    model_set = set(h12_models)
+    out: list[str] = []
+    for sid in shards:
+        if not sid.startswith("H12"):
+            out.append(sid)
+            continue
+        if sid == "H12_smoke":
+            if method_set and model_set:
+                out.append(sid)
+            continue
+        if sid.startswith("H12Q21"):
+            m_model, m_method = "qwen21", "qwen21"
+        else:
+            if sid.startswith("H12QL_"):
+                m_model = "qwen_lightning8"
+            elif sid.startswith("H12Q_"):
+                m_model = "qwen"
+            elif sid.startswith("H12F_"):
+                m_model = "flux2"
+            else:
+                out.append(sid)
+                continue
+            if "refadapt" in sid:
+                m_method = "refadapt"
+            elif "topi" in sid:
+                m_method = "topi"
+            elif "cacheedit" in sid:
+                m_method = "cacheedit"
+            else:
+                out.append(sid)
+                continue
+        if m_model in model_set and m_method in method_set:
+            out.append(sid)
+    return out
 
 
 def _filter_h11_shards_by_models(shards: list[str], h11_models: tuple[str, ...]) -> list[str]:
@@ -292,8 +463,8 @@ def _filter_h11_shards_by_models(shards: list[str], h11_models: tuple[str, ...])
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1 / Plan A / H11) multi-ref multi-round benchmark suite")
-    parser.add_argument("--suite", choices=("v2", "expanded_scan"), default="v2")
+    parser = argparse.ArgumentParser(description="Run Phase-2 (v2 / v2.1 / Plan A / H11 / H12) multi-ref multi-round benchmark suite")
+    parser.add_argument("--suite", choices=("v2", "expanded_scan", "h12_baselines"), default="v2")
     parser.add_argument("--mode", choices=("smoke", "formal"), default="formal")
     parser.add_argument("--gpus", default="auto", help="Comma/space-separated GPU indices/UUIDs or 'auto'")
     parser.add_argument("--gpu", default=None, help="Single physical GPU index/UUID override")
@@ -311,6 +482,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             + list(ALL_V2_6_SHARDS)
             + list(V2_7_AGING_MAIN_SHARDS)
             + list(ALL_V2_8_SHARDS)
+            + list(ALL_V2_9_SHARDS)
         ),
     )
     parser.add_argument("--h11-blocks", type=str, default="A,B,C,D", help="Comma-separated H11 scan blocks (A,B,C,D)")
@@ -319,6 +491,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default="qwen,omnigen2,qwen_lightning8,flux2",
         help="Comma-separated H11 target models (qwen,omnigen2,qwen_lightning8,flux2)",
+    )
+    parser.add_argument(
+        "--resolution-mode",
+        choices=("native", "512", "1024"),
+        default=None,
+        help="Image resolution mode (defaults to 'native' for h12_baselines, '512' otherwise)",
+    )
+    parser.add_argument("--qwen21-model", type=str, default=None, help="Optional offline Qwen-Image-2.1 directory")
+    parser.add_argument("--qwen21-python", type=str, default=None, help="Optional Python binary for H12Q21* shards")
+    parser.add_argument("--omnicontext-dir", type=str, default=None, help="Optional offline OmniContext Arrow directory")
+    parser.add_argument("--skip-qwen21", action="store_true")
+    parser.add_argument(
+        "--h12-methods",
+        type=str,
+        default="refadapt,topi,cacheedit,qwen21",
+        help="Comma-separated H12 methods (refadapt,topi,cacheedit,qwen21)",
+    )
+    parser.add_argument(
+        "--h12-models",
+        type=str,
+        default="qwen,qwen_lightning8,flux2,qwen21",
+        help="Comma-separated H12 models (qwen,qwen_lightning8,flux2,qwen21)",
     )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
@@ -407,8 +601,14 @@ def _run_stage(
                 "skip_qwen_lightning": bool(args.skip_qwen_lightning),
                 "skip_flux2": bool(args.skip_flux2),
                 "skip_omnigen2": bool(args.skip_omnigen2),
+                "skip_qwen21": bool(getattr(args, "skip_qwen21", False)),
+                "resolution_mode": str(args.resolution_mode or ("native" if args.suite == "h12_baselines" else "512")),
+                "qwen21_model": args.qwen21_model,
+                "omnicontext_dir": args.omnicontext_dir,
                 "h11_blocks": str(args.h11_blocks),
                 "h11_models": list(_parse_h11_models_arg(args.h11_models)),
+                "h12_methods": list(_parse_h12_methods_arg(args.h12_methods)),
+                "h12_models": list(_parse_h12_models_arg(args.h12_models)),
             }
             cfg_path.write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
             log_path = logs_dir / f"{sid}.log"
@@ -424,11 +624,16 @@ def _run_stage(
             env["MULTIH20_MAX_USED_MIB"] = str(args.max_used_mib)
             env["PYTHONPATH"] = str(REPO_ROOT) + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
 
+            worker_py = (
+                str(args.qwen21_python)
+                if (sid.startswith("H12Q21") and getattr(args, "qwen21_python", None))
+                else sys.executable
+            )
             print(f"[START {sid} ({stage_name}) @ GPU {gpu_idx}] -> {log_path}", flush=True)
             t_s0 = time.perf_counter()
             with log_path.open("w", encoding="utf-8") as lf:
                 proc = subprocess.run(
-                    [sys.executable, "-u", "-m", "h20_suite._worker_v2", "--shard", sid, "--cfg", str(cfg_path)],
+                    [worker_py, "-u", "-m", "h20_suite._worker_v2", "--shard", sid, "--cfg", str(cfg_path)],
                     cwd=str(REPO_ROOT),
                     env=env,
                     stdout=lf,
@@ -476,29 +681,47 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     t_all0 = time.perf_counter()
 
+    if args.resolution_mode is None:
+        args.resolution_mode = "native" if args.suite == "h12_baselines" else "512"
+
     h11_models = _parse_h11_models_arg(args.h11_models)
+    h12_methods = _parse_h12_methods_arg(args.h12_methods)
+    h12_models = _parse_h12_models_arg(args.h12_models)
     if args.shards is None:
-        raw_shards = list(ALL_V2_8_SHARDS) if args.suite == "expanded_scan" else list(ALL_V2_SHARDS)
+        if args.suite == "h12_baselines":
+            raw_shards = list(ALL_V2_9_SHARDS)
+        elif args.suite == "expanded_scan":
+            raw_shards = list(ALL_V2_8_SHARDS)
+        else:
+            raw_shards = list(ALL_V2_SHARDS)
     else:
         raw_shards = list(args.shards)
-    args.shards = _filter_h11_shards_by_models(raw_shards, h11_models)
+    args.shards = _filter_h12_shards(
+        _filter_h11_shards_by_models(raw_shards, h11_models),
+        h12_methods,
+        h12_models,
+    )
 
     env_info = discover_environment(
         qwen_override=args.qwen_model,
         qwen_lightning_lora_override=args.qwen_lightning_lora,
+        qwen21_override=args.qwen21_model,
         flux2_override=args.flux2_model,
         omnigen2_override=args.omnigen2_model,
         clip_override=args.clip_model,
         vlm_judge_override=args.vlm_judge_model,
         magicbrush_override=args.magicbrush_dir,
         imgedit_override=args.imgedit_dir,
+        omnicontext_override=args.omnicontext_dir,
         out_override=args.out_dir,
     )
     need_ql = (
         any(
             s in ALL_V2_6_SHARDS
             or s in ("H10A_QL_a", "H10A_QL_b", "H11QL_cal_scan", "H11QL_val_gate", "H11QL_f36_a", "H11QL_f36_b")
+            or s in ("H12QL_refadapt_cal", "H12QL_refadapt_eval", "H12QL_topi_cal", "H12QL_topi_eval")
             or (s == "H11_smoke" and "qwen_lightning8" in h11_models)
+            or (s == "H12_smoke" and "qwen_lightning8" in h12_models)
             for s in args.shards
         )
         and not bool(getattr(args, "skip_qwen_lightning", False))
@@ -508,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         qwen_model_override=args.qwen_model,
         validate_qwen_lightning=need_ql,
     )
+    native_asset_info = verify_native_assets()
 
     gpu_req = args.gpu if args.gpu is not None else args.gpus
     gpu_inv = list_gpus()
@@ -519,11 +743,15 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = args.out_dir.expanduser().resolve()
     else:
         stamp = utc_now().replace(":", "").replace("-", "").split(".")[0] + "Z"
-        prefix = "h20-h11" if args.suite == "expanded_scan" else "h20-v2"
+        prefix = (
+            "h20-h12"
+            if args.suite == "h12_baselines"
+            else ("h20-h11" if args.suite == "expanded_scan" else "h20-v2")
+        )
         run_dir = default_results_root() / f"{prefix}-{args.mode}-{stamp}-{uuid4().hex[:6]}"
 
     req_set = list(dict.fromkeys(args.shards))
-    smoke_all = [s for s in V2_8_EXPANDED_SCAN_SMOKE_SHARDS if s in req_set]
+    smoke_all = [s for s in (*V2_8_EXPANDED_SCAN_SMOKE_SHARDS, *V2_9_H12_SMOKE_SHARDS) if s in req_set]
     s1_all = [
         s
         for s in (
@@ -532,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             *V2_3_STAGE1_SHARDS,
             *V2_6_QWEN_LIGHTNING8_STAGE1_SHARDS,
             *V2_8_EXPANDED_SCAN_STAGE1_SHARDS,
+            *V2_9_H12_STAGE1_SHARDS,
         )
         if s in req_set
     ]
@@ -547,6 +776,7 @@ def main(argv: list[str] | None = None) -> int:
             *V2_6_QWEN_LIGHTNING8_STAGE2_SHARDS,
             *V2_7_AGING_MAIN_SHARDS,
             *V2_8_EXPANDED_SCAN_STAGE2_SHARDS,
+            *V2_9_H12_STAGE2_SHARDS,
         )
         if s in req_set
     ]
@@ -583,8 +813,11 @@ def main(argv: list[str] | None = None) -> int:
         "host": os.uname().nodename,
         "started_at": utc_now(),
         "mode": args.mode,
+        "resolution_mode": args.resolution_mode,
         "h11_blocks": args.h11_blocks,
         "h11_models": list(h11_models),
+        "h12_methods": list(h12_methods),
+        "h12_models": list(h12_models),
         "run_dir": str(run_dir),
         "idle_gpus": idle_gpus,
         "gpu_inventory": gpu_inv,
@@ -602,12 +835,18 @@ def main(argv: list[str] | None = None) -> int:
         "skip_qwen_lightning": bool(args.skip_qwen_lightning),
         "skip_flux2": bool(args.skip_flux2),
         "skip_omnigen2": bool(args.skip_omnigen2),
+        "skip_qwen21": bool(args.skip_qwen21),
         "qwen_lightning_lora": args.qwen_lightning_lora,
         "omnigen2_model": args.omnigen2_model,
+        "qwen21_model": env_info.get("qwen21_model"),
+        "qwen21_python": args.qwen21_python,
+        "diffusers_qwen21_available": env_info.get("diffusers_qwen21_available"),
+        "omnicontext_dataset": env_info.get("omnicontext_dataset"),
         "force_shards": list(args.force_shards or []),
         "enable_vlm_judge": bool(args.enable_vlm_judge),
         "env": env_info,
         "assets": asset_info,
+        "native_assets": native_asset_info,
     }
 
     if args.check_inputs or args.dry_run:
@@ -632,6 +871,11 @@ def main(argv: list[str] | None = None) -> int:
 
     def _summarize() -> dict[str, Any]:
         has_non_h11 = any(s not in ALL_V2_8_SHARDS for s in req_set)
+        has_non_h12 = any(s not in ALL_V2_9_SHARDS for s in req_set)
+        if args.suite == "h12_baselines" and not has_non_h12:
+            from .h12_multiref_baselines import summarize_h12_run_directory
+
+            return summarize_h12_run_directory(run_dir)
         if args.suite == "expanded_scan" and not has_non_h11:
             from .h11_expanded_scan import summarize_h11_run_directory
 
@@ -641,6 +885,10 @@ def main(argv: list[str] | None = None) -> int:
             from .h11_expanded_scan import summarize_h11_run_directory
 
             summarize_h11_run_directory(run_dir)
+        if any(s in ALL_V2_9_SHARDS for s in req_set):
+            from .h12_multiref_baselines import summarize_h12_run_directory
+
+            summarize_h12_run_directory(run_dir)
         return out_v2
 
     if not smoke_todo and not s1_todo and not s2_todo and not s3_todo:
