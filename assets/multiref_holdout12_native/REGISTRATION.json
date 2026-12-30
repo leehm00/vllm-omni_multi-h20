@@ -1,0 +1,730 @@
+{
+  "schema": "multiref_holdout12_20261218_v1_native",
+  "split": "holdout_only",
+  "dataset": "OmniContext",
+  "excluded_sources": [
+    "assets/multiref_dev6/REGISTRATION.json",
+    "assets/waterfall_k1_4/REGISTRATION.json",
+    "research_runs/longcat_role_split_v2_20261202/QWEN_REGISTRATION_12.json",
+    "research_runs/longcat_role_split_v2_20261202/REGISTRATION_25.json",
+    "research_runs/noisy_candidate_transfer_20261108_v1/protocol.json",
+    "research_runs/noisy_candidate_transfer_20261108_v1/REGISTRATION.json",
+    "research_runs/ffn_budget_multiref_20261118_v1/REGISTRATION.json"
+  ],
+  "excluded_key_count": 102,
+  "excluded_hash_count": 241,
+  "settings": {
+    "steps_qwen": 28,
+    "steps_flux2": 4,
+    "true_cfg_scale_qwen": 4.0,
+    "guidance_scale_flux2": 1.0,
+    "seed": 0,
+    "output_size": [
+      512,
+      512
+    ],
+    "reference_area": 262144,
+    "dtype": "bfloat16"
+  },
+  "bucket_counts": {
+    "multi_object": 3,
+    "scene_character": 3,
+    "multi_character": 3,
+    "scene_character_object": 3
+  },
+  "cases": [
+    {
+      "id": "ho_mo1",
+      "split": "holdout_only",
+      "key": "91ba6ca3-7965-4cfa-bc7e-721da5edfd6b",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 158,
+      "p1_prompt": "A glass hourglass stands on a stone pedestal in front of the grand cathedral, while a lizard, adapted from the second image, perches on a nearby tree branch, blending into the surroundings.",
+      "s1_prompt": "A glass hourglass stands on a stone pedestal in front of the grand cathedral, while a lizard, adapted from the second image, perches on a nearby tree branch, blending into the surroundings, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: A glass hourglass stands on a stone pedestal in front of the grand cathedral, while a lizard, adapted from the second image, perches on a nearby tree branch, blending into the surroundings.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_mo1_ref0.png",
+          "size": [
+            1024,
+            682
+          ],
+          "expected_tokens": 1040,
+          "sha256": "59b40c161ad9ebf4a45daefa6b4e589f6428f6342274e7215888d419a776eaba",
+          "rgb_sha256": "897963a9c9d2046c47c1fee6289352a59d4c30d314915304e2d6fb0971f7a498",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "9590507036e32998fdd11a74fc27f396e5457a58409cb424e1041a3a962e3fb4",
+          "original_rgb_sha256": "897963a9c9d2046c47c1fee6289352a59d4c30d314915304e2d6fb0971f7a498",
+          "native_file_bytes": 592060
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_mo1_ref1.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "b39e5de4d1c0477adf0fe7920ecb55b59fd32bac1277be43d23813b0a304a387",
+          "rgb_sha256": "85fa81ec6a17b9729234597626a171678b7b4bac0da67295892df28070071b6b",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "21e842b4dc046527aaec18399d26189f1d48075b58606da93a79b6c24f347d6a",
+          "original_rgb_sha256": "85fa81ec6a17b9729234597626a171678b7b4bac0da67295892df28070071b6b",
+          "native_file_bytes": 1066134
+        }
+      ]
+    },
+    {
+      "id": "ho_mo2",
+      "split": "holdout_only",
+      "key": "95635612-d4d8-45fb-b41e-ed492786cf4e",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 181,
+      "p1_prompt": "The small, round white snowman earrings rest on a circular wooden coffee table in the modern living room, while a vibrant Nike Air Jordan sneaker lies casually beside them, both bathed in the abundant natural light pouring through the large windows.",
+      "s1_prompt": "The small, round white snowman earrings rest on a circular wooden coffee table in the modern living room, while a vibrant Nike Air Jordan sneaker lies casually beside them, both bathed in the abundant natural light pouring through the large windows, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: The small, round white snowman earrings rest on a circular wooden coffee table in the modern living room, while a vibrant Nike Air Jordan sneaker lies casually beside them, both bathed in the abundant natural light pouring through the large windows.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_mo2_ref0.png",
+          "size": [
+            1024,
+            1024
+          ],
+          "expected_tokens": 1024,
+          "sha256": "a1b12f8aa17077c14e0f9bd76a6fae57777f4eedf58dd3c1de69066aee89acb1",
+          "rgb_sha256": "7207d5e82077b2099e4e5d4ca5e060bd0864839cc1e6c0079adfea389fff17f6",
+          "original_size": [
+            1024,
+            1024
+          ],
+          "original_sha256": "c609e042b889f86a0012c4230ae0676629a52277a66cba32de01cdf0d0d5dc9e",
+          "original_rgb_sha256": "7207d5e82077b2099e4e5d4ca5e060bd0864839cc1e6c0079adfea389fff17f6",
+          "native_file_bytes": 963749
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_mo2_ref1.png",
+          "size": [
+            1024,
+            682
+          ],
+          "expected_tokens": 1040,
+          "sha256": "cb87aa83f7240cf35576f828621ee3a45b2bb630896146283fcdce75800b73e5",
+          "rgb_sha256": "7fe4835a85f34da10ac3c630125b37cd545df65b9c1d3e9b938e7a976ad4741d",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "4bcdb8f628576b8599ee38fba874e8c1ff17785c3f33687429a5a6645a0633cb",
+          "original_rgb_sha256": "7fe4835a85f34da10ac3c630125b37cd545df65b9c1d3e9b938e7a976ad4741d",
+          "native_file_bytes": 842231
+        }
+      ]
+    },
+    {
+      "id": "ho_mo3",
+      "split": "holdout_only",
+      "key": "d21cc4d4-f3e8-45f6-a59e-ee6eab6d1f65",
+      "task_type": "multi_object",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 184,
+      "p1_prompt": "The leather shoes are on top of a wooden crate in the cozy library scene, then have the squirrel sit beside them, looking curiously at the shoes.",
+      "s1_prompt": "The leather shoes are on top of a wooden crate in the cozy library scene, then have the squirrel sit beside them, looking curiously at the shoes, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: The leather shoes are on top of a wooden crate in the cozy library scene, then have the squirrel sit beside them, looking curiously at the shoes.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_mo3_ref0.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "a378cee4aa98a6d49c882f3b459b881118bc048fd3ea9e040b6ba780a9463202",
+          "rgb_sha256": "17233a61ddbc7b4e6c085bd85167d6cad0076f1057392e59862835c2021ae15f",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "0d68ce7a789692033c8f493304f48867a2474a144eb670b560e28f4aa2444e8f",
+          "original_rgb_sha256": "17233a61ddbc7b4e6c085bd85167d6cad0076f1057392e59862835c2021ae15f",
+          "native_file_bytes": 1092713
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_mo3_ref1.png",
+          "size": [
+            1024,
+            682
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e043f1d9559104c3a9a123d519123008e09e539fa7629e4a51e6a27c09e1911c",
+          "rgb_sha256": "545041355ca2b3acf2faf2a532168bf67df76071cb72b31a1cf25148ea5dd7dc",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "f32fae8ae87c449dc987e63787a8ecf2b68b2878b12d8a4c66328dc630e9eb54",
+          "original_rgb_sha256": "545041355ca2b3acf2faf2a532168bf67df76071cb72b31a1cf25148ea5dd7dc",
+          "native_file_bytes": 1245693
+        }
+      ]
+    },
+    {
+      "id": "ho_sc1",
+      "split": "holdout_only",
+      "key": "c4f445e1-7f7f-40c3-bf3e-1bf7e499fb1e",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 64,
+      "p1_prompt": "She gives a presentation in a religious site.",
+      "s1_prompt": "She gives a presentation in a religious site, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: She gives a presentation in a religious site.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_sc1_ref0.png",
+          "size": [
+            1024,
+            682
+          ],
+          "expected_tokens": 1040,
+          "sha256": "42d430e2adb2f133af97765be7cd81430b1242379e04e5c874e2a0e6cda94b61",
+          "rgb_sha256": "899196774e7a132e4a720a2ccb0432f9d24f5df64c18e59a925f40f2f29b072b",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "cd01f49eabcce70d1972250957d9e76e51c1d79785b71d7bfac01fcdfccba929",
+          "original_rgb_sha256": "899196774e7a132e4a720a2ccb0432f9d24f5df64c18e59a925f40f2f29b072b",
+          "native_file_bytes": 793367
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_sc1_ref1.png",
+          "size": [
+            768,
+            1024
+          ],
+          "expected_tokens": 1008,
+          "sha256": "4522b1b9551563518541d003e60dbf1baa8efff5f0f441edbb71ac7e2cd2d3f5",
+          "rgb_sha256": "eb4641780c29622732a2cf384c90d21be0df463fd3136482936fca37b06f2a96",
+          "original_size": [
+            768,
+            1024
+          ],
+          "original_sha256": "0f337841d84ac62441eb8cfe93bf557afd3e0412101e146ca8d23308568e89ed",
+          "original_rgb_sha256": "eb4641780c29622732a2cf384c90d21be0df463fd3136482936fca37b06f2a96",
+          "native_file_bytes": 1902653
+        }
+      ]
+    },
+    {
+      "id": "ho_sc2",
+      "split": "holdout_only",
+      "key": "7134daae-6d9a-45f6-826a-47a8ec2b528a",
+      "task_type": "scene_character",
+      "reference_count": 2,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 84,
+      "p1_prompt": "I'd love to see the human from 2nd image playing video games in the context in image 1.",
+      "s1_prompt": "I'd love to see the human from 2nd image playing video games in the context in image 1, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: I'd love to see the human from 2nd image playing video games in the context in image 1.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_sc2_ref0.png",
+          "size": [
+            819,
+            1024
+          ],
+          "expected_tokens": 1008,
+          "sha256": "2f2d96247003aafc7bb14eb9d7a7ccc61bfe70e18b6a296c1885334cd9a11fe3",
+          "rgb_sha256": "9152b1d8db0d06f425bd8ad5508b2b52850962cca23d4ec63be593c9366356b1",
+          "original_size": [
+            819,
+            1024
+          ],
+          "original_sha256": "61b5b636942a8115bc8087c425a6dffd97b790fbc3f0c49a5f12d63ad8a27db5",
+          "original_rgb_sha256": "9152b1d8db0d06f425bd8ad5508b2b52850962cca23d4ec63be593c9366356b1",
+          "native_file_bytes": 1213486
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_sc2_ref1.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e79b4d5d3535f61ef23b8453f70d0587b1e4c11ea5c22fc26eef3cbab81e9ced",
+          "rgb_sha256": "aba9de6a395e6665f276afc243407e0251c0f6c1bff46f407b4b0df94857173b",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "4d8c6428364e03af2e5ade3b644da475de51f148f45af988348b6b5f8ab0329d",
+          "original_rgb_sha256": "aba9de6a395e6665f276afc243407e0251c0f6c1bff46f407b4b0df94857173b",
+          "native_file_bytes": 844406
+        }
+      ]
+    },
+    {
+      "id": "ho_sc3",
+      "split": "holdout_only",
+      "key": "2fd9e5f9-89bf-4020-a9ce-7d7f69b9d10c",
+      "task_type": "scene_character",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 72,
+      "p1_prompt": "Please have the man in the second picture and the man from image 3 play cards together in the cozy, well-lit interior of the house from the scenario in the first image.",
+      "s1_prompt": "Please have the man in the second picture and the man from image 3 play cards together in the cozy, well-lit interior of the house from the scenario in the first image, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: Please have the man in the second picture and the man from image 3 play cards together in the cozy, well-lit interior of the house from the scenario in the first image.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_sc3_ref0.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "e451a64d37c3ee240bdea5afa7788a99c4e0223e7b8f141070240c268711f1d1",
+          "rgb_sha256": "eec5eb849ec2a4a01756b44eef15e5da961a48739da83dc9a7f5b221e58e185f",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "c485a8ce36982d01568708f873e707fcd59f7676a22c83f0ff1c118487bb59fd",
+          "original_rgb_sha256": "eec5eb849ec2a4a01756b44eef15e5da961a48739da83dc9a7f5b221e58e185f",
+          "native_file_bytes": 975591
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_sc3_ref1.png",
+          "size": [
+            400,
+            500
+          ],
+          "expected_tokens": 1008,
+          "sha256": "1b86c4916a239bda7f80b8a1a86bf2e003f14e2536e307639e1b39cf41271c10",
+          "rgb_sha256": "86395c72936ca6f0fdb7efa5005f6ad180cfcbf45be10f66fdf4dc01e7638d51",
+          "original_size": [
+            400,
+            500
+          ],
+          "original_sha256": "10971ef4b589496909d373e117cc90790fc57a4a47672dde7873eff5c7dd76f1",
+          "original_rgb_sha256": "86395c72936ca6f0fdb7efa5005f6ad180cfcbf45be10f66fdf4dc01e7638d51",
+          "native_file_bytes": 134833
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/ho_sc3_ref2.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "714f8d1481af24b439df7217e25e7604e6f7d472856e086041d5925e68f95dc2",
+          "rgb_sha256": "cf7abde73257abafc483fa99e7828ed18d2ecde942d1f6e2645fa17f75753d28",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "3373fdfeab26756350e07b9b7504951cb068c2a544c3185ff2608402ec97daab",
+          "original_rgb_sha256": "cf7abde73257abafc483fa99e7828ed18d2ecde942d1f6e2645fa17f75753d28",
+          "native_file_bytes": 890727
+        }
+      ]
+    },
+    {
+      "id": "ho_mc1",
+      "split": "holdout_only",
+      "key": "86b1de4c-333a-49be-8e88-9b11d5289c0d",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 108,
+      "p1_prompt": "I wish the person and the man would face each other in a cozy caf\u00e9.",
+      "s1_prompt": "I wish the person and the man would face each other in a cozy caf\u00e9, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: I wish the person and the man would face each other in a cozy caf\u00e9.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_mc1_ref0.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "0bf5b8464b441d4f4f3be7b5732cdec7e4422b065934f2b5115a027267b43d21",
+          "rgb_sha256": "d5055ddc3065c677f2aabeba9fe51658010e7b1487fc00c997c1e2ddf064c692",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "06d80f87b41dad2de8339f89e176f72d1b0ad3959b7811e6ec5e2465b5d53a1b",
+          "original_rgb_sha256": "d5055ddc3065c677f2aabeba9fe51658010e7b1487fc00c997c1e2ddf064c692",
+          "native_file_bytes": 1118821
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_mc1_ref1.png",
+          "size": [
+            449,
+            800
+          ],
+          "expected_tokens": 1008,
+          "sha256": "7cfd41b3a60ab4e33620b5bfbc25534817d922e62e2cad1713ce1a3cbecb2c2d",
+          "rgb_sha256": "81b24bc929bee7a777f21a8b77293945c99a0d04564c4ac8529fb4554ee90b94",
+          "original_size": [
+            449,
+            800
+          ],
+          "original_sha256": "1d844a8d5df08f5f7e4e8527b0f0cd0df0a1dab6d19e8a50adc3e0f32b62f286",
+          "original_rgb_sha256": "81b24bc929bee7a777f21a8b77293945c99a0d04564c4ac8529fb4554ee90b94",
+          "native_file_bytes": 234841
+        }
+      ]
+    },
+    {
+      "id": "ho_mc2",
+      "split": "holdout_only",
+      "key": "89c3e4d5-a5f0-446e-92fd-7d64f42bdc4f",
+      "task_type": "multi_character",
+      "reference_count": 2,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 141,
+      "p1_prompt": "Have the two people facing each other in a cozy caf\u00e9.",
+      "s1_prompt": "Have the two people facing each other in a cozy caf\u00e9, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: Have the two people facing each other in a cozy caf\u00e9.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_mc2_ref0.png",
+          "size": [
+            504,
+            594
+          ],
+          "expected_tokens": 1020,
+          "sha256": "dccf96db66dfd881a12ac6a2236dc397c990b6af590016274bc18e57731d870f",
+          "rgb_sha256": "b09a333fd652127d31a082f5b1b7c6bccf01cd6db8fe3d7aa455f4a5f4167677",
+          "original_size": [
+            504,
+            594
+          ],
+          "original_sha256": "b344febbc036ef42a4ac8809d735f3ff15e309082a8aea382a1e8433c7e86233",
+          "original_rgb_sha256": "b09a333fd652127d31a082f5b1b7c6bccf01cd6db8fe3d7aa455f4a5f4167677",
+          "native_file_bytes": 219115
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_mc2_ref1.png",
+          "size": [
+            1024,
+            682
+          ],
+          "expected_tokens": 1040,
+          "sha256": "9d97a9759642d281cc05fcbfa32299f4e95886cb7c94d3df0a409ab768e10d29",
+          "rgb_sha256": "5d79d7cf52dda9aad256ac4bc2d426ddf43155513254d0226101b8e7b302acb6",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "c8be8ab64912b81660430095674e27fb25ed039d7a57ffb942b75a71c94337ab",
+          "original_rgb_sha256": "5d79d7cf52dda9aad256ac4bc2d426ddf43155513254d0226101b8e7b302acb6",
+          "native_file_bytes": 491358
+        }
+      ]
+    },
+    {
+      "id": "ho_mc3",
+      "split": "holdout_only",
+      "key": "389f055a-8b3e-4861-b721-8aa8ffda0b7c",
+      "task_type": "multi_character",
+      "reference_count": 3,
+      "arrow_file": "data-00000-of-00002.arrow",
+      "row_idx": 143,
+      "p1_prompt": "Have the woman in the first figure, the woman from figure 2, and the individual from figure 3 pose together for a wedding photo, with their arms raised and smiling, in front of a beautifully decorated wall.",
+      "s1_prompt": "Have the woman in the first figure, the woman from figure 2, and the individual from figure 3 pose together for a wedding photo, with their arms raised and smiling, in front of a beautifully decorated wall, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: Have the woman in the first figure, the woman from figure 2, and the individual from figure 3 pose together for a wedding photo, with their arms raised and smiling, in front of a beautifully decorated wall.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_mc3_ref0.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "a5e659a2a389688cd46bfeb245ade85560e842dcb561f16abe3291b4eca2f08a",
+          "rgb_sha256": "b9b48e59b6184125aa9dfd1e13d4344755102695810d604ba74908c81f50de11",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "a3377466bd446bc06a999ed7fdaee2b73e3e0380867019a8041f12e8c6f278bf",
+          "original_rgb_sha256": "b9b48e59b6184125aa9dfd1e13d4344755102695810d604ba74908c81f50de11",
+          "native_file_bytes": 883020
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_mc3_ref1.png",
+          "size": [
+            850,
+            469
+          ],
+          "expected_tokens": 1056,
+          "sha256": "03320072a5dffe16b37c1e125366101e983bd42bcdd1908b02c8d301b5256559",
+          "rgb_sha256": "33bb68a50fb2120295e37ca02c8bffe114bec0521c17643226f436379a2ba38f",
+          "original_size": [
+            850,
+            469
+          ],
+          "original_sha256": "d17fa2d578401034921914bcac1998a6d3572cbed25c07f5582197a22fa7e9ad",
+          "original_rgb_sha256": "33bb68a50fb2120295e37ca02c8bffe114bec0521c17643226f436379a2ba38f",
+          "native_file_bytes": 366003
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/ho_mc3_ref2.png",
+          "size": [
+            1024,
+            682
+          ],
+          "expected_tokens": 1040,
+          "sha256": "f6e2d2e08a7a8d9102a0f40ca33b94cfd142122c83ce52885050201161335bb9",
+          "rgb_sha256": "c3b6149a1f67706572d1d18f01d76ea98b965642535508aead657c7c28600794",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "fa2d3687099bf05dd530e719c94630b6908ba9cf4f31e3740b8438ebab4dacdd",
+          "original_rgb_sha256": "c3b6149a1f67706572d1d18f01d76ea98b965642535508aead657c7c28600794",
+          "native_file_bytes": 468995
+        }
+      ]
+    },
+    {
+      "id": "ho_sco1",
+      "split": "holdout_only",
+      "key": "f25a6d4f-ab2c-496c-ba91-2ce81352ebd2",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 166,
+      "p1_prompt": "Place the man and the rose from the first and the third images together in front of the church from the second image.",
+      "s1_prompt": "Place the man and the rose from the first and the third images together in front of the church from the second image, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: Place the man and the rose from the first and the third images together in front of the church from the second image.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_sco1_ref0.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "68d747724c6cb1fbe623273c728b903957962196c208529ee1e9df4d27a9fb9a",
+          "rgb_sha256": "dcfdcdf9a9dabbacf066e4dd586c22c2a6aaeda1ac5f4f93070fcb00a4c09407",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "fc3193f493a50a78ac24df0eba2ab775d9e28bbdb36436f3b5358d4cb4bc2bd6",
+          "original_rgb_sha256": "dcfdcdf9a9dabbacf066e4dd586c22c2a6aaeda1ac5f4f93070fcb00a4c09407",
+          "native_file_bytes": 905446
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_sco1_ref1.png",
+          "size": [
+            674,
+            1023
+          ],
+          "expected_tokens": 1040,
+          "sha256": "15ca74021d8f584cce08fbf075aadb7b7eb7a61220be9a37e36fb161ff1c839d",
+          "rgb_sha256": "4c807cdb22800d47191ac7d0088890b5b0b1a63378472a5c28ae14684500e108",
+          "original_size": [
+            674,
+            1023
+          ],
+          "original_sha256": "10cc48a6f6c28ab57d5f82af0404e10578d60db5054fe280d864735d9a1c57d9",
+          "original_rgb_sha256": "4c807cdb22800d47191ac7d0088890b5b0b1a63378472a5c28ae14684500e108",
+          "native_file_bytes": 784258
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/ho_sco1_ref2.png",
+          "size": [
+            1024,
+            682
+          ],
+          "expected_tokens": 1040,
+          "sha256": "0642f788d8ea16ec1bcf74652a334109750bb15fc00c0e68f43d82e21ecc0623",
+          "rgb_sha256": "3fcfc91ed5f1a7b2e81d5e165d5772a511755b777becebdde7c3e460ff61734b",
+          "original_size": [
+            1024,
+            682
+          ],
+          "original_sha256": "014d87af30d88e5e4f62a5d336f6a47534d60ecf8e21d8ab89cd38e23297ccd2",
+          "original_rgb_sha256": "3fcfc91ed5f1a7b2e81d5e165d5772a511755b777becebdde7c3e460ff61734b",
+          "native_file_bytes": 1026367
+        }
+      ]
+    },
+    {
+      "id": "ho_sco2",
+      "split": "holdout_only",
+      "key": "17fa0516-c774-4926-9941-d14f62b64fda",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 156,
+      "p1_prompt": "In the cozy bedroom, the person with glasses sits on the edge of the bed, observing the dragonfly that has somehow found its way inside.",
+      "s1_prompt": "In the cozy bedroom, the person with glasses sits on the edge of the bed, observing the dragonfly that has somehow found its way inside, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: In the cozy bedroom, the person with glasses sits on the edge of the bed, observing the dragonfly that has somehow found its way inside.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_sco2_ref0.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "46095399d3b42d808e87bfc43e86849729dd95d0274bf06ad14d7171dbf3cf01",
+          "rgb_sha256": "f95284fb995eb5a57d72542abfa8ff576803ddda9b5a6380cd1c18fbdffa3206",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "7e721be4f88e22f9558b10897509e850ae8cfac63331de925749bf2f7582fed5",
+          "original_rgb_sha256": "f95284fb995eb5a57d72542abfa8ff576803ddda9b5a6380cd1c18fbdffa3206",
+          "native_file_bytes": 388649
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_sco2_ref1.png",
+          "size": [
+            1024,
+            683
+          ],
+          "expected_tokens": 1040,
+          "sha256": "3b255949cb6ded6ba8504b6b9ebecab4a00a1ac384e212308bd82c60a01728c4",
+          "rgb_sha256": "6eec65be058c145ba29c5119525bfb9b7070f681b43b48b51a550bb7d37ea7a0",
+          "original_size": [
+            1024,
+            683
+          ],
+          "original_sha256": "843c683c763dbeb75a97ef51d5f128a64f5fca87494bf9967f65ffb12636daf0",
+          "original_rgb_sha256": "6eec65be058c145ba29c5119525bfb9b7070f681b43b48b51a550bb7d37ea7a0",
+          "native_file_bytes": 708101
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/ho_sco2_ref2.png",
+          "size": [
+            1024,
+            768
+          ],
+          "expected_tokens": 1008,
+          "sha256": "9ef3282907d5dadc95ba38274533da4f46c68aefcd6b93f65eba61411262654e",
+          "rgb_sha256": "fdbf07d2814ecd35aa13c745f34bf93842518afaffd9a7a602b9688590212aa9",
+          "original_size": [
+            1024,
+            768
+          ],
+          "original_sha256": "585f9921b346393b18869d039127c92e111e9890f95d398d8d0a91fbad787a49",
+          "original_rgb_sha256": "fdbf07d2814ecd35aa13c745f34bf93842518afaffd9a7a602b9688590212aa9",
+          "native_file_bytes": 795848
+        }
+      ]
+    },
+    {
+      "id": "ho_sco3",
+      "split": "holdout_only",
+      "key": "01c3455e-254c-4eee-99cd-d58ebd827071",
+      "task_type": "scene_character_object",
+      "reference_count": 3,
+      "arrow_file": "data-00001-of-00002.arrow",
+      "row_idx": 192,
+      "p1_prompt": "Have the woman from the first image interact with the rooster from the second image in front of the church from the third image.",
+      "s1_prompt": "Have the woman from the first image interact with the rooster from the second image in front of the church from the third image, while preserving all subject identities with subtle soft rim lighting and crisp surface details.",
+      "s2_prompt": "Relocate the subjects and composition from the scene described below into a warm golden-hour sunlit courtyard with gentle depth of field: Have the woman from the first image interact with the rooster from the second image in front of the church from the third image.",
+      "images": [
+        {
+          "ref_idx": 0,
+          "path": "inputs/ho_sco3_ref0.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "6d1ce4fb18ee0c9e2a3953f2f772be0c216d6f26a2282728d108d2d0ba061bff",
+          "rgb_sha256": "318667fe8b9fdeabf78198652bf9d5ca3b841a7171388e65bd03868c2a4938ec",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "e6e15704cc3ff4a9fbbbb3e9b586a8e115b21da096a22203e2ae6b7648719faa",
+          "original_rgb_sha256": "318667fe8b9fdeabf78198652bf9d5ca3b841a7171388e65bd03868c2a4938ec",
+          "native_file_bytes": 1025452
+        },
+        {
+          "ref_idx": 1,
+          "path": "inputs/ho_sco3_ref1.png",
+          "size": [
+            682,
+            1024
+          ],
+          "expected_tokens": 1040,
+          "sha256": "5b40077c6de05f291eb930efe3e9ac0809e3f44dbc4377416f68c93711819f50",
+          "rgb_sha256": "c1ecfbd12fa5da34c10e915f9b0f83239c3ac1909c0b7792d6fe56654d424563",
+          "original_size": [
+            682,
+            1024
+          ],
+          "original_sha256": "2a46256f488d2f29918ac40fb07021482dad5f1313b1697512ca574027567f91",
+          "original_rgb_sha256": "c1ecfbd12fa5da34c10e915f9b0f83239c3ac1909c0b7792d6fe56654d424563",
+          "native_file_bytes": 464828
+        },
+        {
+          "ref_idx": 2,
+          "path": "inputs/ho_sco3_ref2.png",
+          "size": [
+            819,
+            1024
+          ],
+          "expected_tokens": 1008,
+          "sha256": "f845927f85e247a7ab5fe7dbdb3c9810fcfdf612dde42afca47f561f0a5e3f2a",
+          "rgb_sha256": "81045e3c2eb4d8fa873172a9d681acd292d5b91ef061d82d62f7bbde20c0e3f0",
+          "original_size": [
+            819,
+            1024
+          ],
+          "original_sha256": "b5dc63a6cd913756743786f59161cf36ff0a7ac7daa38a447995ad0007264711",
+          "original_rgb_sha256": "81045e3c2eb4d8fa873172a9d681acd292d5b91ef061d82d62f7bbde20c0e3f0",
+          "native_file_bytes": 1365016
+        }
+      ]
+    }
+  ],
+  "source_bundle": "multiref_holdout12",
+  "resolution_mode": "native_original",
+  "created_at": "2026-12-30T05:25:39.457594+00:00"
+}
